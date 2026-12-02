@@ -72,14 +72,16 @@ right = Right
 confirm = Enter
 back = Backspace
 
+[features]
+forward_teleport = true
+vehicle_spawn = true
+
 [experiments]
 fitness_saved = false
 fitness_native = false
 focus = false
-forward_teleport = false
 infinite_clip = false
 weapon_acquisition = false
-vehicle_spawn = false
 diagnostics = false
 ```
 
@@ -89,7 +91,9 @@ diagnostics = false
 
 `[keys]` remaps toggle, four directions, confirm and back in both keyboard-capture and polling modes. Missing bindings keep their defaults; each virtual key must be unique, including defaults for omitted entries. Key names are case-insensitive: Insert, Delete, Home, End, PageUp, PageDown, Up, Down, Left, Right, Enter, Backspace, Escape, F1–F12, Numpad0–Numpad9, NumpadAdd and NumpadSubtract. Numeric keycodes, modifier combinations, mouse buttons and letter/number-row keys are not accepted. Numpad digit bindings require Num Lock for their digit virtual-key codes. The menu footer shows the selected bindings; confirmation prompts refer to the Confirm action. The rest of the documentation uses default key names.
 
-Set only the needed experiment flags to `true`. `fitness_saved` controls the saved level editor; `fitness_native` controls the native capture/replay page (including the saved-level readback used by that test). `focus`, `forward_teleport`, `infinite_clip` `weapon_acquisition` and `vehicle_spawn` each enable their own test. `diagnostics` exposes the export-only menu if no other tests are enabled; enabled test pages always retain diagnostic export. No setting starts an action automatically. Boolean values must be `true` or `false`; missing settings use their defaults (menu and capture on, default keys/repeat, experiments off). Unknown/duplicate settings, conflicting bindings, out-of-range values, malformed or unreadable files reject the entire configuration: the regular menu remains available in polling mode using default keys and all experiments are disabled. A warning is shown on the root menu; the original config is preserved. No reload while the game is running.
+`[features]` controls the now regular forward teleport and road vehicle spawn actions. Both default to `true`; set either to `false` to disable and hide it. Older INIs may keep `forward_teleport` and `vehicle_spawn` under `[experiments]` as legacy aliases (their explicit values are preserved). To migrate, move the keys to `[features]` and do not leave duplicate definitions. No config automatically executes a spawn or teleport.
+
+Set only the needed experiment flags to `true`. `fitness_saved` controls the saved level editor; `fitness_native` controls the native capture/replay page (including the saved-level readback used by that test). `focus`, `infinite_clip` and `weapon_acquisition` each enable their own test. `diagnostics` exposes the export-only menu if no other tests are enabled; enabled test pages always retain diagnostic export. No setting starts an action automatically. Boolean values must be `true` or `false`; missing settings use their defaults (menu, capture and regular optional features on, default keys/repeat, experiments off). Unknown/duplicate settings, conflicting bindings, out-of-range values, malformed or unreadable files reject the entire configuration: the regular menu remains available in polling mode using default keys, and both optional features and all experiments are disabled. A warning is shown on the root menu; the original config is preserved. No reload while the game is running.
 
 ## Initial scope
 
@@ -109,12 +113,13 @@ Set only the needed experiment flags to `true`. `fitness_saved` controls the sav
   a selected $100–$1,000,000 amount (multiples of $100) using the game-owned reward
   transaction worker (not a direct cash write). Left/Right selects amount steps
   of $100/$1,000/$10,000/$100,000 and changes the amount; Enter on Add submits it.
-- Vehicle: service (repair, clean and refuel in one action), repair, clean,
-  start engine, refill fuel, upright stopped road vehicle, auto repair pinned to
+- Vehicle: service (repair, clean and refuel in one action), Maintenance submenu for individual repair, clean and refill fuel,
+  start engine, upright stopped road vehicle, auto repair pinned to
   the current vehicle, access/protection submenu (invincibility, tyre protection,
   lock/unlock, move to a free driver/front passenger seat in the stopped vehicle).
   Repair reads and verifies engine, body and tank health on the Scarlett 0–1 scale.
-- Teleport: waypoint, near the available other protagonist (on foot), four persistent saved positions per protagonist, return
+  Spawn vehicle offers the user-tested road vehicle catalog and checked single-request workflow.
+- Teleport: waypoint, near the available other protagonist (on foot), forward 5 m, four persistent saved positions per protagonist, return
   to the last teleport departure, and manual X/Y ground teleport
   for the active character, cancel. Collision streaming,
   bounded ground query, identity checks and post-move position readback.
@@ -127,20 +132,20 @@ Set only the needed experiment flags to `true`. `fitness_saved` controls the sav
 - World: sampled game clock, selectable hour/minute, apply selected time or quick 12:00/00:00; Weather submenu with sunny, overcast, fog and clear override.
 - Optional Experiments / Diagnostics (hidden unless enabled in the INI): native Fitness observation and one-shot test, saved Fitness editor,
   special ability charge and raw before/after test, opt-in single-firearm acquisition test,
-  5 m forward teleport, optional diagnostic log export.
+  no-reload test and optional diagnostic log export.
 - Automatic Lucia/Jason detection; no raw ped pointer passed as a native GUID.
 
-No permanent automatic proof/inventory flag overrides in the regular menu, vehicle spawning or arbitrary weapon grants (the opt-in catalog spawn/acquisition tests are separate),
+No permanent automatic proof/inventory flag overrides in the regular menu or arbitrary weapon grants (the opt-in acquisition test is separate),
 model changer, GPU sculptor, graphics effects, memory editor or script loader.
 Invincibility changes one flag on the selected entity; it is not automatically
 reapplied or restored on protagonist/vehicle changes. Toggle back if needed.
 Statistics edits persist via paired save-stat natives and may partially apply
 if a later native fails. Fitness levels are not the capacity ranks.
-Waypoint/forward teleport native ABI is not live-verified; use offline free
-roam, not missions, interiors, aircraft or boats for ground waypoint moves.
+Waypoint and forward teleport have been reported working by the user. This does not verify every destination, vehicle type or transition; use offline free
+roam, not missions, interiors, aircraft or boats for ground moves.
 Streaming focus is cleared on completion/cancellation; if cleanup fails,
 cancel again in gameplay or restart. No native can run while script updates
-are paused. All new actions remain experimental until live-tested.
+are paused. Other unverified experimental actions remain opt-in.
 
 ## Design
 
@@ -173,7 +178,7 @@ readback; requests with no reliable readback are labeled issued, not verified.
 
 ## Status and limitations
 
-Windows CI builds and tests the source; **live gameplay has not been verified**.
+The Windows CI workflow builds and tests the source. User gameplay feedback reports road vehicle spawn and forward 5 m teleport working (2026-12-02); waypoint teleport was also reported working previously. This is limited user testing, not independent verification of every supported model, destination, player state or build. Other features require separate gameplay validation.
 The Xbox native context (including return-cell count), prototype and
 script-update context are based on previous research, not a new verification.
 A resolved hash does not establish a correct ABI; native calls can crash the
@@ -221,11 +226,11 @@ The old assumed Focus setter (0x74C5D2DAF356C98E) is removed: its meaning is not
 
 ### Experimental single-firearm acquisition (default OFF)
 Back up the game save. This is **not live-verified** in this Rust trainer. To enable it, set `weapon_acquisition = true` in `vc-menu-vi.ini` under `[experiments]`, then restart the host. Open Experiments / Weapon acquisition test, select a catalog firearm, optionally refresh ownership, then select Acquire and press Enter twice within five seconds. The selection, protagonist and worker checks are performed again on the script dispatcher. No new weapon is equipped automatically.
-The request uses the upstream Scarlett 1.0.2.1 internal inventory transaction worker, not a guessed async script context or a collection that can replace the existing loadout. Three documented worker RVAs and a sentinel are restricted to the already pinned PE image and checked for function-entry/fingerprint consistency. The request layout is checked at compile time. Upstream static research and its C++ implementation are linked in THIRD_PARTY.md. This Rust path has **no SEH recovery** for an engine access violation and the inventory request can still crash or change a save unexpectedly. It submits one request, polls ownership at 100 ms intervals for up to eight seconds, does not auto-retry an invalid transaction or timeout, and blocks further acquisitions until restart if ownership is unconfirmed or the player changes. Other queued native writes and assists pause while polling. An issued transaction may still settle after a timeout; check the save and inventory. No arbitrary item grants or bulk give-all. The vehicle spawn worker is a separate INI-gated test.
+The request uses the upstream Scarlett 1.0.2.1 internal inventory transaction worker, not a guessed async script context or a collection that can replace the existing loadout. Three documented worker RVAs and a sentinel are restricted to the already pinned PE image and checked for function-entry/fingerprint consistency. The request layout is checked at compile time. Upstream static research and its C++ implementation are linked in THIRD_PARTY.md. This Rust path has **no SEH recovery** for an engine access violation and the inventory request can still crash or change a save unexpectedly. It submits one request, polls ownership at 100 ms intervals for up to eight seconds, does not auto-retry an invalid transaction or timeout, and blocks further acquisitions until restart if ownership is unconfirmed or the player changes. Other queued native writes and assists pause while polling. An issued transaction may still settle after a timeout; check the save and inventory. No arbitrary item grants or bulk give-all. The road vehicle spawn worker is a separate configurable regular feature.
 
-### Experimental road vehicle spawn (default OFF)
-Set `vehicle_spawn = true` in the existing INI and restart. Missing keys remain false; an older INI works unchanged. Experiments / Vehicle spawn test provides 178 candidate road vehicle presets in 12 categories (full 64-bit model keys), selectable 5–30 m distance, explicit double confirmation and Stop spawn / observation. Stand still on foot on clear, level ground in offline free roam on a backup save. Catalog classes are upstream candidates, not a guarantee of build availability or safe placement. Boats, trains, aircraft and non-road categories are excluded from this initial browser. No automatic entry, old vehicle deletion, or modification of observed vehicles.
-The exact-build gta6master research documents a 0xC0-byte request, create worker RVA 0x04ABE250, GUID conversion RVA 0x002A6520 and read-only pool pointer RVA 0x0ABBE8C8. Upstream notes user-confirmed spawn; this Rust integration is **not live-verified** and has no SEH recovery. The worker is prepared only when enabled; the script dispatcher requests model streaming, checks model validity, pins the player, snapshots the pool before one submission and observes new matching generation slots near the target. An accepted ID is not a completion receipt. Multiple matches are ambiguous; even a unique match is only an observation. No automatic retry; timeout, cancellation or error after attempted submission blocks further spawn requests until restart. A submitted task can still complete after observation stops. Model release is attempted and other native actions/assists are paused during the job. The 20 s deadline is serviced on the script update, not while the game is paused.
+### Road vehicle spawn (user-tested, default ON)
+Vehicle / Spawn vehicle is available by default unless an existing INI explicitly disables `vehicle_spawn`. It provides 178 candidate road vehicle presets in 12 categories (full 64-bit model keys), selectable 5–30 m distance, explicit double confirmation and Stop spawn / observation. Stand still on foot on clear, level ground in offline free roam on a backup save. Catalog classes are upstream candidates, not a guarantee of build availability or safe placement. Boats, trains, aircraft and non-road categories are excluded from this initial browser. No automatic entry, old vehicle deletion, or modification of observed vehicles.
+The exact-build gta6master research documents a 0xC0-byte request, create worker RVA 0x04ABE250, GUID conversion RVA 0x002A6520 and read-only pool pointer RVA 0x0ABBE8C8. Upstream notes user-confirmed spawn, and the user also reports the Rust integration working. This is limited gameplay confirmation, not exhaustive validation. There is no SEH recovery. The worker is prepared only when enabled; the script dispatcher requests model streaming, checks model validity, pins the player, snapshots the pool before one submission and observes new matching generation slots near the target. An accepted ID is not a completion receipt. Multiple matches are ambiguous; even a unique match is only an observation. No automatic retry; timeout, cancellation or error after attempted submission blocks further spawn requests until restart. A submitted task can still complete after observation stops. Model release is attempted and other native actions/assists are paused during the job. The 20 s deadline is serviced on the script update, not while the game is paused.
 Vehicle upright now passes the full-width model key into its boat/train checks. Saved teleport headings are validated in radians (±2π), not degrees; older files written by the trainer contain raw native headings, and manually edited invalid values are rejected without overwriting the file.
 
 ### Selected cash, shared ammo setter, seat access and clock

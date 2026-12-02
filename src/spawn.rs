@@ -1,4 +1,4 @@
-//! Optional Scarlett vehicle creation test, based on gta6master's MIT research.
+//! Optional Scarlett road vehicle creation, based on gta6master's MIT research.
 //! Exact-build internal worker, bounded model streaming and read-only pool observation.
 //! No callbacks into this module, automatic seating, deletion, or repeated submission.
 //! No SEH recovery: engine faults can still terminate the host.
@@ -242,7 +242,7 @@ fn finish(s:&Session<'_>,slot:&mut Option<Job>,uncertain:bool,message:String)->S
     *slot=None;
     BUSY.store(false,Ordering::Release);
     let message=if !released{format!("{message} Model release unconfirmed; restart required.")}
-        else if uncertain{format!("{message} Further spawn tests blocked until restart.")}else{message};
+        else if uncertain{format!("{message} Further spawn requests blocked until restart.")}else{message};
     experiments::note(&message);
     message
 }

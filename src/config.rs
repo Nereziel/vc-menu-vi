@@ -55,14 +55,14 @@ impl Default for Settings {
     fn default()->Self{
         Self{enabled:true,capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
             repeat_interval_ms:75,keys:DEFAULT_KEYS,fitness_saved:false,fitness_native:false,
-            focus:false,forward_teleport:false,infinite_clip:false,weapon_acquisition:false,
-            vehicle_spawn:false,diagnostics:false}
+            focus:false,forward_teleport:true,infinite_clip:false,weapon_acquisition:false,
+            vehicle_spawn:true,diagnostics:false}
     }
 }
 impl Settings {
     pub(crate) fn any(self)->bool{
-        self.fitness_saved||self.fitness_native||self.focus||self.forward_teleport||
-        self.infinite_clip||self.weapon_acquisition||self.vehicle_spawn||self.diagnostics
+        self.fitness_saved||self.fitness_native||self.focus||
+        self.infinite_clip||self.weapon_acquisition||self.diagnostics
     }
 }
 struct Loaded {settings:Settings,warning:Option<String>}
@@ -70,9 +70,9 @@ static LOADED:OnceLock<Loaded>=OnceLock::new();
 pub(crate) fn get()->Settings{LOADED.get().map_or_else(Settings::default,|c|c.settings)}
 pub(crate) fn warning()->Option<&'static str>{LOADED.get().and_then(|c|c.warning.as_deref())}
 // Keep the regular polling menu available for recovery, but never install
-// keyboard capture or expose experiments when the config cannot be trusted.
+// keyboard capture or expose optional features/experiments when the config cannot be trusted.
 fn fail(message:impl Into<String>)->Loaded{
-    Loaded{settings:Settings{capture_keys:false,..Settings::default()},warning:Some(message.into())}
+    Loaded{settings:Settings{capture_keys:false,forward_teleport:false,vehicle_spawn:false,..Settings::default()},warning:Some(message.into())}
 }
 fn parse(data:&str)->Result<Settings,String>{
     if data.len()>LIMIT as usize{return Err("file too large".into());}
@@ -85,18 +85,20 @@ fn parse(data:&str)->Result<Settings,String>{
         let err=|why:&str|format!("line {}: {why}",i+1);
         if line.is_empty()||line.starts_with(';')||line.starts_with('#'){continue;}
         if line.starts_with('['){
-            section=match line{"[experiments]"=>1,"[menu]"=>2,"[keys]"=>4,_=>return Err(err("unknown section"))};
+            section=match line{"[experiments]"=>1,"[menu]"=>2,"[keys]"=>4,"[features]"=>8,_=>return Err(err("unknown section"))};
             if sections&section!=0{return Err(err("duplicate section"));}
             sections|=section;continue;
         }
-        if section==0{return Err(err("expected [menu], [keys] or [experiments]"));}
+        if section==0{return Err(err("expected [menu], [keys], [features] or [experiments]"));}
         let (key,value)=line.split_once('=').ok_or_else(||err("expected key = value"))?;
         let key=key.trim();
         let value=value.trim();
         let slot=match (section,key){
             (1,"fitness_saved")=>0,(1,"fitness_native")=>1,(1,"focus")=>2,
-            (1,"forward_teleport")=>3,(1,"infinite_clip")=>4,
-            (1,"weapon_acquisition")=>5,(1,"diagnostics")=>6,(1,"vehicle_spawn")=>7,
+            // Legacy experiment keys alias the new feature settings. The same
+            // slots reject duplicates across the two sections.
+            (1|8,"forward_teleport")=>3,(1,"infinite_clip")=>4,
+            (1,"weapon_acquisition")=>5,(1,"diagnostics")=>6,(1|8,"vehicle_spawn")=>7,
             (2,"enabled")=>8,(2,"capture_keys")=>9,(2,"repeat_navigation")=>10,
             (2,"repeat_delay_ms")=>11,(2,"repeat_interval_ms")=>12,
             (4,name)=>13+KEY_FIELDS.iter().position(|&k|k==name).ok_or_else(||err("unknown key binding"))?,
@@ -133,11 +135,11 @@ fn parse(data:&str)->Result<Settings,String>{
 fn read_config(file:fs::File)->Loaded{
     let mut data=String::new();
     if file.take(LIMIT+1).read_to_string(&mut data).is_err(){
-        return fail("Config unreadable; capture/experiments OFF");
+        return fail("Config unreadable; capture/optional features OFF");
     }
     match parse(&data){
         Ok(settings)=>Loaded{settings,warning:None},
-        Err(e)=>fail(format!("Config {e}; capture/experiments OFF")),
+        Err(e)=>fail(format!("Config {e}; capture/optional features OFF")),
     }
 }
 fn load_file(path:&Path)->Loaded{
@@ -149,17 +151,17 @@ fn load_file(path:&Path)->Loaded{
             match fs::OpenOptions::new().write(true).create_new(true).open(path){
                 Ok(mut file)=>{
                     if file.write_all(DEFAULT_FILE.as_bytes()).is_err(){
-                        return fail("Config creation failed; capture/experiments OFF");
+                        return fail("Config creation failed; capture/optional features OFF");
                     }
                     Loaded{settings:Settings::default(),warning:None}
                 },
                 Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>{
-                    match fs::File::open(path){Ok(file)=>read_config(file),Err(_)=>fail("Config unreadable; capture/experiments OFF")}
+                    match fs::File::open(path){Ok(file)=>read_config(file),Err(_)=>fail("Config unreadable; capture/optional features OFF")}
                 },
-                Err(_)=>fail("Config creation failed; capture/experiments OFF"),
+                Err(_)=>fail("Config creation failed; capture/optional features OFF"),
             }
         },
-        Err(_)=>fail("Config unreadable; capture/experiments OFF"),
+        Err(_)=>fail("Config unreadable; capture/optional features OFF"),
     }
 }
 // Use the actual loaded proxy path, not the working directory or host EXE.
@@ -177,7 +179,7 @@ fn config_path(module:usize)->Option<PathBuf>{
 pub(crate) fn init(module:usize)->Settings{
     LOADED.get_or_init(||match config_path(module){
         Some(path)=>load_file(&path),
-        None=>fail("Config proxy path unavailable; capture/experiments OFF"),
+        None=>fail("Config proxy path unavailable; capture/optional features OFF"),
     }).settings
 }
 #[cfg(test)]
@@ -188,6 +190,7 @@ mod tests{
         assert_eq!(parse("").unwrap(),Settings::default());
         assert!(Settings::default().enabled&&Settings::default().capture_keys);
         assert!(!Settings::default().any());
+        assert!(Settings::default().vehicle_spawn&&Settings::default().forward_teleport);
     }
     #[test] fn independent_settings_and_bom(){
         let s=parse("\u{feff};comment\r\n[experiments]\r\nfocus = true\r\nfitness_saved = false\r\n").unwrap();
@@ -218,6 +221,16 @@ mod tests{
         assert_eq!(key_label(VK_F10),"F10");
         assert_eq!(key_label(VK_NUMPAD5),"Num5");
         assert_eq!(parse("[keys]\nup=Down\ndown=Up").unwrap().keys[1..3],[VK_DOWN,VK_UP]);
+    }
+    #[test] fn regular_features_and_legacy_aliases(){
+        let off=parse("[features]\nvehicle_spawn=false\nforward_teleport=false\n").unwrap();
+        assert!(!off.vehicle_spawn&&!off.forward_teleport&&!off.any());
+        let legacy=parse("[experiments]\nvehicle_spawn=false\nforward_teleport=true\n").unwrap();
+        assert!(!legacy.vehicle_spawn&&legacy.forward_teleport&&!legacy.any());
+        let mixed=parse("[features]\nvehicle_spawn=true\n[experiments]\nforward_teleport=false\nfocus=true").unwrap();
+        assert!(mixed.vehicle_spawn&&!mixed.forward_teleport&&mixed.any());
+        assert!(parse("[features]\nvehicle_spawn=true\n[experiments]\nvehicle_spawn=false").is_err());
+        assert!(parse("[features]\nfocus=true").is_err());
     }
     #[test] fn reject_entire_invalid_config(){
         for data in [
@@ -262,6 +275,7 @@ mod tests{
         let invalid=load_file(&path);
         assert!(!invalid.settings.any());
         assert!(invalid.settings.enabled&&!invalid.settings.capture_keys);
+        assert!(!invalid.settings.vehicle_spawn&&!invalid.settings.forward_teleport);
         assert!(invalid.warning.is_some());
         assert_eq!(fs::read_to_string(&path).unwrap(),bad);
         fs::remove_dir_all(dir).unwrap();

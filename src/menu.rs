@@ -17,7 +17,7 @@ const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,HealthEditor,Assists,Statistics,CapacityTools,Fitness,Cash,Vehicle,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,Equipment,AmmoPools,World,Weather,Experiments,FitnessTest,FocusTest,WeaponTest,SpawnTest,ClipTest }
+enum Page { Home,Player,HealthEditor,Assists,Statistics,CapacityTools,Fitness,Cash,Vehicle,VehicleMaintenance,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,Equipment,AmmoPools,World,Weather,Experiments,FitnessTest,FocusTest,WeaponTest,VehicleSpawn,ClipTest }
 impl Page {
     fn protection_scope(self)->Option<trainer::ProtectionScope>{
         match self{
@@ -32,18 +32,18 @@ impl Page {
             Self::Player|Self::Statistics|Self::Vehicle|Self::Teleport|Self::Equipment|Self::World|Self::Experiments=>Self::Home,
             Self::Assists|Self::HealthEditor=>Self::Player,
             Self::Cash|Self::CapacityTools=>Self::Statistics,
-            Self::VehicleProtection=>Self::Vehicle,
+            Self::VehicleMaintenance|Self::VehicleProtection|Self::VehicleSpawn=>Self::Vehicle,
             Self::VehicleSeats|Self::VehicleStatus=>Self::VehicleProtection,
             Self::Locations|Self::Coordinates=>Self::Teleport,
-            Self::Fitness|Self::FitnessTest|Self::FocusTest|Self::WeaponTest|Self::SpawnTest|Self::ClipTest=>Self::Experiments,
+            Self::Fitness|Self::FitnessTest|Self::FocusTest|Self::WeaponTest|Self::ClipTest=>Self::Experiments,
             Self::AmmoPools=>Self::Equipment,
             Self::Weather=>Self::World,
         })
     }
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",Self::CapacityTools=>"Capacity shortcuts",
-            Self::HealthEditor=>"Health / appearance",Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",Self::FocusTest=>"Special ability test",Self::WeaponTest=>"Weapon acquisition test",Self::SpawnTest=>"Vehicle spawn test",Self::ClipTest=>"No reload test",
-            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleProtection=>"Vehicle access / protection",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather"}
+            Self::HealthEditor=>"Health / appearance",Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",Self::FocusTest=>"Special ability test",Self::WeaponTest=>"Weapon acquisition test",Self::VehicleSpawn=>"Spawn vehicle",Self::ClipTest=>"No reload test",
+            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance",Self::VehicleProtection=>"Vehicle access / protection",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather"}
     }
 }
 #[derive(Clone,Copy)]
@@ -65,9 +65,9 @@ const STATS:&[Item]=&[Item::Action(Action::InspectStats),Item::Rank(0),Item::Ran
     Item::ApplyRanks,Item::Page(Page::CapacityTools),Item::Page(Page::Cash),Item::Back];
 const CAPACITY_TOOLS:&[Item]=&[Item::RankStep,Item::Action(Action::BoostCapacities(false)),Item::Action(Action::BoostCapacities(true)),Item::Back];
 const EXPERIMENTS:&[Item]=&[Item::Page(Page::FitnessTest),Item::Page(Page::Fitness),Item::Page(Page::FocusTest),
-    Item::Page(Page::WeaponTest),Item::Page(Page::SpawnTest),Item::Action(Action::Forward),Item::Page(Page::ClipTest),Item::ExportLog,Item::Back];
+    Item::Page(Page::WeaponTest),Item::Page(Page::ClipTest),Item::ExportLog,Item::Back];
 const CLIP_TEST:&[Item]=&[Item::Action(Action::TestInfiniteClip(true)),Item::Action(Action::TestInfiniteClip(false)),Item::ExportLog,Item::Back];
-const SPAWN_TEST:&[Item]=&[Item::SpawnState,Item::VehicleCategory,Item::VehicleChoice,Item::SpawnDistance,Item::SpawnVehicle,Item::Action(Action::CancelSpawn),Item::ExportLog,Item::Back];
+const VEHICLE_SPAWN:&[Item]=&[Item::SpawnState,Item::VehicleCategory,Item::VehicleChoice,Item::SpawnDistance,Item::SpawnVehicle,Item::Action(Action::CancelSpawn),Item::ExportLog,Item::Back];
 const WEAPON_TEST:&[Item]=&[Item::InventoryState,Item::Action(Action::InspectWeapons),Item::FirearmCategory,Item::FirearmChoice,Item::FirearmInfo,
     Item::AcquireWeapon,Item::ExportLog,Item::Back];
 const FOCUS_TEST:&[Item]=&[Item::Action(Action::InspectFocus),Item::FocusInfo(0),Item::FocusInfo(1),Item::Action(Action::Focus),Item::ExportLog,Item::Back];
@@ -77,9 +77,12 @@ const FITNESS:&[Item]=&[Item::Action(Action::InspectFitness),Item::Level(0),Item
     Item::MaxFitness,Item::FitnessWarning,Item::Back];
 const CASH:&[Item]=&[Item::CashBalance,Item::CashState,Item::Action(Action::InspectCash),
     Item::CashStep,Item::CashAmount,Item::GrantCashDraft,Item::Back];
-const VEHICLE:&[Item]=&[Item::Action(Action::ServiceVehicle),Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
-    Item::Action(Action::StartEngine),Item::Action(Action::RefillFuel),Item::Action(Action::UprightVehicle),
-    Item::Action(Action::ToggleAssist(assist::Mode::VehicleRepair)),Item::Page(Page::VehicleProtection),Item::Back];
+const VEHICLE:&[Item]=&[Item::Action(Action::ServiceVehicle),Item::Page(Page::VehicleMaintenance),
+    Item::Action(Action::StartEngine),Item::Action(Action::UprightVehicle),
+    Item::Action(Action::ToggleAssist(assist::Mode::VehicleRepair)),Item::Page(Page::VehicleProtection),
+    Item::Page(Page::VehicleSpawn),Item::Back];
+const VEHICLE_MAINTENANCE:&[Item]=&[Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
+    Item::Action(Action::RefillFuel),Item::Back];
 const VEHICLE_PROTECTION:&[Item]=&[Item::Action(Action::ToggleVehicleDamageProtection),Item::Action(Action::ToggleTyreProtection),
     Item::Action(Action::VehicleLock(false)),Item::Action(Action::VehicleLock(true)),
     Item::Page(Page::VehicleSeats),Item::Action(Action::StopEngine),Item::Action(Action::CloseVehicleDoors),Item::Page(Page::VehicleStatus),Item::Back];
@@ -87,7 +90,7 @@ const VEHICLE_STATUS:&[Item]=&[Item::Action(Action::InspectVehicleStatus),Item::
     Item::VehicleHealthInfo(0),Item::VehicleHealthInfo(1),Item::VehicleHealthInfo(2),Item::VehicleSpeedInfo,
     Item::VehicleLockInfo,Item::VehicleDamageInfo,Item::Back];
 const VEHICLE_SEATS:&[Item]=&[Item::Action(Action::InspectSeats),Item::SeatCurrent,Item::SeatChoice,Item::SeatInfo,Item::ApplySeat,Item::Back];
-const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Action(Action::ToCompanion),Item::Page(Page::Locations),Item::Page(Page::Coordinates),
+const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Action(Action::ToCompanion),Item::Action(Action::Forward),Item::Page(Page::Locations),Item::Page(Page::Coordinates),
     Item::Action(Action::PreviousPosition),Item::Action(Action::CancelTeleport),Item::Back];
 const LOCATIONS:&[Item]=&[Item::Slot,Item::SlotInfo,Item::StorageInfo,Item::SaveSlot,Item::LoadSlot,Item::ClearSlot,Item::Back];
 const COORDINATES:&[Item]=&[Item::Action(Action::InspectPosition),Item::PositionInfo,Item::CoordStep,
@@ -108,7 +111,7 @@ fn page_allowed(page:Page,cfg:config::Settings)->bool{
         Page::FitnessTest=>cfg.fitness_native,
         Page::FocusTest=>cfg.focus,
         Page::WeaponTest=>cfg.weapon_acquisition,
-        Page::SpawnTest=>cfg.vehicle_spawn,
+        Page::VehicleSpawn=>cfg.vehicle_spawn,
         Page::ClipTest=>cfg.infinite_clip,
         _=>true,
     }
@@ -121,6 +124,8 @@ fn visible(item:Item,cfg:config::Settings)->bool{
     }
 }
 static EXPERIMENT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
+static VEHICLE_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
+static TELEPORT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 const HIDDEN_PAGE:&[Item]=&[Item::Back];
 fn items(p:Page)->&'static [Item] {
     let cfg=config::get();
@@ -130,9 +135,9 @@ fn items(p:Page)->&'static [Item] {
         // category is absent. The settings cannot change after startup.
         Page::Home=>if cfg.any(){HOME}else{&HOME[..HOME.len()-1]},
         Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
-        Page::Player=>PLAYER,Page::HealthEditor=>HEALTH_EDITOR,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
-        Page::FitnessTest=>FITNESS_TEST,Page::FocusTest=>FOCUS_TEST,Page::WeaponTest=>WEAPON_TEST,Page::SpawnTest=>SPAWN_TEST,Page::ClipTest=>CLIP_TEST,
-        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER
+        Page::Player=>PLAYER,Page::HealthEditor=>HEALTH_EDITOR,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>VEHICLE_MAINTENANCE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
+        Page::FitnessTest=>FITNESS_TEST,Page::FocusTest=>FOCUS_TEST,Page::WeaponTest=>WEAPON_TEST,Page::VehicleSpawn=>VEHICLE_SPAWN,Page::ClipTest=>CLIP_TEST,
+        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT_ROWS.get_or_init(||TELEPORT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER
     }
 }
 // Restore the actual submenu entry, not its index in the unfiltered list.
@@ -378,7 +383,7 @@ impl Nav {
                     if let Some(i)=self.selected_vehicle(){
                         let distance=spawn::DISTANCES[self.spawn_distance];
                         if self.spawn_arm.is_some_and(|(j,d,at)|j==i&&d==distance&&at.elapsed()<=Duration::from_secs(5)){
-                            self.spawn_arm=None;native::submit(Action::TestSpawnVehicle(i,distance));
+                            self.spawn_arm=None;native::submit(Action::SpawnVehicle(i,distance));
                         }else{
                             self.spawn_arm=Some((i,distance,Instant::now()));
                             native::status("Spawn selected road vehicle? Confirm again within 5s. Risk of crash.");
@@ -456,7 +461,7 @@ impl Nav {
                             Action::ToggleAssist(mode)=>assist::enabled(self.player,mode)||!experiments::capturing(),
                             Action::EnableSurvivalAssists=>!experiments::capturing(),
                             Action::TestAcquireWeapon(_)=>acquisition::can_acquire(),
-                            Action::TestSpawnVehicle(..)=>spawn::available(),
+                            Action::SpawnVehicle(..)=>spawn::available(),
                             Action::StopAssists=>assist::any(),_=>true}
                 };
                 let label=match a {
@@ -522,7 +527,7 @@ impl Nav {
             Item::SpawnVehicle=>{
                 let distance=spawn::DISTANCES[self.spawn_distance];
                 let armed=self.selected_vehicle().is_some_and(|i|self.spawn_arm.is_some_and(|(j,d,at)|j==i&&d==distance&&at.elapsed()<=Duration::from_secs(5)));
-                (if armed{"CONFIRM vehicle spawn".into()}else{"Spawn selected vehicle (test)".into()},self.selected_vehicle().is_some_and(|i|self.row(Item::Action(Action::TestSpawnVehicle(i,distance))).1))
+                (if armed{"CONFIRM vehicle spawn".into()}else{"Spawn selected vehicle".into()},self.selected_vehicle().is_some_and(|i|self.row(Item::Action(Action::SpawnVehicle(i,distance))).1))
             },
             Item::AcquireWeapon=>{
                 let armed=self.selected_weapon().is_some_and(|i|self.acquire_arm.is_some_and(|(j,at)|j==i&&at.elapsed()<=Duration::from_secs(5)));
@@ -850,7 +855,7 @@ mod config_menu_tests{
     #[test] fn back_restores_submenu_entry_at_every_depth(){
         for (parent,rows) in [
             (Page::Home,HOME),(Page::Player,PLAYER),(Page::Statistics,STATS),
-            (Page::Vehicle,VEHICLE),(Page::VehicleProtection,VEHICLE_PROTECTION),
+            (Page::Vehicle,VEHICLE),(Page::VehicleMaintenance,VEHICLE_MAINTENANCE),(Page::VehicleProtection,VEHICLE_PROTECTION),(Page::VehicleSpawn,VEHICLE_SPAWN),
             (Page::Teleport,TELEPORT),(Page::Equipment,EQUIPMENT),
             (Page::World,WORLD),(Page::Experiments,EXPERIMENTS),
         ]{
@@ -863,18 +868,19 @@ mod config_menu_tests{
         }
         assert_eq!(Page::Home.parent(),None);
         assert_eq!(return_selection(VEHICLE_PROTECTION,Page::VehicleStatus),7);
-        assert_eq!(return_selection(VEHICLE,Page::VehicleProtection),7);
+        assert_eq!(return_selection(VEHICLE,Page::VehicleProtection),5);
+        assert_eq!(return_selection(VEHICLE,Page::VehicleSpawn),6);
         assert_eq!(return_selection(HOME,Page::Vehicle),2);
     }
     #[test] fn back_uses_filtered_experiment_indices(){
-        let cfg=config::Settings{focus:true,vehicle_spawn:true,..config::Settings::default()};
+        let cfg=config::Settings{focus:true,weapon_acquisition:true,..config::Settings::default()};
         let rows:Vec<_>=EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect();
         assert_eq!(return_selection(&rows,Page::FocusTest),0);
-        assert_eq!(return_selection(&rows,Page::SpawnTest),1);
+        assert_eq!(return_selection(&rows,Page::WeaponTest),1);
         assert_eq!(return_selection(&rows,Page::Fitness),0);
     }
     #[test] fn basic_pages_fit_fixed_window(){
-        for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WORLD,WEATHER]{
+        for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WORLD,WEATHER]{
             assert!(page.len()<=9);
         }
         assert!(page_allowed(Page::HealthEditor,config::Settings::default()));
@@ -883,7 +889,7 @@ mod config_menu_tests{
         let off=config::Settings::default();
         assert_eq!(HOME.iter().filter(|&&i|visible(i,off)).count(),6);
         assert!(!page_allowed(Page::Experiments,off));
-        for p in [Page::Fitness,Page::FitnessTest,Page::FocusTest,Page::WeaponTest,Page::SpawnTest,Page::ClipTest]{
+        for p in [Page::Fitness,Page::FitnessTest,Page::FocusTest,Page::WeaponTest,Page::ClipTest]{
             assert!(!page_allowed(p,off));
         }
         let focus=config::Settings{focus:true,..off};
@@ -895,11 +901,24 @@ mod config_menu_tests{
         let diag=config::Settings{diagnostics:true,..off};
         assert!(page_allowed(Page::Experiments,diag));
         assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,diag)).count(),2);
-        let spawn=config::Settings{vehicle_spawn:true,..off};
-        assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,spawn)).count(),3);
-        assert!(page_allowed(Page::SpawnTest,spawn));
-        assert!(!page_allowed(Page::ClipTest,spawn));
-        let all=config::Settings{fitness_saved:true,fitness_native:true,focus:true,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,vehicle_spawn:true,diagnostics:true,..off};
-        assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,all)).count(),9);
+        let all=config::Settings{fitness_saved:true,fitness_native:true,focus:true,infinite_clip:true,weapon_acquisition:true,diagnostics:true,..off};
+        assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,all)).count(),7);
+    }
+    #[test] fn user_tested_features_are_normal_and_independently_configurable(){
+        let defaults=config::Settings::default();
+        assert!(page_allowed(Page::VehicleSpawn,defaults));
+        assert!(visible(Item::Action(Action::Forward),defaults));
+        assert!(!page_allowed(Page::Experiments,defaults));
+        let off=config::Settings{vehicle_spawn:false,forward_teleport:false,..defaults};
+        assert!(!page_allowed(Page::VehicleSpawn,off));
+        assert!(!visible(Item::Action(Action::Forward),off));
+        let vehicle:Vec<_>=VEHICLE.iter().copied().filter(|&i|visible(i,off)).collect();
+        let teleport:Vec<_>=TELEPORT.iter().copied().filter(|&i|visible(i,off)).collect();
+        assert_eq!(vehicle.len()+1,VEHICLE.len());
+        assert_eq!(teleport.len()+1,TELEPORT.len());
+        assert_eq!(return_selection(&vehicle,Page::VehicleProtection),5);
+        assert_eq!(return_selection(&teleport,Page::Locations),2);
+        assert!(matches!(vehicle.last(),Some(Item::Back)));
+        assert!(matches!(teleport.last(),Some(Item::Back)));
     }
 }

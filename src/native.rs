@@ -380,7 +380,7 @@ impl Session<'_> {
 }
 
 pub(crate) fn submit(action:Action) {
-    if !action.allowed(crate::config::get()){status("Experiment disabled in vc-menu-vi.ini.");return;}
+    if !action.allowed(crate::config::get()){status("Feature disabled in vc-menu-vi.ini.");return;}
     if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
     if crate::cash::busy() || crate::experiments::busy() || crate::acquisition::busy() { return; } // preserve in-flight status
     if action==Action::CancelSpawn{
@@ -391,7 +391,7 @@ pub(crate) fn submit(action:Action) {
         return;
     }
     if crate::spawn::busy(){return;}
-    if matches!(action,Action::TestSpawnVehicle(..))&&!crate::spawn::available(){status(crate::spawn::state_label());return;}
+    if matches!(action,Action::SpawnVehicle(..))&&!crate::spawn::available(){status(crate::spawn::state_label());return;}
     if matches!(action,Action::TestAcquireWeapon(_)) && !crate::acquisition::can_acquire(){
         status(crate::acquisition::state_label());return;
     }
