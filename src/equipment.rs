@@ -125,26 +125,27 @@ fn current_weapon(s:&Session<'_>,p:Player)->Result<Option<u32>,&'static str>{
 }
 // Shared write path for all, selected, and currently equipped owned firearms.
 // The setter raises reserve ammo and caps it in the game's own inventory path.
-fn raise_target(s:&Session<'_>,p:Player,t:Target,require_current:bool)->Result<bool,&'static str>{
+fn raise_target(s:&Session<'_>,p:Player,t:Target,minimum:i32,require_current:bool)->Result<bool,&'static str>{
+    if !(1..=t.max).contains(&minimum){return Err("Requested reserve outside current capacity.");}
     s.check_player(p)?;
     if target(s,p,t.weapon)?!=Some(t){return Err("Owned firearm or ammo capacity changed; earlier writes may have applied.");}
     let before=current(s,p,t.ammo)?;
     if require_current && current_weapon(s,p)?!=Some(t.weapon){return Ok(false);}
-    if before<t.max{
+    if before<minimum{
         s.check_player(p)?;
         let [a,b]=p.ped.0;
         // The fourth logical argument (reason) is zero in the upstream in-game test.
         invalidate();
-        s.call(AMMO_SET,&[a,b,u64::from(t.ammo),t.max as u64,0],0)?;
+        s.call(AMMO_SET,&[a,b,u64::from(t.ammo),minimum as u64,0],0)?;
         s.check_player(p)?;
-        if current(s,p,t.ammo)?<t.max{return Err("Ammo maximum not confirmed; earlier writes may have applied.");}
+        if current(s,p,t.ammo)?<minimum{return Err("Requested reserve not confirmed; earlier writes may have applied.");}
     }
     Ok(true)
 }
 fn apply_targets(s:&Session<'_>,p:Player,targets:&[Target])->Result<&'static str,&'static str>{
     // Validate every planned reserve before writing; overlapping ammo pools are merged.
     for t in targets{current(s,p,t.ammo)?;}
-    for &t in targets{raise_target(s,p,t,false)?;}
+    for &t in targets{raise_target(s,p,t,t.max,false)?;}
     s.check_player(p)?;
     Ok("Selected readable owned firearm reserves verified at capacity.")
 }
@@ -155,12 +156,12 @@ pub(crate) fn refill_current(s:&Session<'_>,p:Player)->Result<bool,&'static str>
     alive(s,p)?;
     let Some(w)=current_weapon(s,p)? else{return Ok(false);};
     let Some(t)=target(s,p,w)? else{return Ok(false);};
-    let result=raise_target(s,p,t,true)?;
+    let result=raise_target(s,p,t,t.max,true)?;
     s.check_player(p)?;
     Ok(result)
 }
 #[derive(Clone,Copy,Debug)]
-enum State {Unknown,Unavailable,NotOwned,Owned,Reserve(i32,i32)}
+enum State {Unknown,Unavailable,NotOwned,Owned,Reserve(i32,i32,u32)}
 #[derive(Clone,Copy)]
 struct View {player:Player,states:[State;GUNS.len()],at:std::time::Instant}
 static VIEW:std::sync::Mutex<Option<View>>=std::sync::Mutex::new(None);
@@ -185,7 +186,7 @@ pub(crate) fn inspect(s:&Session<'_>,p:Player)->Result<&'static str,&'static str
         s.check_player(p)?;
         states[i]=if !s.flag(VALID,&[u64::from(w.hash)])? || !s.flag(GUN,&[u64::from(w.hash)])?{State::Unavailable}
         else if !owned(s,p,w.hash)?{State::NotOwned}
-        else if let Some(t)=target(s,p,w.hash)?{State::Reserve(current(s,p,t.ammo)?,t.max)}
+        else if let Some(t)=target(s,p,w.hash)?{State::Reserve(current(s,p,t.ammo)?,t.max,t.ammo)}
         else{State::Owned};
     }
     s.check_player(p)?;
@@ -198,9 +199,39 @@ pub(crate) fn state_label(player:Option<Player>,index:u8)->String{
         Some(State::Unavailable)=>"Sample: unavailable in current build".into(),
         Some(State::NotOwned)=>"Sample: not owned".into(),
         Some(State::Owned)=>"Sample: owned; reserve unavailable".into(),
-        Some(State::Reserve(n,max))=>format!("Sample reserve: {n} / {max}"),
+        Some(State::Reserve(n,max,_))=>format!("Sample reserve: {n} / {max}"),
         _=>"Refresh owned firearms first".into(),
     }
+}
+// The menu can draft a reserve floor only from a fresh owned-weapon sample.
+pub(crate) fn sampled_reserve(player:Option<Player>,index:u8)->Option<(i32,i32,u32)>{
+    let view=(*VIEW.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|v|Some(v.player)==player&&v.at.elapsed()<std::time::Duration::from_secs(30))?;
+    match view.states.get(usize::from(index))?{
+        State::Reserve(amount,max,ammo)=>Some((*amount,*max,*ammo)),
+        _=>None,
+    }
+}
+pub(crate) fn adjust_reserve(value:i32,max:i32,direction:i32)->i32{
+    (i64::from(value)+50*i64::from(direction.signum())).clamp(0,i64::from(max.max(0))) as i32
+}
+pub(crate) fn raise_selected(s:&Session<'_>,p:Player,index:u8,minimum:i32,expected_max:i32,expected_ammo:u32)->Result<&'static str,&'static str>{
+    s.preflight(REQUIRED)?;
+    alive(s,p)?;
+    let w=GUNS.get(usize::from(index)).ok_or("Unknown firearm index.")?;
+    let (_,max,ammo)=sampled_reserve(Some(p),index).ok_or("Firearm sample expired; refresh catalog.")?;
+    if max!=expected_max||ammo!=expected_ammo||!(1..=max).contains(&minimum){
+        return Err("Reserve draft invalid or changed; refresh catalog.");
+    }
+    let t=target(s,p,w.hash)?.ok_or("Selected firearm no longer owned or reserve unavailable.")?;
+    if t.max!=expected_max||t.ammo!=expected_ammo{
+        invalidate();
+        return Err("Ammo pool or capacity changed; refresh catalog.");
+    }
+    // Never lower an existing shared reserve, even if it changed after sampling.
+    raise_target(s,p,t,minimum,false)?;
+    s.check_player(p)?;
+    Ok("Selected firearm reserve verified at or above requested amount.")
 }
 pub(crate) fn max_selected(s:&Session<'_>,p:Player,index:u8)->Result<&'static str,&'static str>{
     s.preflight(REQUIRED)?;
@@ -213,6 +244,13 @@ pub(crate) fn max_selected(s:&Session<'_>,p:Player,index:u8)->Result<&'static st
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn reserve_editor_stays_within_reported_capacity(){
+        assert_eq!(adjust_reserve(0,120,1),50);
+        assert_eq!(adjust_reserve(100,120,1),120);
+        assert_eq!(adjust_reserve(10,120,-1),0);
+        assert_eq!(adjust_reserve(i32::MAX,120,1),120);
+        assert_eq!(adjust_reserve(10,0,1),0);
+    }
     #[test] fn shared_ammo_uses_highest_reported_capacity(){
         let mut v=Vec::new();
         merge(&mut v,Target{ammo:1,max:50,weapon:10});
