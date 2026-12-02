@@ -19,6 +19,13 @@ const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Page { Home,Player,HealthEditor,Assists,Statistics,CapacityTools,Fitness,Cash,Vehicle,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,Equipment,AmmoPools,World,Weather,Experiments,FitnessTest,FocusTest,WeaponTest,SpawnTest,ClipTest }
 impl Page {
+    fn protection_scope(self)->Option<trainer::ProtectionScope>{
+        match self{
+            Self::Player=>Some(trainer::ProtectionScope::Player),
+            Self::VehicleProtection=>Some(trainer::ProtectionScope::Vehicle),
+            _=>None,
+        }
+    }
     fn parent(self)->Option<Self>{
         Some(match self {
             Self::Home=>return None,
@@ -454,6 +461,14 @@ impl Nav {
                 };
                 let label=match a {
                     Action::ToggleAssist(mode)=>format!("{}: {}",mode.label(),if assist::enabled(self.player,mode){"ON"}else{"OFF"}),
+                    Action::TogglePlayerDamageProtection=>format!("Player damage protection: {}",trainer::protection_label(
+                        trainer::sampled_protection(self.player,trainer::ProtectionScope::Player).and_then(|v|v.damage_protected))),
+                    Action::ToggleVehicleDamageProtection=>format!("Vehicle damage protection: {}",trainer::protection_label(
+                        trainer::sampled_protection(self.player,trainer::ProtectionScope::Vehicle).and_then(|v|v.damage_protected))),
+                    Action::ToggleTyreProtection=>format!("Tyre protection: {}",trainer::protection_label(
+                        trainer::sampled_protection(self.player,trainer::ProtectionScope::Vehicle).and_then(|v|v.tyres_protected))),
+                    Action::VehicleLock(lock)=>format!("{} vehicle [{}]",if lock{"Lock"}else{"Unlock"},trainer::sampled_lock_label(
+                        trainer::sampled_protection(self.player,trainer::ProtectionScope::Vehicle).and_then(|v|v.lock))),
                     Action::GrantCash(amount)=>format!("Add {} (transaction)",cash::amount_label(amount)),
                     _=>a.label().into(),
                 };
@@ -701,7 +716,7 @@ pub(crate) fn run(module:usize) {
     loop {
         let mut msg=MSG::default();
         while unsafe { PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE) }!=0 {
-            if msg.message==WM_QUIT { if let Some(file)=location_file.as_mut(){file.flush();} return; }
+            if msg.message==WM_QUIT { trainer::protection_interest(None);if let Some(file)=location_file.as_mut(){file.flush();} return; }
             unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
         let mut edges=[false;7];
@@ -738,6 +753,12 @@ pub(crate) fn run(module:usize) {
                 else if edges[4] { n.adjust(1); }
             }
         }
+        // Lease read-only native sampling only while the matching page is
+        // visible. The script thread expires interest if the UI stalls.
+        let scope=if foreground.is_some()&&open{
+            NAV.lock().unwrap_or_else(|e|e.into_inner()).page.protection_scope()
+        }else{None};
+        trainer::protection_interest(scope);
         if let Some(r)=foreground.filter(|_|open) {
             let pos=(r.left+24,r.top+48);
             if !shown || location!=Some(pos) {

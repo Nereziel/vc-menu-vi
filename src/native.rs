@@ -500,4 +500,5 @@ extern "system" fn update_detour(collection:*mut c_void) {
     let pending=PENDING.try_lock().map_or(true,|p|p.is_some());
     let foreground=had_request || pending || crate::teleport::busy() || crate::cash::busy() || crate::experiments::busy() || crate::acquisition::busy() || crate::spawn::busy();
     if let Some(message)=crate::assist::tick(&session,foreground){status(message);}
+    trainer::tick_protection(&session,foreground||crate::experiments::capturing());
 }

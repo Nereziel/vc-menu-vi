@@ -313,6 +313,107 @@ fn check_vehicle(s:&Session<'_>,p:Player,v:Guid)->Result<(),&'static str>{
     if vehicle(s,p)?!=v{return Err("Current vehicle changed.");}
     Ok(())
 }
+// Read-only protection snapshots, requested by the visible menu page.
+// The UI only publishes interest; the serialized script dispatcher owns
+// every native read. No continuous enforcement of damage/tyre flags.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ProtectionScope { Player,Vehicle }
+#[derive(Clone,Copy)]
+pub(crate) struct ProtectionSample{
+    player:Player,scope:ProtectionScope,at:std::time::Instant,
+    pub damage_protected:Option<bool>,pub tyres_protected:Option<bool>,pub lock:Option<u32>,
+}
+#[derive(Default)]
+struct ProtectionView{
+    interest:Option<(ProtectionScope,std::time::Instant)>,
+    last_probe:Option<std::time::Instant>,
+    sample:Option<ProtectionSample>,
+    generation:u64,
+}
+static PROTECTION_VIEW:std::sync::Mutex<ProtectionView>=std::sync::Mutex::new(ProtectionView{
+    interest:None,last_probe:None,sample:None,generation:0,
+});
+const PROTECTION_LEASE:std::time::Duration=std::time::Duration::from_secs(1);
+const PROTECTION_INTERVAL:std::time::Duration=std::time::Duration::from_millis(500);
+impl ProtectionView{
+    fn interest(&mut self,scope:Option<ProtectionScope>,now:std::time::Instant){
+        let previous=self.interest.filter(|(_,at)|now.saturating_duration_since(*at)<PROTECTION_LEASE).map(|(scope,_)|scope);
+        if previous!=scope||scope.is_none()&&self.interest.is_some(){
+            self.generation=self.generation.wrapping_add(1);
+            self.sample=None;
+            self.last_probe=None;
+        }
+        self.interest=scope.map(|scope|(scope,now));
+    }
+    fn current_scope(&self,now:std::time::Instant)->Option<ProtectionScope>{
+        self.interest.filter(|(_,at)|now.saturating_duration_since(*at)<PROTECTION_LEASE).map(|(scope,_)|scope)
+    }
+    fn sampled(&self,player:Option<Player>,scope:ProtectionScope,now:std::time::Instant)->Option<ProtectionSample>{
+        if self.current_scope(now)!=Some(scope){return None;}
+        self.sample.filter(|sample|Some(sample.player)==player&&sample.scope==scope
+            &&now.saturating_duration_since(sample.at)<PROTECTION_LEASE)
+    }
+}
+pub(crate) fn protection_interest(scope:Option<ProtectionScope>){
+    PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner()).interest(scope,std::time::Instant::now());
+}
+pub(crate) fn sampled_protection(player:Option<Player>,scope:ProtectionScope)->Option<ProtectionSample>{
+    PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner()).sampled(player,scope,std::time::Instant::now())
+}
+fn invalidate_protection(){
+    let mut view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    view.sample=None;view.last_probe=None;
+    view.generation=view.generation.wrapping_add(1);
+}
+pub(crate) fn protection_label(value:Option<bool>)->&'static str{
+    match value{Some(true)=>"ON",Some(false)=>"OFF",None=>"?"}
+}
+pub(crate) fn sampled_lock_label(value:Option<u32>)->String{
+    match value{Some(1)=>"unlocked".into(),Some(2)=>"locked".into(),Some(v)=>format!("state {v}"),None=>"?".into()}
+}
+fn read_protection(s:&Session<'_>,p:Player,scope:ProtectionScope)->Result<ProtectionSample,&'static str>{
+    s.preflight(&[HEALTH_GET])?;
+    s.check_player(p)?;
+    if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?){return Err("Player unavailable.");}
+    let entity=match scope{
+        ProtectionScope::Player=>p.ped,
+        ProtectionScope::Vehicle=>{
+            s.preflight(&[VEHICLE_GET,IN_VEHICLE])?;
+            vehicle(s,p)?
+        }
+    };
+    let damage_protected=s.preflight(&[CAN_DAMAGE]).and_then(|_|s.flag(CAN_DAMAGE,&entity.0)).ok().map(|v|!v);
+    let (tyres_protected,lock)=if scope==ProtectionScope::Vehicle{
+        // Tyre getter is already used by the manual toggle; it is less
+        // strongly identified in NativeDB than the damage and lock getters.
+        (s.preflight(&[TYRES_BURST_GET]).and_then(|_|s.flag(TYRES_BURST_GET,&entity.0)).ok().map(|v|!v),
+         s.preflight(&[LOCK_GET]).and_then(|_|s.scalar(LOCK_GET,&entity.0)).ok())
+    }else{(None,None)};
+    if scope==ProtectionScope::Vehicle{check_vehicle(s,p,entity)?;}else{s.check_player(p)?;}
+    Ok(ProtectionSample{player:p,scope,at:std::time::Instant::now(),damage_protected,tyres_protected,lock})
+}
+pub(crate) fn tick_protection(s:&Session<'_>,paused:bool){
+    if paused{
+        // Do not publish a previously sampled flag while a write or a
+        // diagnostic/streaming job may be changing it.
+        let mut view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+        view.sample=None;
+        return;
+    }
+    let now=std::time::Instant::now();
+    let (scope,generation)={
+        let mut view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+        let Some(scope)=view.current_scope(now) else{view.sample=None;return;};
+        if view.last_probe.is_some_and(|at|now.saturating_duration_since(at)<PROTECTION_INTERVAL){return;}
+        view.last_probe=Some(now);
+        (scope,view.generation)
+    };
+    let sample=crate::native::player_snapshot().and_then(|p|read_protection(s,p,scope).ok());
+    let mut view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    if view.generation==generation&&view.current_scope(std::time::Instant::now())==Some(scope){
+        view.sample=sample;
+    }
+}
 // Scarlett model keys are 64-bit. Seat indices are signed: -1 is the
 // driver, 0 is the first passenger. The UI uses a zero-based ordinal.
 const SEAT_LIMIT:usize=64;
@@ -764,6 +865,10 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
     s.preflight(action.required())?;
     s.check_player(p)?;
     let [lo,hi]=p.ped.0;
+    if matches!(action,Action::TogglePlayerDamageProtection|Action::ToggleVehicleDamageProtection|
+        Action::ToggleTyreProtection|Action::VehicleLock(_)){
+        invalidate_protection();
+    }
     // Never present a stale status sample after a manual vehicle mutation.
     if matches!(action,Action::ServiceVehicle|Action::RepairVehicle|Action::CleanVehicle|
         Action::StartEngine|Action::StopEngine|Action::CloseVehicleDoors|Action::RefillFuel|
@@ -1041,6 +1146,27 @@ mod tests{
         assert_eq!(seat_label(0),"Driver");
         assert!(!Action::InspectSeats.experimental());
         assert!(!Action::MoveSeat(Guid([1,2]),1).experimental());
+    }
+    #[test] fn protection_snapshot_is_scoped_and_expires(){
+        let now=std::time::Instant::now();
+        let player=Player{ped:Guid([1,2]),index:0,character:0x2FE5AF54};
+        let other=Player{ped:Guid([3,4]),index:0,character:0x257E5BAC};
+        let mut view=ProtectionView::default();
+        view.interest(Some(ProtectionScope::Vehicle),now);
+        view.sample=Some(ProtectionSample{player,scope:ProtectionScope::Vehicle,at:now,
+            damage_protected:Some(true),tyres_protected:None,lock:Some(2)});
+        assert_eq!(view.sampled(Some(player),ProtectionScope::Vehicle,now).unwrap().damage_protected,Some(true));
+        assert!(view.sampled(Some(other),ProtectionScope::Vehicle,now).is_none());
+        assert!(view.sampled(Some(player),ProtectionScope::Player,now).is_none());
+        assert!(view.sampled(Some(player),ProtectionScope::Vehicle,now+PROTECTION_LEASE).is_none());
+        view.interest(Some(ProtectionScope::Player),now);
+        assert!(view.sample.is_none());
+        view.interest(None,now);
+        assert!(view.current_scope(now).is_none());
+        assert_eq!(protection_label(Some(true)),"ON");
+        assert_eq!(protection_label(Some(false)),"OFF");
+        assert_eq!(protection_label(None),"?");
+        assert_eq!(sampled_lock_label(Some(7)),"state 7");
     }
     #[test] fn resource_refills_use_validated_live_values(){
         assert!(valid_health_sample([200,100]));
