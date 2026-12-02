@@ -27,6 +27,7 @@ jobs:
             target/x86_64-pc-windows-msvc/release/dxgi.dll
             Cargo.lock
             README.md
+            vc-menu-vi.ini
             LICENSE
             THIRD_PARTY.md
             licenses/

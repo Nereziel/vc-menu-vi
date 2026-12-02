@@ -53,8 +53,8 @@ struct Job {player:Player,index:u8,weapon:u32,transaction:Option<u32>,submitted:
 static JOB:Mutex<Option<Job>>=Mutex::new(None);
 pub(crate) fn prepare(s:&Session<'_>){
     let _=WORKERS.set((||{
-        if std::env::var("VCMENU_EXPERIMENTAL_INVENTORY").as_deref()!=Ok("1"){
-            return Err("Set VCMENU_EXPERIMENTAL_INVENTORY=1 before launch.");
+        if !crate::config::get().weapon_acquisition{
+            return Err("Weapon acquisition disabled in vc-menu-vi.ini.");
         }
         let resolve=s.internal_entry(RESOLVE_PED,true)?;
         let inventory=s.internal_entry(GET_INVENTORY,true)?;
@@ -69,7 +69,7 @@ fn workers()->Result<&'static Workers,&'static str>{
 }
 pub(crate) fn busy()->bool{BUSY.load(Ordering::Acquire)}
 pub(crate) fn can_acquire()->bool{
-    workers().is_ok()&&!busy()&&!BLOCKED.load(Ordering::Acquire)&&!experiments::capturing()
+    crate::config::get().weapon_acquisition&&workers().is_ok()&&!busy()&&!BLOCKED.load(Ordering::Acquire)&&!experiments::capturing()
 }
 pub(crate) fn state_label()->&'static str{
     if busy(){"Inventory test: pending ownership readback"}

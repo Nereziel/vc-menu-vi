@@ -379,6 +379,7 @@ impl Session<'_> {
 }
 
 pub(crate) fn submit(action:Action) {
+    if !action.allowed(crate::config::get()){status("Experiment disabled in vc-menu-vi.ini.");return;}
     if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
     if crate::cash::busy() || crate::experiments::busy() || crate::acquisition::busy() { return; } // preserve in-flight status
     if matches!(action,Action::TestAcquireWeapon(_)) && !crate::acquisition::can_acquire(){

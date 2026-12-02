@@ -14,7 +14,8 @@ cargo build --release --target x86_64-pc-windows-msvc
 
 Copy `target/x86_64-pc-windows-msvc/release/dxgi.dll` beside the actual
 DXGI-loading game/host executable. Back up any existing local DXGI proxy;
-do not overwrite another mod. No loader, assets, INI or RVA JSON is required.
+do not overwrite another mod. No loader, assets or RVA JSON is required.
+The optional vc-menu-vi.ini controls experimental features; the standard menu works without it.
 The proxy forwards the 19 known DXGI exports to the system DLL. It does not
 chain other proxies. Delete the local DLL after closing the game to uninstall.
 Set environment variable `VC_MENU_VI=0` before launch to use forwarding only.
@@ -28,6 +29,23 @@ process**, not an injected DX12-rendered overlay: use windowed/borderless mode.
 Keyboard input is not suppressed in the game yet. Fullscreen-exclusive
 display, controller support and DPI scaling are not implemented.
 
+## Optional configuration
+
+`vc-menu-vi.ini` is loaded once on the first opening of the menu, from the directory of the actual DXGI-loading host executable (the same directory as the local proxy DLL). If missing, an all-off template is created without overwriting an existing file. The build artifact also contains the template. The normal menu never needs the INI. All experimental pages and actions are disabled by default, including the Experiments root category. Edit the file with the host closed and restart to apply changes.
+
+```ini
+[experiments]
+fitness_saved = false
+fitness_native = false
+focus = false
+forward_teleport = false
+infinite_clip = false
+weapon_acquisition = false
+diagnostics = false
+```
+
+Set only the needed flags to `true`. `fitness_saved` controls the saved level editor; `fitness_native` controls the native capture/replay page (including the saved-level readback used by that test). `focus`, `forward_teleport`, `infinite_clip` and `weapon_acquisition` each enable their own test. `diagnostics` exposes the export-only menu if no other tests are enabled; enabled test pages always retain diagnostic export. No setting starts an action automatically. Values must be `true` or `false`, missing keys are off, and unknown/duplicate keys, malformed or unreadable files disable all experiments. A warning is shown on the root menu; the original config is preserved. No reload while the game is running. The old inventory environment-variable opt-in is replaced by `weapon_acquisition = true`.
+
 ## Initial scope
 
 - Player: refill health, stamina and body vitals individually or together;
@@ -39,7 +57,7 @@ display, controller support and DPI scaling are not implemented.
   The ammo assist is in Equipment only; Disable all auto assists stops every mode.
 - Statistics: refresh current/paired capacity ranks, draft and apply a 0–100
   value to one capacity, Boost all capacities +10 and Max all capacities.
-- Experiments / Fitness (saved stats): edit saved Strength (1–5), Cardio
+- Optional Experiments / Fitness (saved stats), enabled by `fitness_saved`: edit saved Strength (1–5), Cardio
   (1–4), Focus (1–4), or Max all Fitness levels. Left/Right changes a draft;
   Enter applies it. Refresh is independent of capacity ranks.
 - Statistics / Cash Transaction: read the active character's balance and add
@@ -60,7 +78,7 @@ display, controller support and DPI scaling are not implemented.
   and max the selected owned firearm's reserve without switching weapons.
   Normal reload is deliberately omitted.
 - Optional World: 12:00 / 00:00.
-- Experiments / Diagnostics: native Fitness observation and one-shot test, saved Fitness editor,
+- Optional Experiments / Diagnostics (hidden unless enabled in the INI): native Fitness observation and one-shot test, saved Fitness editor,
   special ability charge and raw before/after test, opt-in single-firearm acquisition test,
   5 m forward teleport, optional diagnostic log export.
 - Automatic Lucia/Jason detection; no raw ped pointer passed as a native GUID.
@@ -89,6 +107,7 @@ src/trainer.rs    small typed action set
 src/assist.rs     opt-in, bounded native resource maintenance
 src/equipment.rs  checked, deduplicated ammo refill for owned catalog firearms
 src/acquisition.rs opt-in known-build single-firearm inventory transaction test
+src/config.rs      optional immutable experiment settings, default off
 src/stats.rs      active-character rank and save-stat readback
 src/cash.rs       isolated Scarlett reward transaction backend
 src/teleport.rs   bounded native streaming job, per-protagonist location slots
@@ -139,7 +158,7 @@ Fitness uses the native integer save-stat getter and setter for the active prota
 Saved locations has four independent slots for each protagonist. Left/Right selects the slot; Save replaces that slot, Teleport loads it, Clear erases it. Locations are persisted to vc-menu-vi-locations-v1.txt beside the host executable. Disk reads/writes run on the UI thread, never the game script dispatcher. The file is size/version/range checked; invalid files or external changes detected before a write are preserved, and locations then remain session-only. Save/Clear updates memory first; check the Storage row for disk status. Previous teleport origin remains session-only. A write failure can leave the prior disk version unchanged. The file is shared by game saves in this installation, not indexed by save game. Return to previous teleport origin records the actual position immediately before an issued move, including vehicle position when occupied; it can be used after a failed move readback too. Returning also records the departure so it can alternate between two places. Coordinates samples the current XYZ from the script dispatcher, then Left/Right adjusts X/Y with 1/10/100/1000 m steps. The teleport finds ground using the same bounded streaming/readback routine as waypoint; exact Z is deliberately not user-editable. Numeric bounds are not proof that a location is inside the playable map. Use free roam, not missions, interiors, boats or aircraft. All paths require live testing.
 
 ### No reload test (optional)
-The Experiments menu exposes explicit ON/OFF requests for the active protagonist using [WEAPON::_SET_PED_INFINITE_AMMO_CLIP](https://gta6.gg/natives/0x494358BE0455E1F9/) (`0x494358BE0455E1F9`, two GUID cells and a boolean, void return). No getter or live gameplay verification is available, so the trainer does not display a claimed actual ON/OFF state, repeat the write, or apply it to another protagonist. Turn it OFF before switching characters or restart the game to clear the process state. This is separate from auto reserve ammo; disabling all auto assists does not undo the test flag.
+With `infinite_clip = true`, the Experiments menu exposes explicit ON/OFF requests for the active protagonist using [WEAPON::_SET_PED_INFINITE_AMMO_CLIP](https://gta6.gg/natives/0x494358BE0455E1F9/) (`0x494358BE0455E1F9`, two GUID cells and a boolean, void return). No getter or live gameplay verification is available, so the trainer does not display a claimed actual ON/OFF state, repeat the write, or apply it to another protagonist. Turn it OFF before switching characters or restart the game to clear the process state. This is separate from auto reserve ammo; disabling all auto assists does not undo the test flag.
 
 ### Basic resource and vehicle controls
 
@@ -154,5 +173,5 @@ Vehicle health is normalized on Scarlett 1.0.2.1. Repair invokes the fixed nativ
 The old assumed Focus setter (0x74C5D2DAF356C98E) is removed: its meaning is not established by NativeDB. The documented special ability amount getter returned 10.0 in an upstream test, not a normalized fraction. Experiments / Special ability test samples enabled/active flags and raw amounts for slots 0 and 1; Charge calls VI_CHARGE_SPECIAL_ABILITY (0x8C63A2329E25363C) once per enabled, inactive slot using the script-observed arguments 1.0, false, false. Raw before/after values are shown and exported, but do not establish a full meter; no forced ability activation or automatic recharge. The legacy Menyoo buff hashes are unnamed and have alternative interpretations in NativeDB, so no buff grant/removal is claimed. The firearm browser uses the existing 50-key catalog and explicit sample refresh (expires after 30 seconds), validates ownership/capacity again at the actual write, and does not equip or grant weapons. Acquisition is a separate opt-in test. Shared reserve changes from this browser invalidate the cached sample. All new in-game calls still need gameplay testing.
 
 ### Experimental single-firearm acquisition (default OFF)
-Back up the game save. This is **not live-verified** in this Rust trainer. To enable it, launch the game/emulator host with environment variable `VCMENU_EXPERIMENTAL_INVENTORY=1` (for example in PowerShell, `$env:VCMENU_EXPERIMENTAL_INVENTORY = '1'`, then start the host from that same shell). Open Experiments / Weapon acquisition test, select a catalog firearm, optionally refresh ownership, then select Acquire and press Enter twice within five seconds. The selection, protagonist and worker checks are performed again on the script dispatcher. No new weapon is equipped automatically.
+Back up the game save. This is **not live-verified** in this Rust trainer. To enable it, set `weapon_acquisition = true` in `vc-menu-vi.ini` under `[experiments]`, then restart the host. Open Experiments / Weapon acquisition test, select a catalog firearm, optionally refresh ownership, then select Acquire and press Enter twice within five seconds. The selection, protagonist and worker checks are performed again on the script dispatcher. No new weapon is equipped automatically.
 The request uses the upstream Scarlett 1.0.2.1 internal inventory transaction worker, not a guessed async script context or a collection that can replace the existing loadout. Three documented worker RVAs and a sentinel are restricted to the already pinned PE image and checked for function-entry/fingerprint consistency. The request layout is checked at compile time. Upstream static research and its C++ implementation are linked in THIRD_PARTY.md. This Rust path has **no SEH recovery** for an engine access violation and the inventory request can still crash or change a save unexpectedly. It submits one request, polls ownership at 100 ms intervals for up to eight seconds, does not auto-retry an invalid transaction or timeout, and blocks further acquisitions until restart if ownership is unconfirmed or the player changes. Other queued native writes and assists pause while polling. An issued transaction may still settle after a timeout; check the save and inventory. No arbitrary item grants, bulk give-all, or spawn worker.

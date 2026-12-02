@@ -21,7 +21,7 @@ guessed signatures and advertised features are not proof of working gameplay.
 
 One Rust x64 DLL named `dxgi.dll` beside the DXGI-loading executable.
 The system DXGI module and its original ABI are preserved. No game code in
-DllMain, no launcher, no runtime dependency on ScriptHook, no mandatory config.
+DllMain, no launcher, no runtime dependency on ScriptHook, no mandatory config. An optional INI controls visibility and authorization for each experimental group.
 Insert toggles the menu. Start with a compact nonactivating Win32 menu;
 move to an in-swapchain DX12 UI only after validating the native runtime.
 
@@ -105,4 +105,7 @@ The old unnamed normalized Focus setter is removed: NativeDB identifies a differ
 The UI thread owns a versioned location file; script actions only mutate mutex-protected in-memory slots and increment a revision. Flush snapshots the slot array without holding the mutex during disk I/O, checks the baseline file, then writes a same-directory temporary file and renames it. Invalid, oversized or externally changed files detected before a write are not overwritten. There is no multi-instance writer lock. The previous origin remains transient.
 
 ### Opt-in inventory acquisition test
-The native-first dispatcher has one more isolated exact-build exception: the documented gta6master inventory transaction worker. Default-off environment opt-in and double confirmation gate a single catalog firearm, with current-protagonist and stable inventory identity checks, preflight and reviewed request layout. No arbitrary item or collection grant. No retries; ownership readback is bounded and uncertainty locks further requests for the session. While pending it participates in the same foreground exclusion as cash and teleport. The Rust worker does not recover SEH faults; executable/fingerprint checks and static reverse engineering do not prove gameplay or save safety.
+The native-first dispatcher has one more isolated exact-build exception: the documented gta6master inventory transaction worker. Default-off INI opt-in and double confirmation gate a single catalog firearm, with current-protagonist and stable inventory identity checks, preflight and reviewed request layout. No arbitrary item or collection grant. No retries; ownership readback is bounded and uncertainty locks further requests for the session. While pending it participates in the same foreground exclusion as cash and teleport. The Rust worker does not recover SEH faults; executable/fingerprint checks and static reverse engineering do not prove gameplay or save safety.
+
+### Optional experiment settings
+The first Insert opening loads or creates the all-off INI beside the host executable on the UI thread. The settings are immutable for the host lifetime, without a reload path that could hide an active observer or test flag. A malformed, oversized or unreadable file fails closed; no existing file is rewritten. The root omits Experiments unless any flag is enabled; subpages/actions are filtered independently. The same action authorization is checked at mailbox submission and at execution. The inventory worker is not prepared unless its own flag is enabled. Diagnostics export alone can be enabled without authorizing any write or replay. The template is shipped in CI artifacts; no new native or RVA is introduced by this change.

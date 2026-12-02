@@ -1,5 +1,5 @@
 //! Deliberately small, native-first set of Story Mode actions.
-use crate::{acquisition,assist,cash,equipment,experiments,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
+use crate::{acquisition,assist,cash,config,equipment,experiments,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
 const HEALTH_MAX:u64=0x17CDB10CB8FF5BE9;
@@ -62,10 +62,19 @@ pub(crate) enum Action {
     RefillAllVitals,BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
 }
 impl Action {
-    pub(crate) fn experimental(self)->bool{
-        matches!(self,Self::Focus|Self::InspectFocus|Self::Forward|Self::InspectFitness|Self::SetFitness(..)|Self::MaxFitness(..)
-            |Self::StartFitnessTrace|Self::ReplayFitness(_)|Self::TestInfiniteClip(_)|Self::TestAcquireWeapon(_))
+    pub(crate) fn allowed(self,cfg:config::Settings)->bool{
+        match self {
+            Self::InspectFitness=>cfg.fitness_saved||cfg.fitness_native,
+            Self::SetFitness(..)|Self::MaxFitness(..)=>cfg.fitness_saved,
+            Self::StartFitnessTrace|Self::ReplayFitness(_)=>cfg.fitness_native,
+            Self::Focus|Self::InspectFocus=>cfg.focus,
+            Self::Forward=>cfg.forward_teleport,
+            Self::TestInfiniteClip(_)=>cfg.infinite_clip,
+            Self::TestAcquireWeapon(_)=>cfg.weapon_acquisition,
+            _=>true,
+        }
     }
+    pub(crate) fn experimental(self)->bool{!self.allowed(config::Settings::default())}
     pub(crate) fn label(self)->&'static str {
         match self {
             Self::Health=>"Refill health",
@@ -302,6 +311,7 @@ fn upright(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
 }
 
 pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static str,&'static str> {
+    if !action.allowed(config::get()){return Err("Experiment disabled in vc-menu-vi.ini.");}
     s.preflight(action.required())?;
     s.check_player(p)?;
     let [lo,hi]=p.ped.0;
@@ -497,6 +507,34 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn config_gates_all_experimental_actions(){
+        let off=config::Settings::default();
+        for action in [Action::InspectFitness,Action::SetFitness(0,1,0),Action::MaxFitness([0;3]),
+            Action::StartFitnessTrace,Action::ReplayFitness(1),Action::Focus,Action::InspectFocus,
+            Action::Forward,Action::TestInfiniteClip(true),Action::TestInfiniteClip(false),Action::TestAcquireWeapon(0)]{
+            assert!(action.experimental());
+            assert!(!action.allowed(off));
+        }
+        for action in [Action::Health,Action::Waypoint,Action::GrantCash(100),Action::RepairVehicle,
+            Action::MaxOwnedAmmo,Action::InspectStats,Action::ToggleAssist(assist::Mode::Ammo)]{
+            assert!(!action.experimental());
+            assert!(action.allowed(off));
+        }
+        let trace=config::Settings{fitness_native:true,..off};
+        assert!(Action::InspectFitness.allowed(trace));
+        assert!(Action::ReplayFitness(1).allowed(trace));
+        assert!(!Action::SetFitness(0,1,0).allowed(trace));
+        let saved=config::Settings{fitness_saved:true,..off};
+        assert!(Action::SetFitness(0,1,0).allowed(saved));
+        assert!(Action::InspectFitness.allowed(saved));
+        assert!(!Action::StartFitnessTrace.allowed(saved));
+        let weapon=config::Settings{weapon_acquisition:true,..off};
+        assert!(Action::TestAcquireWeapon(0).allowed(weapon));
+        assert!(!Action::TestInfiniteClip(true).allowed(weapon));
+        let diag=config::Settings{diagnostics:true,..off};
+        assert!(!Action::TestAcquireWeapon(0).allowed(diag));
+        assert!(!Action::Focus.allowed(diag));
+    }
     #[test] fn scarlett_vehicle_health_is_normalized(){
         assert!(normalized_vehicle_health(0.0));
         assert!(normalized_vehicle_health(1.0));

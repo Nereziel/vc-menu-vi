@@ -1,6 +1,6 @@
 //! Compact, categorized, in-process Win32 UI. Insert opens and closes it.
-use crate::{acquisition,assist,cash,equipment,experiments,native,stats,teleport,trainer::{self,Action}};
-use std::sync::Mutex;
+use crate::{acquisition,assist,cash,config,equipment,experiments,native,stats,teleport,trainer::{self,Action}};
+use std::sync::{Mutex,OnceLock};
 use std::time::{Duration,Instant};
 use windows_sys::Win32::{
     Foundation::{HWND,LPARAM,LRESULT,RECT,WPARAM},
@@ -68,15 +68,44 @@ const EQUIPMENT:&[Item]=&[Item::Action(Action::RefillAmmo),Item::Action(Action::
     Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Page(Page::FirearmCatalog),Item::Back];
 const FIREARM_CATALOG:&[Item]=&[Item::Action(Action::InspectWeapons),Item::FirearmCategory,Item::FirearmChoice,Item::FirearmInfo,Item::MaxSelectedAmmo,Item::Back];
 const WORLD:&[Item]=&[Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Back];
+fn page_allowed(page:Page,cfg:config::Settings)->bool{
+    match page {
+        Page::Experiments=>cfg.any(),
+        Page::Fitness=>cfg.fitness_saved,
+        Page::FitnessTest=>cfg.fitness_native,
+        Page::FocusTest=>cfg.focus,
+        Page::WeaponTest=>cfg.weapon_acquisition,
+        _=>true,
+    }
+}
+fn visible(item:Item,cfg:config::Settings)->bool{
+    match item {
+        Item::Page(p)=>page_allowed(p,cfg),
+        Item::Action(a)=>a.allowed(cfg),
+        _=>true,
+    }
+}
+static EXPERIMENT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
+const HIDDEN_PAGE:&[Item]=&[Item::Back];
 fn items(p:Page)->&'static [Item] {
-    match p { Page::Home=>HOME,Page::Player=>PLAYER,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,Page::VehicleProtection=>VEHICLE_PROTECTION,
-        Page::Experiments=>EXPERIMENTS,Page::FitnessTest=>FITNESS_TEST,Page::FocusTest=>FOCUS_TEST,Page::WeaponTest=>WEAPON_TEST,
-        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::FirearmCatalog=>FIREARM_CATALOG,Page::World=>WORLD }
+    let cfg=config::get();
+    if !page_allowed(p,cfg){return HIDDEN_PAGE;}
+    match p {
+        // Experiments is the last root item. With default settings even its
+        // category is absent. The settings cannot change after first open.
+        Page::Home=>if cfg.any(){HOME}else{&HOME[..HOME.len()-1]},
+        Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
+        Page::Player=>PLAYER,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,Page::VehicleProtection=>VEHICLE_PROTECTION,
+        Page::FitnessTest=>FITNESS_TEST,Page::FocusTest=>FOCUS_TEST,Page::WeaponTest=>WEAPON_TEST,
+        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::FirearmCatalog=>FIREARM_CATALOG,Page::World=>WORLD
+    }
 }
 struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,replay_arm:Option<(u64,Instant)>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,acquire_arm:Option<(u8,Instant)> }
 static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],fitness_draft:[None;3],player:None,replay_arm:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,acquire_arm:None});
 impl Nav {
     fn sync(&mut self) {
+        if !page_allowed(self.page,config::get()){self.page=Page::Home;self.selected=0;self.replay_arm=None;self.acquire_arm=None;}
+        self.selected=self.selected.min(items(self.page).len()-1);
         let p=native::player_snapshot();
         if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.acquire_arm=None; self.coord_draft=None; self.slot=0; }
         if self.replay_arm.is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(5)){self.replay_arm=None;}
@@ -148,7 +177,7 @@ impl Nav {
         if !matches!(items(self.page)[self.selected],Item::Replay){self.replay_arm=None;}
         if !matches!(items(self.page)[self.selected],Item::AcquireWeapon){self.acquire_arm=None;}
         match items(self.page)[self.selected] {
-            Item::Page(p)=>{ self.page=p; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
+            Item::Page(p)=>{ if !page_allowed(p,config::get()){return;} self.page=p; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
                 if p==Page::Fitness && self.fitness().is_none() {native::submit(Action::InspectFitness);}
                 if p==Page::Coordinates {self.coord_draft=None;native::submit(Action::InspectPosition);}
             },
@@ -243,10 +272,10 @@ impl Nav {
     }
     fn row(&self,item:Item)->(String,bool) {
         match item {
-            Item::Page(p)=>(format!("{}  >",p.name()),true),
+            Item::Page(p)=>(format!("{}  >",p.name()),page_allowed(p,config::get())),
             Item::Back=>("Back".into(),true),
             Item::Action(a)=>{
-                let available=native::has_all(a.required()) && if a==Action::CancelTeleport {
+                let available=a.allowed(config::get()) && native::has_all(a.required()) && if a==Action::CancelTeleport {
                     teleport::busy()
                 } else {
                     self.player.is_some() && !teleport::busy() && !cash::busy() && !experiments::busy() && !acquisition::busy()
@@ -379,7 +408,8 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
                 unsafe { SetBkMode(dc,TRANSPARENT as i32); }
                 text(dc,14,13,"VC MENU VI   /   NATIVE TRAINER",rgb(239,244,251));
                 text(dc,14,37,&native::state(),rgb(151,187,209));
-                text(dc,14,62,&format!("{}   |   Story Mode",n.page.name()),rgb(151,187,209));
+                let subtitle=if n.page==Page::Home {config::warning().map(str::to_owned)}else{None};
+                text(dc,14,62,&subtitle.unwrap_or_else(||format!("{}   |   Story Mode",n.page.name())),rgb(151,187,209));
                 for (i,item) in items(n.page).iter().copied().enumerate() {
                     let y=FIRST+i as i32*ROW;
                     if i==n.selected { paint_rect(dc,RECT{left:6,top:y,right:WIDTH-6,bottom:y+ROW-1},rgb(44,79,103)); }
@@ -444,7 +474,7 @@ pub(crate) fn run(module:usize) {
             if edges[0] {
                 open=!open;
                 {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.replay_arm=None;n.acquire_arm=None;}
-                if open { native::request_init(); }
+                if open { config::init(); native::request_init(); }
             }
             if open {
                 let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
@@ -475,5 +505,29 @@ pub(crate) fn run(module:usize) {
         }
         if let Some(file)=location_file.as_mut(){file.flush();}
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod config_menu_tests{
+    use super::*;
+    #[test] fn hidden_by_default_and_independent_menu_groups(){
+        let off=config::Settings::default();
+        assert_eq!(HOME.iter().filter(|&&i|visible(i,off)).count(),6);
+        assert!(!page_allowed(Page::Experiments,off));
+        for p in [Page::Fitness,Page::FitnessTest,Page::FocusTest,Page::WeaponTest]{
+            assert!(!page_allowed(p,off));
+        }
+        let focus=config::Settings{focus:true,..off};
+        let entries:Vec<_>=EXPERIMENTS.iter().copied().filter(|&i|visible(i,focus)).collect();
+        assert_eq!(entries.len(),3);
+        assert!(matches!(entries[0],Item::Page(Page::FocusTest)));
+        assert!(matches!(entries[1],Item::ExportLog));
+        assert!(matches!(entries[2],Item::Back));
+        let diag=config::Settings{diagnostics:true,..off};
+        assert!(page_allowed(Page::Experiments,diag));
+        assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,diag)).count(),2);
+        let all=config::Settings{fitness_saved:true,fitness_native:true,focus:true,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,diagnostics:true};
+        assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,all)).count(),9);
     }
 }
