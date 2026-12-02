@@ -1,7 +1,7 @@
 //! Compact, categorized, in-process Win32 UI. Insert opens and closes it.
-use crate::{cash,native,stats,teleport,trainer::Action};
+use crate::{cash,experiments,native,stats,teleport,trainer::Action};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration,Instant};
 use windows_sys::Win32::{
     Foundation::{HWND,LPARAM,LRESULT,RECT,WPARAM},
     Graphics::Gdi::{BeginPaint,EndPaint,CreateSolidBrush,DeleteObject,FillRect,GetStockObject,
@@ -17,21 +17,27 @@ const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,Statistics,Fitness,Cash,Vehicle,Teleport,Equipment,World }
+enum Page { Home,Player,Statistics,Fitness,Cash,Vehicle,Teleport,Equipment,World,Experiments,FitnessTest }
 impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",
-            Self::Fitness=>"Fitness (experimental)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::Teleport=>"Teleport",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
+            Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",
+            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::Teleport=>"Teleport",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
     }
 }
 #[derive(Clone,Copy)]
-enum Item { Page(Page),Action(Action),Rank(u8),Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,Back }
+enum Item { Page(Page),Action(Action),Rank(u8),Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,
+    TraceToggle,TraceState,TraceLast,Replay,SampleBefore,SampleAfter,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
-    Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World)];
-const PLAYER:&[Item]=&[Item::Action(Action::Health),Item::Action(Action::Stamina),Item::Action(Action::Focus),
+    Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
+const PLAYER:&[Item]=&[Item::Action(Action::Health),Item::Action(Action::Stamina),
     Item::Action(Action::TogglePlayerInvincible),Item::Action(Action::ClearWanted),Item::Back];
 const STATS:&[Item]=&[Item::Action(Action::InspectStats),Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
-    Item::Page(Page::Fitness),Item::Page(Page::Cash),Item::Back];
+    Item::Page(Page::Cash),Item::Back];
+const EXPERIMENTS:&[Item]=&[Item::Page(Page::FitnessTest),Item::Page(Page::Fitness),Item::Action(Action::Focus),
+    Item::Action(Action::Forward),Item::ExportLog,Item::Back];
+const FITNESS_TEST:&[Item]=&[Item::TraceToggle,Item::TraceState,Item::TraceLast,Item::Replay,
+    Item::SampleBefore,Item::SampleAfter,Item::Action(Action::InspectFitness),Item::ExportLog,Item::Back];
 const FITNESS:&[Item]=&[Item::Action(Action::InspectFitness),Item::Level(0),Item::Level(1),Item::Level(2),
     Item::MaxFitness,Item::FitnessWarning,Item::Back];
 const CASH:&[Item]=&[Item::CashBalance,Item::CashState,Item::Action(Action::InspectCash),
@@ -40,20 +46,22 @@ const CASH:&[Item]=&[Item::CashBalance,Item::CashState,Item::Action(Action::Insp
     Item::Action(Action::GrantCash(cash::AMOUNTS[4])),Item::Back];
 const VEHICLE:&[Item]=&[Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
     Item::Action(Action::StartEngine),Item::Action(Action::RefillFuel),Item::Action(Action::ToggleVehicleInvincible),Item::Back];
-const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Action(Action::Forward),Item::Action(Action::SavePosition),
+const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Action(Action::SavePosition),
     Item::Action(Action::ReturnPosition),Item::Action(Action::CancelTeleport),Item::Back];
 const EQUIPMENT:&[Item]=&[Item::Action(Action::Armor),Item::Action(Action::RefillAmmo),Item::Back];
 const WORLD:&[Item]=&[Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Back];
 fn items(p:Page)->&'static [Item] {
     match p { Page::Home=>HOME,Page::Player=>PLAYER,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,
+        Page::Experiments=>EXPERIMENTS,Page::FitnessTest=>FITNESS_TEST,
         Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Equipment=>EQUIPMENT,Page::World=>WORLD }
 }
-struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player> }
-static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],fitness_draft:[None;3],player:None});
+struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,replay_arm:Option<(u64,Instant)> }
+static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],fitness_draft:[None;3],player:None,replay_arm:None});
 impl Nav {
     fn sync(&mut self) {
         let p=native::player_snapshot();
-        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; }
+        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; }
+        if self.replay_arm.is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(5)){self.replay_arm=None;}
         let levels=self.fitness().map_or([None;3],|v|v.levels);
         for (i,draft) in self.fitness_draft.iter_mut().enumerate() {
             if draft.is_some_and(|(_,expected)|levels[i]!=Some(expected)){*draft=None;}
@@ -74,6 +82,7 @@ impl Nav {
         Some((self.draft[i as usize].unwrap_or(pair[0].max(pair[1])),pair))
     }
     fn move_by(&mut self,d:i32) {
+        self.replay_arm=None;
         let n=items(self.page).len();
         self.selected=if d<0 {(self.selected+n-1)%n} else {(self.selected+1)%n};
     }
@@ -86,7 +95,7 @@ impl Nav {
                 }
             },
             Item::Level(i)=>{
-                if native::has_all(stats::FITNESS_WRITE) && !teleport::busy() && !cash::busy() {
+                if native::has_all(stats::FITNESS_WRITE) && !teleport::busy() && !cash::busy() && !experiments::busy() {
                     if let Some((current,expected))=self.level(i) {
                         let value=(i32::from(current)+d).clamp(0,i32::from(stats::LEVEL_MAX[i as usize])) as u8;
                         self.fitness_draft[i as usize]=Some((value,expected));
@@ -97,10 +106,12 @@ impl Nav {
         }
     }
     fn back(&mut self) {
-        self.page=if matches!(self.page,Page::Cash|Page::Fitness) {Page::Statistics} else {Page::Home}; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
+        self.page=match self.page {Page::Cash=>Page::Statistics,Page::Fitness|Page::FitnessTest=>Page::Experiments,_=>Page::Home};
+        self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None;
     }
     fn activate(&mut self) {
         self.sync();
+        if !matches!(items(self.page)[self.selected],Item::Replay){self.replay_arm=None;}
         match items(self.page)[self.selected] {
             Item::Page(p)=>{ self.page=p; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
                 if p==Page::Fitness && self.fitness().is_none() {native::submit(Action::InspectFitness);}
@@ -113,7 +124,7 @@ impl Nav {
             },
             Item::Rank(i)=>{
                 if let Some((value,expected))=self.rank(i) {
-                    if self.draft[i as usize].is_some() {
+                    if self.draft[i as usize].is_some() && !experiments::busy() {
                         native::submit(Action::SetRank(i,value,expected));
                         self.draft[i as usize]=None;
                     }
@@ -137,6 +148,29 @@ impl Nav {
                     }
                 }
             },
+            Item::TraceToggle=>{
+                if experiments::capturing(){
+                    experiments::stop();
+                    native::status("Capture stopped. Review latest call; export or test.");
+                } else if self.row(Item::TraceToggle).1 {native::submit(Action::StartFitnessTrace);}
+            },
+            Item::Replay=>{
+                if self.row(Item::Replay).1 {
+                    if let Some((id,label))=experiments::replay_choice(self.player){
+                        if self.replay_arm.is_some_and(|(armed,at)|armed==id && at.elapsed()<=Duration::from_secs(5)){
+                            self.replay_arm=None;
+                            native::submit(Action::ReplayFitness(id));
+                        }else{
+                            self.replay_arm=Some((id,Instant::now()));
+                            native::status(format!("Test {label}? Enter again within 5s. Effects unknown."));
+                        }
+                    }
+                }
+            },
+            Item::ExportLog=>{
+                native::status(match experiments::export(){Ok(p)=>format!("Diagnostics saved: {}",p.display()),Err(e)=>e});
+            },
+            Item::TraceState|Item::TraceLast|Item::SampleBefore|Item::SampleAfter|
             Item::FitnessWarning|Item::CashBalance|Item::CashState=>{},
         }
     }
@@ -148,7 +182,7 @@ impl Nav {
                 let available=native::has_all(a.required()) && if a==Action::CancelTeleport {
                     teleport::busy()
                 } else {
-                    self.player.is_some() && !teleport::busy() && !cash::busy()
+                    self.player.is_some() && !teleport::busy() && !cash::busy() && !experiments::busy()
                         && (a!=Action::ReturnPosition || self.player.is_some_and(teleport::has_saved))
                         && match a {Action::InspectCash=>cash::available(),Action::GrantCash(_)=>cash::can_grant(),_=>true}
                 };
@@ -160,7 +194,7 @@ impl Nav {
                     else { format!("{}/{}",pair[0],pair[1]) }
                 });
                 (format!("{}: {}",stats::NAMES[i as usize],value),
-                    native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy() && !cash::busy())
+                    native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy() && !cash::busy() && !experiments::busy())
             },
             Item::CashBalance=>(cash::balance_label(self.player),false),
             Item::CashState=>(cash::transaction_label(self.player),false),
@@ -171,10 +205,26 @@ impl Nav {
                     else {format!("{} / {max}",expected+1)}
                 });
                 (format!("{}: {label}",stats::LEVEL_NAMES[i as usize]),
-                    native::has_all(stats::FITNESS_WRITE) && self.level(i).is_some() && !teleport::busy() && !cash::busy())
+                    native::has_all(stats::FITNESS_WRITE) && self.level(i).is_some() && !teleport::busy() && !cash::busy() && !experiments::busy())
             },
             Item::MaxFitness=>("Max all Fitness levels".into(),
-                native::has_all(stats::FITNESS_WRITE) && self.all_levels().is_some() && !teleport::busy() && !cash::busy()),
+                native::has_all(stats::FITNESS_WRITE) && self.all_levels().is_some() && !teleport::busy() && !cash::busy() && !experiments::busy()),
+            Item::TraceToggle=>(if experiments::capturing(){"Stop native capture"}else{"Start native capture"}.into(),
+                experiments::capturing() || (native::has_all(experiments::TRACE_REQUIRED) && self.player.is_some()
+                    && !teleport::busy() && !cash::busy() && !experiments::busy())),
+            Item::TraceState=>(experiments::trace_label(),false),
+            Item::TraceLast=>(experiments::last_label(),false),
+            Item::Replay=>{
+                let choice=experiments::replay_choice(self.player);
+                let label=choice.as_ref().map_or("Replay: record recent small Fitness call".into(),|(id,label)|{
+                    if self.replay_arm.is_some_and(|(armed,_)|armed==*id){format!("CONFIRM {label}")}
+                    else{format!("Test {label}")}
+                });
+                (label,choice.is_some() && native::has_all(stats::FITNESS_READ) && !teleport::busy() && !cash::busy() && !experiments::busy())
+            },
+            Item::SampleBefore=>(experiments::result_label(true,self.player),false),
+            Item::SampleAfter=>(experiments::result_label(false,self.player),false),
+            Item::ExportLog=>("Export diagnostics log".into(),true),
             Item::FitnessWarning=>("Saved stats only; live levels may differ".into(),false),
         }
     }

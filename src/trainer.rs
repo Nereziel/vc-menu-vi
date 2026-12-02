@@ -1,5 +1,5 @@
 //! Deliberately small, native-first set of Story Mode actions.
-use crate::{cash,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
+use crate::{cash,experiments,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
 const HEALTH_MAX:u64=0x17CDB10CB8FF5BE9;
@@ -32,8 +32,13 @@ pub(crate) enum Action {
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
     InspectStats,SetRank(u8,u8,[u8;2]),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,Forward,SavePosition,ReturnPosition,CancelTeleport,Noon,Midnight,
+    StartFitnessTrace,ReplayFitness(u64),
 }
 impl Action {
+    pub(crate) fn experimental(self)->bool{
+        matches!(self,Self::Focus|Self::Forward|Self::InspectFitness|Self::SetFitness(..)|Self::MaxFitness(..)
+            |Self::StartFitnessTrace|Self::ReplayFitness(_))
+    }
     pub(crate) fn label(self)->&'static str {
         match self {
             Self::Health=>"Refill health",
@@ -51,6 +56,8 @@ impl Action {
             Self::InspectStats=>"Refresh statistics",
             Self::SetRank(..)=>"Apply capacity rank",
             Self::InspectFitness=>"Refresh Fitness",
+            Self::StartFitnessTrace=>"Start Fitness native capture",
+            Self::ReplayFitness(_)=>"Replay captured Fitness native (test)",
             Self::SetFitness(..)=>"Apply saved Fitness level",
             Self::MaxFitness(..)=>"Max all Fitness levels (experimental)",
             Self::InspectCash=>"Refresh cash balance",
@@ -86,6 +93,8 @@ impl Action {
             Self::InspectStats=>stats::READ,
             Self::SetRank(..)=>stats::WRITE,
             Self::InspectFitness=>stats::FITNESS_READ,
+            Self::StartFitnessTrace=>experiments::TRACE_REQUIRED,
+            Self::ReplayFitness(_)=>stats::FITNESS_READ,
             Self::SetFitness(..)|Self::MaxFitness(..)=>stats::FITNESS_WRITE,
             Self::InspectCash|Self::GrantCash(_)=>&[], // pinned internal worker checks in cash.rs
             Self::Waypoint=>teleport::WAYPOINT_REQUIRED,
@@ -196,6 +205,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::InspectStats=>stats::refresh(s,p),
         Action::SetRank(i,value,expected)=>stats::set_rank(s,p,i,value,expected),
         Action::InspectFitness=>stats::refresh_fitness(s,p),
+        Action::StartFitnessTrace=>experiments::start(s,p),
+        Action::ReplayFitness(id)=>experiments::replay(s,p,id),
         Action::SetFitness(i,value,expected)=>stats::set_level(s,p,i,value,expected),
         Action::MaxFitness(expected)=>stats::max_fitness(s,p,expected),
         Action::InspectCash=>cash::refresh(s,p),

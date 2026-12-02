@@ -11,6 +11,8 @@ mod trainer;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod stats;
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod experiments;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod cash;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod teleport;

@@ -126,7 +126,7 @@ fn read_level(s:&Session<'_>,scope:u32,i:usize)->Result<u8,&'static str>{
     if (0..=i32::from(LEVEL_MAX[i])).contains(&v) {Ok(v as u8)}
     else {Err("Saved fitness level outside its documented range.")}
 }
-fn collect_fitness(s:&Session<'_>,p:Player)->Result<FitnessSnapshot,&'static str>{
+pub(crate) fn collect_fitness(s:&Session<'_>,p:Player)->Result<FitnessSnapshot,&'static str>{
     s.preflight(FITNESS_READ)?;
     s.check_player(p)?;
     let owner=scope(p)?;

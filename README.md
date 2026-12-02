@@ -30,22 +30,24 @@ display, controller support and DPI scaling are not implemented.
 
 ## Initial scope
 
-- Player: refill health, stamina, experimental focus; clear wanted; one-shot
+- Player: refill health, stamina; clear wanted; one-shot
   invincibility toggle with damage-flag readback.
 - Statistics: refresh current/paired capacity ranks, draft and apply a 0–100
   value to one capacity.
-- Statistics / Fitness (experimental): edit saved Strength (1–5), Cardio
+- Experiments / Fitness (saved stats): edit saved Strength (1–5), Cardio
   (1–4), Focus (1–4), or Max all Fitness levels. Left/Right changes a draft;
   Enter applies it. Refresh is independent of capacity ranks.
 - Statistics / Cash Transaction: read the active character's balance and add
   $100, $1,000, $10,000, $100,000 or $1,000,000 using the game-owned reward
   transaction worker (not a direct cash write).
 - Vehicle: repair, clean, start engine, refill fuel, one-shot invincibility.
-- Teleport: waypoint, experimental 5 m forward move, save/return one position
+- Teleport: waypoint, save/return one position
   for the active character (process lifetime), cancel. Collision streaming,
   bounded ground query, identity checks and post-move position readback.
 - Equipment / Weapons: refill equipped armor, refill current weapon.
 - Optional World: 12:00 / 00:00.
+- Experiments / Diagnostics: native Fitness observation and one-shot test, saved Fitness editor,
+  experimental Focus refill and 5 m forward teleport, optional diagnostic log export.
 - Automatic Lucia/Jason detection; no raw ped pointer passed as a native GUID.
 
 No continuous overrides, vehicle spawning, arbitrary weapon grants,
@@ -72,6 +74,7 @@ src/trainer.rs    small typed action set
 src/stats.rs      active-character rank and save-stat readback
 src/cash.rs       isolated Scarlett reward transaction backend
 src/teleport.rs   bounded native streaming job, saved position
+src/experiments.rs opt-in Fitness native observer, bounded replay and diagnostic export
 ```
 
 No per-native RVA table: the resolver scans the mapped PE exception directory
@@ -86,7 +89,7 @@ readback; requests with no reliable readback are labeled issued, not verified.
 
 ## Status and limitations
 
-Experimental source baseline, **not yet compiled or tested against the game**.
+Windows CI builds and tests the source; **live gameplay has not been verified**.
 The Xbox native context (including return-cell count), prototype and
 script-update context are based on previous research, not a new verification.
 A resolved hash does not establish a correct ABI; native calls can crash the
@@ -104,3 +107,12 @@ Cash is deliberately not advertised as a pure native implementation. It ports th
 ### Fitness level editing (experimental)
 
 Fitness uses the native integer save-stat getter and setter for the active protagonist's existing `currentlevel` keys (muscle, cardio, focus). The UI displays one-based levels; the internal ranges are 0–4, 0–3, 0–3. Every edit checks the exact player, current value and range, and confirms immediate readback. Max all preflights all three existing values before writing any. No live `ScriptCharacterPhysique` pointer or transition native is known for Scarlett. Independent [Save Garage research](https://github.com/NotHGM/save-garage/blob/c68c09eb40224b5f3267891cbacb59bb54771111/engine/levels.py) documents a second level/points copy, and strength quarter-level progress; changing the stats alone can be overwritten by gameplay or on load. The trainer does **not** modify that record, progression counters or workout data. Saved-stat readback does not establish an actual in-game level change or durable persistence. Back up the save and compare the Fitness app before and after the edit, normal gameplay and reload. No automatic reapplication or invented RVA is used.
+
+### Experiments / Fitness native test
+
+`0xEBAF6C9480F85AE3` has three input cells (`int`, attribute hash, `int`) and no return. [ScriptHook VI NativeDB](https://github.com/modpapi/scripthook-vi/blob/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6/nativedb/db/1794606036/natives.json) lists 30 script callsites in one program, and its script hash index links the native to muscle, cardio, focus and weight. Argument meaning and side effects are not established. This may record a statistic rather than advance live Fitness. No guessed argument tuple is invoked.
+
+1. Open Experiments / Fitness native test. Start native capture in offline free roam on a backup save.
+2. Close the menu, do a normal workout or other Fitness activity, open the test page and stop capture. The opt-in observer forwards the original native unchanged and retains at most 64 recent calls; it records raw cells and the last observed protagonist, not a proven native target. Export diagnostics if no suitable call appears.
+3. A replay choice is enabled only for a recent (30 s) observed call inside UpdateAll with the same protagonist snapshot, recognized Fitness attribute (not weight), canonical cells and bounded i0=0..16/i2=1..16. These are conservative test limits, not decoded semantics. Press Enter twice within five seconds to replay the exact selected tuple once. No automatic replay, repeated boost, or arbitrary native caller. Each capture can be tested at most once. Character changes, stale records, missing readback and changed hook fingerprints refuse the test. Even replaying a genuine call can be unsafe outside its original script context. The observer remains process-lifetime pass-through when stopped; restart to remove its detour.
+4. The menu displays saved levels before and after the replay; readbacks at ~1 and ~5 seconds are logged. Other trainer actions are held during the delayed readback. These samples do not prove a live Fitness change; check the Fitness phone app and reload separately. Export diagnostics creates a timestamped `vc-menu-vi-diagnostics-*.log` beside the actual host executable, with raw arguments, observation context, and recent experiment results. No mandatory log file or per-native RVA configuration is added. Native hook install and replay remain experimental and must be live-tested.

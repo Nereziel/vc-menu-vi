@@ -153,7 +153,7 @@ static PENDING:Mutex<Option<Request>>=Mutex::new(None);
 struct Request { action:Action,target:Option<Player>,queued:Instant }
 thread_local! { static IN_UPDATE:Cell<bool>=const { Cell::new(false) }; }
 
-fn status(s:impl Into<String>) {
+pub(crate) fn status(s:impl Into<String>) {
     *RESULT.lock().unwrap_or_else(|e|e.into_inner())=s.into();
 }
 pub(crate) fn message()->String {
@@ -162,6 +162,10 @@ pub(crate) fn message()->String {
 pub(crate) fn ready()->bool { INIT.load(Ordering::Acquire)==2 }
 pub(crate) fn has_all(hashes:&[u64])->bool {
     ready() && RUNTIME.get().is_some_and(|r| hashes.iter().all(|h|r.handlers.contains_key(h)))
+}
+pub(crate) fn in_update()->bool {IN_UPDATE.with(|c|c.get())}
+pub(crate) fn try_player_snapshot()->Option<Player> {
+    PLAYER.try_lock().ok().and_then(|p|*p).filter(|(_,t)|t.elapsed()<Duration::from_secs(1)).map(|(p,_)|p)
 }
 pub(crate) fn player_snapshot()->Option<Player> {
     (*PLAYER.lock().unwrap_or_else(|e|e.into_inner()))
@@ -225,7 +229,7 @@ fn install()->Result<(),&'static str> {
 }
 
 #[repr(C)]
-struct Context {
+pub(crate) struct Context {
     args:*mut u64,
     result:*mut u64,
     arg_count:u32,
@@ -304,6 +308,20 @@ impl Session<'_> {
         self.image_page(code.address,16,true) && self.image_executable(code.address)
             && read::<[u8;16]>(code.address)==Some(code.fingerprint)
     }
+    pub(crate) fn observer_target(&self,hash:u64,expected_rva:u32)->Result<usize,&'static str>{
+        let h=self.runtime.handlers.get(&hash).ok_or("Fitness native not resolved.")?;
+        if h.rva!=expected_rva{return Err("Fitness native entry does not match reviewed Scarlett build.");}
+        self.runtime.address(*h).filter(|&a|self.image_executable(a))
+            .ok_or("Fitness native entry changed.")
+    }
+    // Only experiments.rs may call the captured original of this candidate.
+    // Caller must verify the installed hook and the observed argument shape.
+    pub(crate) unsafe fn replay_fitness_original(&self,address:usize,args:[u64;3]){
+        let mut a=Aligned(args);
+        let mut c=Context{args:a.0.as_mut_ptr(),result:std::ptr::null_mut(),arg_count:3,return_count:0};
+        let original:extern "system" fn(*mut Context)=unsafe{std::mem::transmute(address)};
+        original(&mut c);
+    }
     pub(crate) fn preflight(&self,hashes:&[u64])->Result<(),&'static str> {
         if hashes.iter().all(|h| self.runtime.handlers.get(h)
             .is_some_and(|v|self.runtime.address(*v).is_some())) { Ok(()) }
@@ -358,7 +376,7 @@ impl Session<'_> {
 
 pub(crate) fn submit(action:Action) {
     if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
-    if crate::cash::busy() { return; } // preserve the in-flight reward status
+    if crate::cash::busy() || crate::experiments::busy() { return; } // preserve in-flight status
     if matches!(action,Action::InspectCash|Action::GrantCash(_)) && !crate::cash::available() {
         status(crate::cash::unavailable_reason());return;
     }
@@ -424,7 +442,9 @@ extern "system" fn update_detour(collection:*mut c_void) {
     }
     let request=PENDING.try_lock().ok().and_then(|mut p|p.take());
     if let Some(r)=request {
-        let outcome=if crate::cash::busy() {
+        let outcome=if crate::experiments::busy() {
+            Err("Fitness test readback pending.")
+        } else if crate::cash::busy() {
             Err("Cash reward pending; no additional action issued.")
         } else if r.action==Action::CancelTeleport {
             crate::teleport::cancel(&session)
@@ -435,8 +455,11 @@ extern "system" fn update_detour(collection:*mut c_void) {
         } else if let Some(target)=r.target {
             session.check_player(target).and_then(|_|trainer::execute(&session,target,r.action))
         } else { Err("Missing action target.") };
-        status(match outcome { Ok(s)=>s.to_owned(),Err(e)=>format!("Action refused/failed: {e}") });
+        let message=match outcome { Ok(s)=>s.to_owned(),Err(e)=>format!("Action refused/failed: {e}") };
+        if r.action.experimental() {crate::experiments::note(format!("{}: {}",r.action.label(),message));}
+        status(message);
     }
     if let Some(message)=crate::teleport::tick(&session) { status(message); }
     if let Some(message)=crate::cash::tick(&session) { status(message); }
+    if let Some(message)=crate::experiments::tick(&session) { status(message); }
 }
