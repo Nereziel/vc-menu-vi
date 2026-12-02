@@ -43,7 +43,6 @@ pub(crate) struct Settings {
     pub repeat_interval_ms:u16,
     pub keys:[u16;7],
     pub fitness_saved:bool,
-    pub fitness_native:bool,
     pub focus:bool,
     pub forward_teleport:bool,
     pub infinite_clip:bool,
@@ -57,15 +56,15 @@ pub(crate) struct Settings {
 impl Default for Settings {
     fn default()->Self{
         Self{enabled:true,capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
-            repeat_interval_ms:75,keys:DEFAULT_KEYS,fitness_saved:true,fitness_native:true,
+            repeat_interval_ms:75,keys:DEFAULT_KEYS,fitness_saved:true,
             focus:true,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
             vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_radius_m:6,buffs:true,diagnostics:true}
     }
 }
 impl Settings {
-    pub(crate) fn experiments_off()->Self{Self{fitness_saved:false,fitness_native:false,focus:false,infinite_clip:false,weapon_acquisition:false,buffs:false,diagnostics:false,..Self::default()}}
+    pub(crate) fn experiments_off()->Self{Self{fitness_saved:false,focus:false,infinite_clip:false,weapon_acquisition:false,buffs:false,diagnostics:false,..Self::default()}}
     pub(crate) fn any(self)->bool{
-        self.fitness_saved||self.fitness_native||self.focus||
+        self.fitness_saved||self.focus||
         self.infinite_clip||self.weapon_acquisition||self.buffs||self.diagnostics
     }
 }
@@ -115,7 +114,9 @@ fn parse(data:&str)->Result<Settings,String>{
         let boolean=||match value{"true"=>Ok(true),"false"=>Ok(false),_=>Err(err("expected true or false"))};
         match slot{
             0=>settings.fitness_saved=boolean()?,
-            1=>settings.fitness_native=boolean()?,
+            // Retired after a reported system crash. Parse the legacy key
+            // to preserve old INIs, but never authorize capture or replay.
+            1=>{let _=boolean()?;},
             2=>settings.focus=boolean()?,
             3=>settings.forward_teleport=boolean()?,
             4=>settings.infinite_clip=boolean()?,
@@ -201,6 +202,14 @@ mod tests{
         assert!(Settings::default().any());
         assert!(!Settings::experiments_off().any());
         assert!(Settings::default().vehicle_spawn&&Settings::default().forward_teleport);
+    }
+    #[test] fn retired_capture_flag_is_accepted_but_has_no_effect(){
+        assert_eq!(parse("[experiments]\nfitness_native=true").unwrap(),Settings::default());
+        assert_eq!(parse("[experiments]\nfitness_native=false").unwrap(),Settings::default());
+        let off="[experiments]\nfitness_saved=false\nfocus=false\ninfinite_clip=false\nweapon_acquisition=false\nbuffs=false\ndiagnostics=false\nfitness_native=true";
+        assert_eq!(parse(off).unwrap(),Settings::experiments_off());
+        assert!(!parse(off).unwrap().any());
+        assert!(parse("[experiments]\nfitness_native=true\nfitness_native=false").is_err());
     }
     #[test] fn independent_settings_and_bom(){
         let s=parse("\u{feff};comment\r\n[experiments]\r\nfocus = true\r\nfitness_saved = false\r\n").unwrap();

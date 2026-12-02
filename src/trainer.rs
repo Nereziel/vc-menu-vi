@@ -114,15 +114,13 @@ pub(crate) enum Action {
     Waypoint,ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
     InspectWeather,SetWeather(Weather),ClearWeather,
-    StartFitnessTrace,ReplayFitness(u64),
     RefillAllVitals,TestAllBuffs(bool),BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
 }
 impl Action {
     pub(crate) fn allowed(self,cfg:config::Settings)->bool{
         match self {
-            Self::InspectFitness=>cfg.fitness_saved||cfg.fitness_native,
+            Self::InspectFitness=>cfg.fitness_saved,
             Self::SetFitness(..)|Self::MaxFitness(..)=>cfg.fitness_saved,
-            Self::StartFitnessTrace|Self::ReplayFitness(_)=>cfg.fitness_native,
             Self::Focus|Self::InspectFocus=>cfg.focus,
             Self::TestAllBuffs(_)=>cfg.buffs,
             Self::Forward=>cfg.forward_teleport,
@@ -181,8 +179,6 @@ impl Action {
             Self::InspectStats=>"Refresh statistics",
             Self::ApplyRanks(_)=>"Apply capacity drafts",
             Self::InspectFitness=>"Refresh Fitness",
-            Self::StartFitnessTrace=>"Start Fitness native capture",
-            Self::ReplayFitness(_)=>"Replay captured Fitness native (test)",
             Self::SetFitness(..)=>"Apply saved Fitness level",
             Self::MaxFitness(..)=>"Max all Fitness levels (experimental)",
             Self::InspectCash=>"Refresh cash balance",
@@ -257,9 +253,6 @@ impl Action {
             Self::InspectStats=>stats::READ,
             Self::ApplyRanks(_)=>stats::WRITE,
             Self::InspectFitness=>stats::FITNESS_READ,
-            // The observer owns its fingerprint check after it has patched the handler.
-            Self::StartFitnessTrace=>&[],
-            Self::ReplayFitness(_)=>stats::FITNESS_READ,
             Self::SetFitness(..)|Self::MaxFitness(..)=>stats::FITNESS_WRITE,
             Self::InspectCash|Self::GrantCash(_)=>&[], // pinned internal worker checks in cash.rs
             Self::Waypoint=>teleport::WAYPOINT_REQUIRED,
@@ -1158,8 +1151,6 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::InspectStats=>stats::refresh(s,p),
         Action::ApplyRanks(edits)=>stats::apply_drafts(s,p,edits),
         Action::InspectFitness=>stats::refresh_fitness(s,p),
-        Action::StartFitnessTrace=>experiments::start(s,p),
-        Action::ReplayFitness(id)=>experiments::replay(s,p,id),
         Action::SetFitness(i,value,expected)=>stats::set_level(s,p,i,value,expected),
         Action::MaxFitness(expected)=>stats::max_fitness(s,p,expected),
         Action::InspectCash=>cash::refresh(s,p),
@@ -1219,7 +1210,7 @@ mod tests{
     #[test] fn config_gates_all_experimental_actions(){
         let off=config::Settings::experiments_off();
         for action in [Action::InspectFitness,Action::SetFitness(0,1,0),Action::MaxFitness([0;3]),
-            Action::StartFitnessTrace,Action::ReplayFitness(1),Action::Focus,Action::InspectFocus,
+            Action::Focus,Action::InspectFocus,
             Action::TestInfiniteClip(true),Action::TestInfiniteClip(false),Action::TestAcquireWeapon(0),Action::TestAllBuffs(true),Action::TestAllBuffs(false)]{
             assert!(action.experimental());
             assert!(!action.allowed(off));
@@ -1229,14 +1220,9 @@ mod tests{
             assert!(!action.experimental());
             assert!(action.allowed(off));
         }
-        let trace=config::Settings{fitness_native:true,..off};
-        assert!(Action::InspectFitness.allowed(trace));
-        assert!(Action::ReplayFitness(1).allowed(trace));
-        assert!(!Action::SetFitness(0,1,0).allowed(trace));
         let saved=config::Settings{fitness_saved:true,..off};
         assert!(Action::SetFitness(0,1,0).allowed(saved));
         assert!(Action::InspectFitness.allowed(saved));
-        assert!(!Action::StartFitnessTrace.allowed(saved));
         let weapon=config::Settings{weapon_acquisition:true,..off};
         assert!(Action::TestAcquireWeapon(0).allowed(weapon));
         assert!(!Action::TestInfiniteClip(true).allowed(weapon));

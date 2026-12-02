@@ -73,7 +73,6 @@ pub(crate) fn toggle(s:&Session<'_>,p:Player,mode:Mode)->Result<&'static str,&'s
             return Ok("Automatic assist disabled.");
         }
     }
-    if crate::experiments::capturing(){return Err("Stop native capture before enabling automatic assists.");}
     s.preflight(mode.required())?;
     alive(s,p)?;
     let vehicle=if mode==Mode::VehicleRepair{Some(trainer::vehicle(s,p)?)}else{None};
@@ -90,7 +89,6 @@ pub(crate) fn toggle(s:&Session<'_>,p:Player,mode:Mode)->Result<&'static str,&'s
     Ok("Automatic assist enabled for this player.")
 }
 pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
-    if crate::experiments::capturing(){return Err("Stop native capture before enabling automatic assists.");}
     s.preflight(Action::RefillAllVitals.required())?;
     alive(s,p)?;
     maintain(s,p,Mode::Health,None)?;
@@ -127,7 +125,7 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->Option<String>{
             return Some("Automatic assists stopped: player changed or script updates paused.".into());
         }
         a.last_tick=now;
-        if foreground_job || crate::experiments::capturing(){
+        if foreground_job{
             a.next=now+Duration::from_millis(250);
             return None;
         }

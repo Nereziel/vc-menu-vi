@@ -106,7 +106,6 @@ fn denial(player:Option<Player>,index:u8)->Option<&'static str>{
     if !crate::config::get().weapon_acquisition{return Some("Weapon acquisition disabled in INI.");}
     if busy(){return Some("Inventory test: pending ownership readback");}
     if let Err(e)=workers(){return Some(e);}
-    if experiments::capturing(){return Some("Inventory test: stop Fitness capture");}
     let Some(p)=player else{return Some("Waiting for a valid Story Mode player.");};
     let Some(weapon)=equipment::weapon_hash(index) else{return Some("Unknown catalog firearm.");};
     let recovery=RECOVERY.lock().unwrap_or_else(|e|e.into_inner());
@@ -125,7 +124,6 @@ pub(crate) fn unresolved(player:Option<Player>,index:u8)->bool{
 pub(crate) fn state_label()->&'static str{
     if busy(){"Inventory test: pending ownership readback"}
     else if let Err(e)=workers(){e}
-    else if experiments::capturing(){"Inventory test: stop Fitness capture"}
     else{
         let r=RECOVERY.lock().unwrap_or_else(|e|e.into_inner());
         r.global_denial(Instant::now()).unwrap_or(if r.pending.is_empty(){

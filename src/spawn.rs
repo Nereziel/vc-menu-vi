@@ -102,13 +102,12 @@ fn workers()->Result<&'static Workers,&'static str>{
 }
 pub(crate) fn busy()->bool{BUSY.load(Ordering::Acquire)}
 pub(crate) fn available()->bool{
-    config::get().vehicle_spawn&&workers().is_ok()&&!BLOCKED.load(Ordering::Acquire)&&!experiments::capturing()
+    config::get().vehicle_spawn&&workers().is_ok()&&!BLOCKED.load(Ordering::Acquire)
 }
 pub(crate) fn state_label()->&'static str{
     if busy(){"Spawn: loading / observing"}
     else if BLOCKED.load(Ordering::Acquire){"Spawn: uncertain outcome; restart required"}
     else if let Err(e)=workers(){e}
-    else if experiments::capturing(){"Spawn: stop Fitness capture"}
     else{"Spawn: enabled; stop on foot on clear ground"}
 }
 fn check_workers(s:&Session<'_>,w:&Workers)->Result<(),&'static str>{

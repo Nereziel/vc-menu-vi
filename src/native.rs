@@ -153,7 +153,6 @@ static PENDING:Mutex<Option<Request>>=Mutex::new(None);
 struct Request { action:Action,target:Option<Player>,queued:Instant }
 thread_local! {
     static IN_UPDATE:Cell<bool>=const { Cell::new(false) };
-    static IN_ORIGINAL_UPDATE:Cell<bool>=const { Cell::new(false) };
 }
 
 pub(crate) fn status(s:impl Into<String>) {
@@ -165,10 +164,6 @@ pub(crate) fn message()->String {
 pub(crate) fn ready()->bool { INIT.load(Ordering::Acquire)==2 }
 pub(crate) fn has_all(hashes:&[u64])->bool {
     ready() && RUNTIME.get().is_some_and(|r| hashes.iter().all(|h|r.handlers.contains_key(h)))
-}
-pub(crate) fn in_update()->bool {IN_ORIGINAL_UPDATE.with(|c|c.get())}
-pub(crate) fn try_player_snapshot()->Option<Player> {
-    PLAYER.try_lock().ok().and_then(|p|*p).filter(|(_,t)|t.elapsed()<Duration::from_secs(1)).map(|(p,_)|p)
 }
 pub(crate) fn player_snapshot()->Option<Player> {
     (*PLAYER.lock().unwrap_or_else(|e|e.into_inner()))
@@ -313,20 +308,6 @@ impl Session<'_> {
         self.image_page(code.address,16,true) && self.image_executable(code.address)
             && read::<[u8;16]>(code.address)==Some(code.fingerprint)
     }
-    pub(crate) fn observer_target(&self,hash:u64,expected_rva:u32)->Result<usize,&'static str>{
-        let h=self.runtime.handlers.get(&hash).ok_or("Fitness native not resolved.")?;
-        if h.rva!=expected_rva{return Err("Fitness native entry does not match reviewed Scarlett build.");}
-        self.runtime.address(*h).filter(|&a|self.image_executable(a))
-            .ok_or("Fitness native entry changed.")
-    }
-    // Only experiments.rs may call the captured original of this candidate.
-    // Caller must verify the installed hook and the observed argument shape.
-    pub(crate) unsafe fn replay_fitness_original(&self,address:usize,args:[u64;3]){
-        let mut a=Aligned(args);
-        let mut c=Context{args:a.0.as_mut_ptr(),result:std::ptr::null_mut(),arg_count:3,return_count:0};
-        let original:extern "system" fn(*mut Context)=unsafe{std::mem::transmute(address)};
-        original(&mut c);
-    }
     pub(crate) fn preflight(&self,hashes:&[u64])->Result<(),&'static str> {
         if hashes.iter().all(|h| self.runtime.handlers.get(h)
             .is_some_and(|v|self.runtime.address(*v).is_some())) { Ok(()) }
@@ -382,7 +363,7 @@ impl Session<'_> {
 pub(crate) fn submit(action:Action) {
     if !action.allowed(crate::config::get()){status("Feature disabled in vc-menu-vi.ini.");return;}
     if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
-    if crate::cash::busy() || crate::experiments::busy() || crate::acquisition::busy() { return; } // preserve in-flight status
+    if crate::cash::busy() || crate::acquisition::busy() { return; } // preserve in-flight status
     if action==Action::CancelSpawn{
         if !crate::spawn::busy(){status("No active vehicle spawn.");return;}
         if let Ok(mut p)=PENDING.try_lock(){
@@ -449,9 +430,7 @@ extern "system" fn update_detour(collection:*mut c_void) {
         original(collection); return;
     }
     let _recursion=Recursion;
-    IN_ORIGINAL_UPDATE.with(|c|c.set(true));
     original(collection);
-    IN_ORIGINAL_UPDATE.with(|c|c.set(false));
     if !ready() || EXECUTING.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {
         return;
     }
@@ -473,8 +452,6 @@ extern "system" fn update_detour(collection:*mut c_void) {
             crate::spawn::cancel(&session)
         } else if crate::spawn::busy() {
             Err("Vehicle spawn pending.")
-        } else if crate::experiments::busy() {
-            Err("Fitness test readback pending.")
         } else if crate::acquisition::busy() {
             Err("Inventory transaction readback pending.")
         } else if crate::cash::busy() {
@@ -496,11 +473,10 @@ extern "system" fn update_detour(collection:*mut c_void) {
     if let Some(message)=crate::cash::tick(&session) { status(message); }
     if let Some(message)=crate::acquisition::tick(&session) { status(message); }
     if let Some(message)=crate::spawn::tick(&session) { status(message); }
-    if let Some(message)=crate::experiments::tick(&session) { status(message); }
     // Do not maintain resources during queued actions, streaming jobs, cash
-    // transactions, or Fitness diagnostics. No competing native writes.
+    // or inventory transactions. No competing native writes.
     let pending=PENDING.try_lock().map_or(true,|p|p.is_some());
-    let foreground=had_request || pending || crate::teleport::busy() || crate::cash::busy() || crate::experiments::busy() || crate::acquisition::busy() || crate::spawn::busy();
+    let foreground=had_request || pending || crate::teleport::busy() || crate::cash::busy() || crate::acquisition::busy() || crate::spawn::busy();
     if let Some(message)=crate::assist::tick(&session,foreground){status(message);}
-    trainer::tick_protection(&session,foreground||crate::experiments::capturing());
+    trainer::tick_protection(&session,foreground);
 }
