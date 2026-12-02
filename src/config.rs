@@ -13,12 +13,13 @@ pub(crate) struct Settings {
     pub forward_teleport:bool,
     pub infinite_clip:bool,
     pub weapon_acquisition:bool,
+    pub vehicle_spawn:bool,
     pub diagnostics:bool,
 }
 impl Settings {
     pub(crate) fn any(self)->bool{
         self.fitness_saved||self.fitness_native||self.focus||self.forward_teleport||
-        self.infinite_clip||self.weapon_acquisition||self.diagnostics
+        self.infinite_clip||self.weapon_acquisition||self.vehicle_spawn||self.diagnostics
     }
 }
 struct Loaded {settings:Settings,warning:Option<String>}
@@ -49,6 +50,7 @@ fn parse(data:&str)->Result<Settings,String>{
             "infinite_clip"=>(16,&mut settings.infinite_clip),
             "weapon_acquisition"=>(32,&mut settings.weapon_acquisition),
             "diagnostics"=>(64,&mut settings.diagnostics),
+            "vehicle_spawn"=>(128,&mut settings.vehicle_spawn),
             _=>return Err(err("unknown setting")),
         };
         if seen&bit!=0{return Err(err("duplicate setting"));}
@@ -110,6 +112,7 @@ mod tests{
         assert!(s.any());
         assert!(parse("[experiments]\nweapon_acquisition=true").unwrap().weapon_acquisition);
         assert!(parse("[experiments]\ndiagnostics=true").unwrap().diagnostics);
+        assert!(parse("[experiments]\nvehicle_spawn=true").unwrap().vehicle_spawn);
     }
     #[test] fn reject_entire_invalid_config(){
         for data in [

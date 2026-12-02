@@ -31,18 +31,18 @@ pub(crate) const STEPS:[i32;4]=[1,10,100,1000];
 
 #[repr(C,align(16))]
 #[derive(Clone,Copy,Debug)]
-struct Vec3 { x:f32,y:f32,z:f32,padding:f32 }
+pub(crate) struct Vec3 { pub x:f32,pub y:f32,pub z:f32,padding:f32 }
 impl Vec3 {
-    fn new(x:f32,y:f32,z:f32)->Self { Self{x,y,z,padding:0.0} }
-    fn valid(self)->bool { [self.x,self.y,self.z].into_iter().all(|v|v.is_finite() && v.abs()<100_000.0) }
-    fn slots(self)->[u64;2] {
+    pub(crate) fn new(x:f32,y:f32,z:f32)->Self { Self{x,y,z,padding:0.0} }
+    pub(crate) fn valid(self)->bool { [self.x,self.y,self.z].into_iter().all(|v|v.is_finite() && v.abs()<100_000.0) }
+    pub(crate) fn slots(self)->[u64;2] {
         [u64::from(self.x.to_bits()) | (u64::from(self.y.to_bits())<<32),u64::from(self.z.to_bits())]
     }
     fn decode(r:[u64;4])->Result<Self,&'static str>{
         let v=Self::new(f32::from_bits(r[0] as u32),f32::from_bits((r[0]>>32) as u32),f32::from_bits(r[1] as u32));
         if v.valid() { Ok(v) } else { Err("Invalid native vector.") }
     }
-    fn distance(self,other:Self)->f32 {
+    pub(crate) fn distance(self,other:Self)->f32 {
         ((self.x-other.x).powi(2)+(self.y-other.y).powi(2)+(self.z-other.z).powi(2)).sqrt()
     }
 }
@@ -86,7 +86,7 @@ fn decode_slots(data:&str)->Result<Slots,&'static str>{
         let number=|k:usize|fields[k].parse::<f32>().map_err(|_|"Invalid location number.");
         let position=Vec3::new(number(2)?,number(3)?,number(4)?);
         let heading=number(5)?;
-        if !position.valid() || !heading.is_finite() || heading.abs()>360.0 || out[i][j].is_some(){
+        if !position.valid() || !valid_heading(heading) || out[i][j].is_some(){
             return Err("Invalid or duplicate saved location.");
         }
         out[i][j]=Some(Saved{position,heading});
@@ -208,13 +208,14 @@ fn target(s:&Session<'_>,p:Player)->Result<Guid,&'static str>{
     let [a,b]=p.ped.0;
     Ok(s.optional_guid(VEHICLE,&[a,b,0])?.unwrap_or(p.ped))
 }
-fn coords(s:&Session<'_>,e:Guid)->Result<Vec3,&'static str>{
+pub(crate) fn coords(s:&Session<'_>,e:Guid)->Result<Vec3,&'static str>{
     let [a,b]=e.0;
     Vec3::decode(s.call(COORDS,&[a,b,1],2)?)
 }
-fn heading(s:&Session<'_>,e:Guid)->Result<f32,&'static str>{
+pub(crate) fn valid_heading(h:f32)->bool{h.is_finite()&&h.abs()<=std::f32::consts::TAU+0.001}
+pub(crate) fn heading(s:&Session<'_>,e:Guid)->Result<f32,&'static str>{
     let h=s.float(HEADING,&e.0)?;
-    if h.abs()<=360.0 { Ok(h) } else { Err("Invalid entity heading.") }
+    if valid_heading(h) { Ok(h) } else { Err("Invalid entity heading in radians.") }
 }
 pub(crate) fn save(s:&Session<'_>,p:Player,slot:u8)->Result<&'static str,&'static str> {
     let i=owner(p.character).ok_or("Unknown protagonist.")?;
@@ -383,7 +384,7 @@ mod tests {
     #[test] fn persistent_location_codec_is_strict(){
         let mut slots=EMPTY;
         slots[0][0]=Some(Saved{position:Vec3::new(-12.125,345.0,7.5),heading:0.25});
-        slots[1][3]=Some(Saved{position:Vec3::new(1.0,2.0,3.0),heading:-90.0});
+        slots[1][3]=Some(Saved{position:Vec3::new(1.0,2.0,3.0),heading:-std::f32::consts::FRAC_PI_2});
         let data=encode_slots(slots);
         let decoded=decode_slots(&data).unwrap();
         assert_eq!(encode_slots(decoded),data);
@@ -394,7 +395,7 @@ mod tests {
             "VCMENU_LOCATIONS_V1\nlucia 0 1 2 3 4\n",
             "VCMENU_LOCATIONS_V1\njason 5 1 2 3 4\n",
             "VCMENU_LOCATIONS_V1\njason 1 NaN 2 3 4\n",
-            "VCMENU_LOCATIONS_V1\nlucia 1 1 2 3 361\n",
+            "VCMENU_LOCATIONS_V1\nlucia 1 1 2 3 90\n",
             "VCMENU_LOCATIONS_V1\nlucia 1 1 2 3 4\nlucia 1 1 2 3 4\n",
         ]{assert!(decode_slots(malformed).is_err());}
         assert!(decode_slots(&"x".repeat(4097)).is_err());

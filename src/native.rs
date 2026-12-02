@@ -50,7 +50,7 @@ pub(crate) fn read<T:Copy>(address:usize)->Option<T> {
         Some(unsafe { v.assume_init() })
     } else { None }
 }
-fn read_vec(address:usize,size:usize)->Option<Vec<u8>> {
+pub(crate) fn read_vec(address:usize,size:usize)->Option<Vec<u8>> {
     if !(1..=IMAGE_SIZE as usize).contains(&size) { return None; }
     let mut bytes=vec![0u8;size];
     read_raw(address,bytes.as_mut_ptr().cast(),size).then_some(bytes)
@@ -216,6 +216,7 @@ fn install()->Result<(),&'static str> {
     // Optional internal reward workers must not prevent ordinary native initialization.
     crate::cash::prepare(&Session {runtime:&runtime});
     crate::acquisition::prepare(&Session {runtime:&runtime});
+    crate::spawn::prepare(&Session {runtime:&runtime});
     status(format!("Resolved {} unique handlers; {} ambiguous hashes excluded.",runtime.handlers.len(),resolved.ambiguous));
     RUNTIME.set(runtime).map_err(|_|"Native runtime already installed.")?;
     let target=address as *mut c_void;
@@ -382,6 +383,15 @@ pub(crate) fn submit(action:Action) {
     if !action.allowed(crate::config::get()){status("Experiment disabled in vc-menu-vi.ini.");return;}
     if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
     if crate::cash::busy() || crate::experiments::busy() || crate::acquisition::busy() { return; } // preserve in-flight status
+    if action==Action::CancelSpawn{
+        if !crate::spawn::busy(){status("No active vehicle spawn.");return;}
+        if let Ok(mut p)=PENDING.try_lock(){
+            if p.is_none(){*p=Some(Request{action,target:None,queued:Instant::now()});status("Spawn stop queued.");}
+        }
+        return;
+    }
+    if crate::spawn::busy(){return;}
+    if matches!(action,Action::TestSpawnVehicle(..))&&!crate::spawn::available(){status(crate::spawn::state_label());return;}
     if matches!(action,Action::TestAcquireWeapon(_)) && !crate::acquisition::can_acquire(){
         status(crate::acquisition::state_label());return;
     }
@@ -453,7 +463,11 @@ extern "system" fn update_detour(collection:*mut c_void) {
     let request=PENDING.try_lock().ok().and_then(|mut p|p.take());
     let had_request=request.is_some();
     if let Some(r)=request {
-        let outcome=if crate::experiments::busy() {
+        let outcome=if r.action==Action::CancelSpawn {
+            crate::spawn::cancel(&session)
+        } else if crate::spawn::busy() {
+            Err("Vehicle spawn pending.")
+        } else if crate::experiments::busy() {
             Err("Fitness test readback pending.")
         } else if crate::acquisition::busy() {
             Err("Inventory transaction readback pending.")
@@ -475,10 +489,11 @@ extern "system" fn update_detour(collection:*mut c_void) {
     if let Some(message)=crate::teleport::tick(&session) { status(message); }
     if let Some(message)=crate::cash::tick(&session) { status(message); }
     if let Some(message)=crate::acquisition::tick(&session) { status(message); }
+    if let Some(message)=crate::spawn::tick(&session) { status(message); }
     if let Some(message)=crate::experiments::tick(&session) { status(message); }
     // Do not maintain resources during queued actions, streaming jobs, cash
     // transactions, or Fitness diagnostics. No competing native writes.
     let pending=PENDING.try_lock().map_or(true,|p|p.is_some());
-    let foreground=had_request || pending || crate::teleport::busy() || crate::cash::busy() || crate::experiments::busy() || crate::acquisition::busy();
+    let foreground=had_request || pending || crate::teleport::busy() || crate::cash::busy() || crate::experiments::busy() || crate::acquisition::busy() || crate::spawn::busy();
     if let Some(message)=crate::assist::tick(&session,foreground){status(message);}
 }

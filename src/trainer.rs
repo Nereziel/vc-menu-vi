@@ -1,5 +1,5 @@
 //! Deliberately small, native-first set of Story Mode actions.
-use crate::{acquisition,assist,cash,config,equipment,experiments,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
+use crate::{acquisition,assist,cash,config,equipment,experiments,spawn,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
 const HEALTH_MAX:u64=0x17CDB10CB8FF5BE9;
@@ -52,7 +52,7 @@ const CLOCK_SET:u64=0x04D21127C5AD3A60;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
     Health,Stamina,Vitals,Focus,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
-    InspectWeapons,MaxSelectedAmmo(u8),TestAcquireWeapon(u8),
+    InspectWeapons,MaxSelectedAmmo(u8),TestAcquireWeapon(u8),TestSpawnVehicle(u16,u8),CancelSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
     VehicleLock(bool),ToggleTyreProtection,
     InspectStats,SetRank(u8,u8,[u8;2]),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
@@ -71,6 +71,7 @@ impl Action {
             Self::Forward=>cfg.forward_teleport,
             Self::TestInfiniteClip(_)=>cfg.infinite_clip,
             Self::TestAcquireWeapon(_)=>cfg.weapon_acquisition,
+            Self::TestSpawnVehicle(..)|Self::CancelSpawn=>cfg.vehicle_spawn,
             _=>true,
         }
     }
@@ -95,6 +96,8 @@ impl Action {
             Self::InspectWeapons=>"Refresh owned firearm catalog",
             Self::MaxSelectedAmmo(_)=>"Max selected firearm reserve",
             Self::TestAcquireWeapon(_)=>"Acquire selected firearm (test)",
+            Self::TestSpawnVehicle(..)=>"Spawn selected vehicle (test)",
+            Self::CancelSpawn=>"Stop spawn / observation",
             Self::ClearWanted=>"Clear wanted level",
             Self::RefillAmmo=>"Refill current ammo",
             Self::MaxOwnedAmmo=>"Max owned firearm reserves",
@@ -144,6 +147,8 @@ impl Action {
             Self::InspectWeapons=>equipment::INSPECT_REQUIRED,
             Self::MaxSelectedAmmo(_)=>equipment::REQUIRED,
             Self::TestAcquireWeapon(_)=>acquisition::REQUIRED,
+            Self::TestSpawnVehicle(..)=>spawn::REQUIRED,
+            Self::CancelSpawn=>&[],
             Self::ClearWanted=>&[WANTED_GET,WANTED_CLEAR],
             Self::RefillAllVitals=>&[HEALTH_GET,HEALTH_MAX,HEALTH_SET,STAMINA_GET,STAMINA_MAX,STAMINA_SET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::BoostCapacities(_)=>stats::WRITE,
@@ -288,8 +293,9 @@ fn refill_vitals(s:&Session<'_>,p:Player)->Result<bool,&'static str>{
 fn upright(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
     let v=vehicle(s,p)?;
     let [a,b]=v.0;
-    let model=s.scalar(MODEL_GET,&v.0)?;
-    if model==0 || s.flag(MODEL_BOAT,&[u64::from(model)])? || s.flag(MODEL_TRAIN,&[u64::from(model)])?{
+    // GET_ENTITY_MODEL returns a full 64-bit model key on Scarlett.
+    let model=s.call(MODEL_GET,&v.0,1)?[0];
+    if model==0 || model==u64::MAX || s.flag(MODEL_BOAT,&[model])? || s.flag(MODEL_TRAIN,&[model])?{
         return Err("Upright is for stopped road vehicles, not boats or trains.");
     }
     if s.flag(IN_AIR,&v.0)? || !(0.0..=2.0).contains(&s.float(SPEED,&v.0)?){
@@ -417,6 +423,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::InspectWeapons=>equipment::inspect(s,p),
         Action::MaxSelectedAmmo(i)=>equipment::max_selected(s,p,i),
         Action::TestAcquireWeapon(i)=>acquisition::acquire(s,p,i),
+        Action::TestSpawnVehicle(i,distance)=>spawn::begin(s,p,i,distance),
+        Action::CancelSpawn=>spawn::cancel(s),
         Action::RepairVehicle=>{
             let v=vehicle(s,p)?;
             repair_vehicle(s,p,v,true)?;
@@ -511,7 +519,7 @@ mod tests{
         let off=config::Settings::default();
         for action in [Action::InspectFitness,Action::SetFitness(0,1,0),Action::MaxFitness([0;3]),
             Action::StartFitnessTrace,Action::ReplayFitness(1),Action::Focus,Action::InspectFocus,
-            Action::Forward,Action::TestInfiniteClip(true),Action::TestInfiniteClip(false),Action::TestAcquireWeapon(0)]{
+            Action::Forward,Action::TestInfiniteClip(true),Action::TestInfiniteClip(false),Action::TestAcquireWeapon(0),Action::TestSpawnVehicle(0,10),Action::CancelSpawn]{
             assert!(action.experimental());
             assert!(!action.allowed(off));
         }
@@ -531,6 +539,11 @@ mod tests{
         let weapon=config::Settings{weapon_acquisition:true,..off};
         assert!(Action::TestAcquireWeapon(0).allowed(weapon));
         assert!(!Action::TestInfiniteClip(true).allowed(weapon));
+        assert!(!Action::TestSpawnVehicle(0,10).allowed(weapon));
+        let spawn=config::Settings{vehicle_spawn:true,..off};
+        assert!(Action::TestSpawnVehicle(0,10).allowed(spawn));
+        assert!(Action::CancelSpawn.allowed(spawn));
+        assert!(!Action::TestAcquireWeapon(0).allowed(spawn));
         let diag=config::Settings{diagnostics:true,..off};
         assert!(!Action::TestAcquireWeapon(0).allowed(diag));
         assert!(!Action::Focus.allowed(diag));
