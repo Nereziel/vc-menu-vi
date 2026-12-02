@@ -1,6 +1,6 @@
-//! Small in-process Win32 tool window. No DirectX renderer or external loader.
-use crate::{native,trainer::ACTIONS};
-use std::sync::atomic::{AtomicUsize,Ordering};
+//! Compact, categorized, in-process Win32 UI. Insert opens and closes it.
+use crate::{native,stats,teleport,trainer::Action};
+use std::sync::Mutex;
 use std::time::Duration;
 use windows_sys::Win32::{
     Foundation::{HWND,LPARAM,LRESULT,RECT,WPARAM},
@@ -8,23 +8,121 @@ use windows_sys::Win32::{
         SelectObject,SetBkMode,SetTextColor,TextOutW,DEFAULT_GUI_FONT,PAINTSTRUCT,TRANSPARENT,
         HDC,InvalidateRect},
     System::Threading::GetCurrentProcessId,
-    UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,VK_INSERT,VK_UP,VK_DOWN,VK_RETURN,VK_BACK},
+    UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,VK_INSERT,VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,VK_RETURN,VK_BACK},
         WindowsAndMessaging::*},
 };
 
-const WIDTH:i32=390;
-const ROW:i32=27;
-const FIRST:i32=80;
-const HEIGHT:i32=FIRST+ROW*ACTIONS.len() as i32+85;
-static SELECTED:AtomicUsize=AtomicUsize::new(0);
+const WIDTH:i32=420;
+const ROW:i32=29;
+const FIRST:i32=88;
+const HEIGHT:i32=FIRST+ROW*9+90;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Page { Home,Player,Statistics,Vehicle,Teleport,Equipment,World }
+impl Page {
+    fn name(self)->&'static str {
+        match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",
+            Self::Vehicle=>"Vehicle",Self::Teleport=>"Teleport",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
+    }
+}
+#[derive(Clone,Copy)]
+enum Item { Page(Page),Action(Action),Rank(u8),Levels,Back }
+const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
+    Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World)];
+const PLAYER:&[Item]=&[Item::Action(Action::Health),Item::Action(Action::Stamina),Item::Action(Action::Focus),
+    Item::Action(Action::TogglePlayerInvincible),Item::Action(Action::ClearWanted),Item::Back];
+const STATS:&[Item]=&[Item::Action(Action::InspectStats),Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
+    Item::Levels,Item::Back];
+const VEHICLE:&[Item]=&[Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
+    Item::Action(Action::StartEngine),Item::Action(Action::RefillFuel),Item::Action(Action::ToggleVehicleInvincible),Item::Back];
+const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Action(Action::Forward),Item::Action(Action::SavePosition),
+    Item::Action(Action::ReturnPosition),Item::Action(Action::CancelTeleport),Item::Back];
+const EQUIPMENT:&[Item]=&[Item::Action(Action::Armor),Item::Action(Action::RefillAmmo),Item::Back];
+const WORLD:&[Item]=&[Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Back];
+fn items(p:Page)->&'static [Item] {
+    match p { Page::Home=>HOME,Page::Player=>PLAYER,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,
+        Page::Teleport=>TELEPORT,Page::Equipment=>EQUIPMENT,Page::World=>WORLD }
+}
+struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],player:Option<native::Player> }
+static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],player:None});
+impl Nav {
+    fn sync(&mut self) {
+        let p=native::player_snapshot();
+        if self.player!=p { self.player=p; self.draft=[None;4]; }
+    }
+    fn stats(&self)->Option<stats::Snapshot> { stats::snapshot(self.player?) }
+    fn rank(&self,i:u8)->Option<(u8,[u8;2])> {
+        let pair=self.stats()?.ranks[i as usize];
+        Some((self.draft[i as usize].unwrap_or(pair[0].max(pair[1])),pair))
+    }
+    fn move_by(&mut self,d:i32) {
+        let n=items(self.page).len();
+        self.selected=if d<0 {(self.selected+n-1)%n} else {(self.selected+1)%n};
+    }
+    fn adjust(&mut self,d:i32) {
+        self.sync();
+        if let Item::Rank(i)=items(self.page)[self.selected] {
+            if let Some((current,_))=self.rank(i) {
+                self.draft[i as usize]=Some((i32::from(current)+d*5).clamp(0,100) as u8);
+            }
+        }
+    }
+    fn back(&mut self) {
+        self.page=Page::Home; self.selected=0; self.draft=[None;4];
+    }
+    fn activate(&mut self) {
+        self.sync();
+        match items(self.page)[self.selected] {
+            Item::Page(p)=>{ self.page=p; self.selected=0; self.draft=[None;4]; },
+            Item::Back=>self.back(),
+            Item::Action(a)=>{
+                if a==Action::InspectStats { self.draft=[None;4]; }
+                native::submit(a);
+            },
+            Item::Rank(i)=>{
+                if let Some((value,expected))=self.rank(i) {
+                    if self.draft[i as usize].is_some() {
+                        native::submit(Action::SetRank(i,value,expected));
+                        self.draft[i as usize]=None;
+                    }
+                }
+            },
+            Item::Levels=>{},
+        }
+    }
+    fn row(&self,item:Item)->(String,bool) {
+        match item {
+            Item::Page(p)=>(format!("{}  >",p.name()),true),
+            Item::Back=>("Back".into(),true),
+            Item::Action(a)=>{
+                let available=native::has_all(a.required()) && if a==Action::CancelTeleport {
+                    teleport::busy()
+                } else {
+                    self.player.is_some() && !teleport::busy()
+                        && (a!=Action::ReturnPosition || self.player.is_some_and(teleport::has_saved))
+                };
+                (a.label().into(),available)
+            },
+            Item::Rank(i)=>{
+                let value=self.rank(i).map_or("refresh first".into(),|(v,pair)| {
+                    if self.draft[i as usize].is_some() { format!("{}/{}  -> {v}",pair[0],pair[1]) }
+                    else { format!("{}/{}",pair[0],pair[1]) }
+                });
+                (format!("{}: {}",stats::NAMES[i as usize],value),
+                    native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy())
+            },
+            Item::Levels=>{
+                let levels=self.stats().map_or([None;3],|v|v.levels);
+                let label=|i:usize| levels[i].map_or("?".into(),|v|v.to_string());
+                (format!("Levels: STR {} / 4   CAR {} / 3   FOC {} / 3",label(0),label(1),label(2)),false)
+            },
+        }
+    }
+}
 fn wide(s:&str)->Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 fn rgb(r:u32,g:u32,b:u32)->u32 { r|(g<<8)|(b<<16) }
-
 fn paint_rect(dc:HDC,r:RECT,color:u32) {
     let brush=unsafe { CreateSolidBrush(color) };
-    if !brush.is_null() {
-        unsafe { FillRect(dc,&r,brush); DeleteObject(brush as _); }
-    }
+    if !brush.is_null() { unsafe { FillRect(dc,&r,brush); DeleteObject(brush as _); } }
 }
 fn text(dc:HDC,x:i32,y:i32,s:&str,color:u32) {
     let v:Vec<u16>=s.encode_utf16().collect();
@@ -34,13 +132,13 @@ fn wrapped(dc:HDC,x:i32,y:i32,s:&str) {
     let mut line=String::new();
     let mut y=y;
     for word in s.split_whitespace() {
-        if line.len()+word.len()+1>55 && !line.is_empty() {
+        if line.len()+word.len()+1>58 && !line.is_empty() {
             text(dc,x,y,&line,rgb(202,211,224)); y+=17; line.clear();
         }
-        if y>HEIGHT-26 { break; }
+        if y>HEIGHT-36 { break; }
         if !line.is_empty() { line.push(' '); } line.push_str(word);
     }
-    if !line.is_empty() && y<=HEIGHT-26 { text(dc,x,y,&line,rgb(202,211,224)); }
+    if !line.is_empty() && y<=HEIGHT-36 { text(dc,x,y,&line,rgb(202,211,224)); }
 }
 unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT {
     match msg {
@@ -48,10 +146,10 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
         WM_ERASEBKGND=>1,
         WM_LBUTTONDOWN=>{
             let y=((l as u32>>16) as u16 as i16) as i32;
-            if y>=FIRST && y<FIRST+ROW*ACTIONS.len() as i32 {
-                let i=((y-FIRST)/ROW) as usize;
-                SELECTED.store(i,Ordering::Relaxed);
-                native::submit(ACTIONS[i]);
+            let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
+            if y>=FIRST && y<FIRST+ROW*items(n.page).len() as i32 {
+                n.selected=((y-FIRST)/ROW) as usize;
+                n.activate();
                 unsafe { InvalidateRect(hwnd,std::ptr::null(),0); }
             }
             0
@@ -60,29 +158,26 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
             let mut ps=PAINTSTRUCT::default();
             let dc=unsafe { BeginPaint(hwnd,&mut ps) };
             if !dc.is_null() {
+                let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
+                n.sync();
                 paint_rect(dc,RECT {left:0,top:0,right:WIDTH,bottom:HEIGHT},rgb(22,25,32));
                 paint_rect(dc,RECT {left:0,top:0,right:WIDTH,bottom:4},rgb(74,164,217));
                 let font=unsafe { GetStockObject(DEFAULT_GUI_FONT) };
                 let previous=unsafe { SelectObject(dc,font) };
                 unsafe { SetBkMode(dc,TRANSPARENT as i32); }
                 text(dc,14,13,"VC MENU VI   /   NATIVE TRAINER",rgb(239,244,251));
-                text(dc,14,39,&native::state(),rgb(151,187,209));
-                text(dc,14,59,"Story Mode only",rgb(151,187,209));
-                let selection=SELECTED.load(Ordering::Relaxed).min(ACTIONS.len()-1);
-                for (i,action) in ACTIONS.iter().copied().enumerate() {
+                text(dc,14,37,&native::state(),rgb(151,187,209));
+                text(dc,14,62,&format!("{}   |   Story Mode",n.page.name()),rgb(151,187,209));
+                for (i,item) in items(n.page).iter().copied().enumerate() {
                     let y=FIRST+i as i32*ROW;
-                    if i==selection {
-                        paint_rect(dc,RECT {left:6,top:y,right:WIDTH-6,bottom:y+ROW-1},rgb(44,79,103));
-                    }
-                    let color=if native::has_all(action.required()) && native::player_snapshot().is_some() {
-                        rgb(239,244,251)
-                    } else { rgb(125,132,147) };
-                    text(dc,14,y+6,action.label(),color);
+                    if i==n.selected { paint_rect(dc,RECT{left:6,top:y,right:WIDTH-6,bottom:y+ROW-1},rgb(44,79,103)); }
+                    let (label,available)=n.row(item);
+                    text(dc,14,y+6,&label,if available {rgb(239,244,251)} else {rgb(125,132,147)});
                 }
-                let bottom=FIRST+ROW*ACTIONS.len() as i32;
+                let bottom=FIRST+ROW*items(n.page).len() as i32;
                 paint_rect(dc,RECT {left:8,top:bottom+6,right:WIDTH-8,bottom:bottom+7},rgb(75,85,98));
                 wrapped(dc,14,bottom+12,&native::message());
-                text(dc,14,HEIGHT-20,"Insert / Back: close    Up / Down    Enter",rgb(151,187,209));
+                text(dc,14,HEIGHT-20,"Insert: close  |  Up/Down  |  Left/Right  |  Enter  |  Back",rgb(151,187,209));
                 if !previous.is_null() { unsafe { SelectObject(dc,previous); } }
             }
             unsafe { EndPaint(hwnd,&ps); }
@@ -91,7 +186,6 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
         _=>unsafe { DefWindowProcW(hwnd,msg,w,l) },
     }
 }
-
 fn foreground_game(menu:HWND)->Option<RECT> {
     let hwnd=unsafe { GetForegroundWindow() };
     if hwnd.is_null() || hwnd==menu { return None; }
@@ -99,29 +193,24 @@ fn foreground_game(menu:HWND)->Option<RECT> {
     unsafe { GetWindowThreadProcessId(hwnd,&mut pid); }
     if pid!=unsafe { GetCurrentProcessId() } || unsafe { IsIconic(hwnd) }!=0 { return None; }
     let mut r=RECT::default();
-    if unsafe { GetWindowRect(hwnd,&mut r) }==0 || r.right-r.left<WIDTH || r.bottom-r.top<200 {
-        return None;
-    }
+    if unsafe { GetWindowRect(hwnd,&mut r) }==0 || r.right-r.left<WIDTH || r.bottom-r.top<200 { return None; }
     Some(r)
 }
-
 pub(crate) fn run(module:usize) {
     let class=wide("VCMenuVI.Trainer");
     let title=wide("VC Menu VI");
     let wc=WNDCLASSW {
-        lpfnWndProc:Some(wndproc),
-        hInstance:module as _,
+        lpfnWndProc:Some(wndproc),hInstance:module as _,
         hCursor:unsafe { LoadCursorW(std::ptr::null_mut(),IDC_ARROW) },
-        lpszClassName:class.as_ptr(),
-        ..Default::default()
+        lpszClassName:class.as_ptr(),..Default::default()
     };
     if unsafe { RegisterClassW(&wc) }==0 { return; }
     let hwnd=unsafe { CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE,
         class.as_ptr(),title.as_ptr(),WS_POPUP,30,30,WIDTH,HEIGHT,
         std::ptr::null_mut(),std::ptr::null_mut(),module as _,std::ptr::null()) };
     if hwnd.is_null() { return; }
-    let keys=[VK_INSERT,VK_UP,VK_DOWN,VK_RETURN,VK_BACK];
-    let mut down=[false;5];
+    let keys=[VK_INSERT,VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,VK_RETURN,VK_BACK];
+    let mut down=[false;7];
     let mut open=false;
     let mut shown=false;
     let mut location=None;
@@ -132,7 +221,7 @@ pub(crate) fn run(module:usize) {
             if msg.message==WM_QUIT { return; }
             unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
-        let mut edges=[false;5];
+        let mut edges=[false;7];
         for (i,k) in keys.into_iter().enumerate() {
             let held=(unsafe { GetAsyncKeyState(k as i32) } as u16&0x8000)!=0;
             edges[i]=held && !down[i]; down[i]=held;
@@ -141,16 +230,16 @@ pub(crate) fn run(module:usize) {
         if foreground.is_some() {
             if edges[0] { open=!open; if open { native::request_init(); } }
             if open {
-                if edges[4] { open=false; }
-                if edges[1] {
-                    let i=SELECTED.load(Ordering::Relaxed);
-                    SELECTED.store((i+ACTIONS.len()-1)%ACTIONS.len(),Ordering::Relaxed);
+                let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
+                n.sync();
+                if edges[6] { if n.page==Page::Home {open=false;} else {n.back();} }
+                if open {
+                    if edges[1] { n.move_by(-1); }
+                    if edges[2] { n.move_by(1); }
+                    if edges[3] { n.adjust(-1); }
+                    if edges[4] { n.adjust(1); }
+                    if edges[5] { n.activate(); }
                 }
-                if edges[2] {
-                    let i=SELECTED.load(Ordering::Relaxed);
-                    SELECTED.store((i+1)%ACTIONS.len(),Ordering::Relaxed);
-                }
-                if edges[3] { native::submit(ACTIONS[SELECTED.load(Ordering::Relaxed)]); }
             }
         }
         if let Some(r)=foreground.filter(|_|open) {
@@ -163,9 +252,7 @@ pub(crate) fn run(module:usize) {
                 unsafe { InvalidateRect(hwnd,std::ptr::null(),0); }
                 refresh=std::time::Instant::now();
             }
-        } else if shown {
-            unsafe { ShowWindow(hwnd,SW_HIDE); } shown=false;
-        }
+        } else if shown { unsafe { ShowWindow(hwnd,SW_HIDE); } shown=false; }
         std::thread::sleep(Duration::from_millis(20));
     }
 }

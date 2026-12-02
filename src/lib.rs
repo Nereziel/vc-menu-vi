@@ -9,4 +9,8 @@ mod native;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod trainer;
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod stats;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod teleport;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod menu;

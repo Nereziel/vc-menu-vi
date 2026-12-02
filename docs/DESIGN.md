@@ -72,3 +72,7 @@ succeed. Test in offline free roam on a backup save; verify one action at a
 time, including switching protagonists, entering/exiting a vehicle, expiry
 while paused, and unsupported builds. Preserve process-lifetime hooks and
 original trampolines. No online-mode or anti-cheat bypass support.
+
+## Implemented after review
+
+Menu categories, Insert, active-player capacity drafts, one-shot damage-flag toggles, fuel and native collision-streamed teleports are implemented on the feature branch. Weapon acquisition and vehicle spawning remain deferred: the examined trainers often use build-specific inventory transactions, model-pool operations or async script task APIs. These should not be replaced by invented synchronous native signatures. No complete source import from the reviewed trainers was made.

@@ -1,5 +1,5 @@
 //! Deliberately small, native-only set of Story Mode actions.
-use crate::native::{Guid,Player,Session};
+use crate::{native::{Guid,Player,Session},stats,teleport::{self,Destination}};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
 const HEALTH_MAX:u64=0x17CDB10CB8FF5BE9;
@@ -19,6 +19,9 @@ const VEHICLE_GET:u64=0xE5D157829F6B52FE;
 const VEHICLE_REPAIR:u64=0x562E51A9867EED7D;
 const VEHICLE_DIRT:u64=0x116EA2F58A73CB9F;
 const VEHICLE_ENGINE:u64=0x3465D18749B305EB;
+const VEHICLE_FUEL:u64=0x27AF2B2CB362AC7B;
+const INVINCIBLE_SET:u64=0x3BD903475A3C78C9;
+const CAN_DAMAGE:u64=0x0D0FFA028A20618C;
 const CLOCK_HOUR:u64=0x3D4E6E6637D30DF7;
 const CLOCK_MINUTE:u64=0x47DC2440B1E9DDCE;
 const CLOCK_SET:u64=0x04D21127C5AD3A60;
@@ -26,26 +29,34 @@ const CLOCK_SET:u64=0x04D21127C5AD3A60;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
     Health,Stamina,Armor,Focus,ClearWanted,RefillAmmo,
-    RepairVehicle,CleanVehicle,StartEngine,Noon,Midnight,
+    RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
+    InspectStats,SetRank(u8,u8,[u8;2]),
+    Waypoint,Forward,SavePosition,ReturnPosition,CancelTeleport,Noon,Midnight,
 }
-pub(crate) const ACTIONS:[Action;11]=[
-    Action::Health,Action::Stamina,Action::Armor,Action::Focus,Action::ClearWanted,Action::RefillAmmo,
-    Action::RepairVehicle,Action::CleanVehicle,Action::StartEngine,Action::Noon,Action::Midnight,
-];
 impl Action {
     pub(crate) fn label(self)->&'static str {
         match self {
-            Self::Health=>"Player  /  Refill health",
-            Self::Stamina=>"Player  /  Refill stamina",
-            Self::Armor=>"Player  /  Refill equipped armor",
-            Self::Focus=>"Player  /  Refill focus (experimental)",
-            Self::ClearWanted=>"Player  /  Clear wanted level",
-            Self::RefillAmmo=>"Weapons  /  Refill current ammo",
-            Self::RepairVehicle=>"Vehicle  /  Repair current vehicle",
-            Self::CleanVehicle=>"Vehicle  /  Clean current vehicle",
-            Self::StartEngine=>"Vehicle  /  Start engine",
-            Self::Noon=>"World  /  Set time to 12:00",
-            Self::Midnight=>"World  /  Set time to 00:00",
+            Self::Health=>"Refill health",
+            Self::Stamina=>"Refill stamina",
+            Self::Armor=>"Refill equipped armor",
+            Self::Focus=>"Refill focus (experimental)",
+            Self::ClearWanted=>"Clear wanted level",
+            Self::RefillAmmo=>"Refill current ammo",
+            Self::RepairVehicle=>"Repair current vehicle",
+            Self::CleanVehicle=>"Clean current vehicle",
+            Self::StartEngine=>"Start engine",
+            Self::RefillFuel=>"Refill fuel",
+            Self::TogglePlayerInvincible=>"Toggle invincibility",
+            Self::ToggleVehicleInvincible=>"Toggle vehicle invincibility",
+            Self::InspectStats=>"Refresh statistics",
+            Self::SetRank(..)=>"Apply capacity rank",
+            Self::Waypoint=>"Teleport to map waypoint",
+            Self::Forward=>"Forward 5 m (experimental)",
+            Self::SavePosition=>"Save current position",
+            Self::ReturnPosition=>"Return to saved position",
+            Self::CancelTeleport=>"Cancel teleport / clear focus",
+            Self::Noon=>"Set time to 12:00",
+            Self::Midnight=>"Set time to 00:00",
         }
     }
     pub(crate) fn required(self)->&'static [u64] {
@@ -59,6 +70,16 @@ impl Action {
             Self::RepairVehicle=>&[VEHICLE_GET,VEHICLE_REPAIR],
             Self::CleanVehicle=>&[VEHICLE_GET,VEHICLE_DIRT],
             Self::StartEngine=>&[VEHICLE_GET,VEHICLE_ENGINE],
+            Self::RefillFuel=>&[VEHICLE_GET,VEHICLE_FUEL],
+            Self::TogglePlayerInvincible=>&[INVINCIBLE_SET,CAN_DAMAGE],
+            Self::ToggleVehicleInvincible=>&[VEHICLE_GET,INVINCIBLE_SET,CAN_DAMAGE],
+            Self::InspectStats=>stats::READ,
+            Self::SetRank(..)=>stats::WRITE,
+            Self::Waypoint=>teleport::WAYPOINT_REQUIRED,
+            Self::Forward=>teleport::FORWARD_REQUIRED,
+            Self::SavePosition=>teleport::SAVE_REQUIRED,
+            Self::ReturnPosition=>teleport::RETURN_REQUIRED,
+            Self::CancelTeleport=>teleport::CANCEL_REQUIRED,
             Self::Noon|Self::Midnight=>&[CLOCK_HOUR,CLOCK_MINUTE,CLOCK_SET],
         }
     }
@@ -158,6 +179,33 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
                 _=>unreachable!(),
             }
             Ok("Vehicle request issued.")
+        },
+        Action::InspectStats=>stats::refresh(s,p),
+        Action::SetRank(i,value,expected)=>stats::set_rank(s,p,i,value,expected),
+        Action::Waypoint=>teleport::begin(s,p,Destination::Waypoint),
+        Action::Forward=>teleport::begin(s,p,Destination::Forward),
+        Action::SavePosition=>teleport::save(s,p),
+        Action::ReturnPosition=>teleport::begin(s,p,Destination::Return),
+        Action::CancelTeleport=>teleport::cancel(s),
+        Action::RefillFuel=>{
+            let v=vehicle(s,p)?;
+            s.check_player(p)?;
+            if vehicle(s,p)?!=v { return Err("Current vehicle changed."); }
+            let [a,b]=v.0;
+            s.call(VEHICLE_FUEL,&[a,b,u64::from(1.0f32.to_bits())],0)?;
+            Ok("Fuel refill requested.")
+        },
+        Action::TogglePlayerInvincible|Action::ToggleVehicleInvincible=>{
+            let e=if action==Action::TogglePlayerInvincible {p.ped} else {vehicle(s,p)?};
+            let before=s.flag(CAN_DAMAGE,&e.0)?;
+            s.check_player(p)?;
+            if action==Action::ToggleVehicleInvincible && vehicle(s,p)?!=e {
+                return Err("Current vehicle changed.");
+            }
+            let [a,b]=e.0;
+            s.call(INVINCIBLE_SET,&[a,b,u64::from(before)],0)?;
+            if s.flag(CAN_DAMAGE,&e.0)?==before { return Err("Invincibility readback unchanged."); }
+            Ok(if before {"Invincibility enabled (one-shot)."} else {"Invincibility disabled."})
         },
         Action::Noon|Action::Midnight=>{
             let hour=if action==Action::Noon {12} else {0};

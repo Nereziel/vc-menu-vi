@@ -19,8 +19,9 @@ The proxy forwards the 19 known DXGI exports to the system DLL. It does not
 chain other proxies. Delete the local DLL after closing the game to uninstall.
 Set environment variable `VC_MENU_VI=0` before launch to use forwarding only.
 
-Insert opens/closes the menu; Up/Down + Enter or a mouse click selects an action;
-Backspace closes it. Native discovery starts on the first opening. If the
+Insert opens/closes the menu; Up/Down navigates, Enter or a mouse click
+selects, Left/Right edits a capacity draft in steps of five, Enter applies it.
+Backspace goes back or closes the root menu. Native discovery starts on the first opening. If the
 supported image is not yet mapped, restart and open the menu after loading
 the game. This first UI is a nonactivating Win32 tool window **inside the host
 process**, not an injected DX12-rendered overlay: use windowed/borderless mode.
@@ -29,16 +30,29 @@ display, controller support and DPI scaling are not implemented.
 
 ## Initial scope
 
-- Player: refill health, stamina, equipped armor; experimental focus refill;
-  clear wanted level.
-- Weapons: refill current weapon.
-- Vehicle: repair, clean, start current engine.
-- World: 12:00 / 00:00.
+- Player: refill health, stamina, experimental focus; clear wanted; one-shot
+  invincibility toggle with damage-flag readback.
+- Statistics: refresh current/paired capacity ranks, draft and apply a 0–100
+  value to one capacity, read-only strength/cardio/focus levels.
+- Vehicle: repair, clean, start engine, refill fuel, one-shot invincibility.
+- Teleport: waypoint, experimental 5 m forward move, save/return one position
+  for the active character (process lifetime), cancel. Collision streaming,
+  bounded ground query, identity checks and post-move position readback.
+- Equipment / Weapons: refill equipped armor, refill current weapon.
+- Optional World: 12:00 / 00:00.
 - Automatic Lucia/Jason detection; no raw ped pointer passed as a native GUID.
 
-No continuous cheats, cash, spawn, teleport, model changer, GPU sculptor,
-graphics effects, memory editor or script loader in 0.1.0. Add only individual
-features after their native ABI and behavior are verified.
+No continuous overrides, cash, vehicle spawning, arbitrary weapon grants,
+model changer, GPU sculptor, graphics effects, memory editor or script loader.
+Invincibility changes one flag on the selected entity; it is not automatically
+reapplied or restored on protagonist/vehicle changes. Toggle back if needed.
+Statistics edits persist via paired save-stat natives and may partially apply
+if a later native fails. Read-only fitness levels are not the capacity ranks.
+Waypoint/forward teleport native ABI is not live-verified; use offline free
+roam, not missions, interiors, aircraft or boats for ground waypoint moves.
+Streaming focus is cleared on completion/cancellation; if cleanup fails,
+cancel again in gameplay or restart. No native can run while script updates
+are paused. All new actions remain experimental until live-tested.
 
 ## Design
 
@@ -49,6 +63,8 @@ src/resolver.rs   pure PE runtime-function/native-stub pattern resolver
 src/native.rs     exact-build detection, dynamic hash cache, native call frame,
                   MinHook script UpdateAll dispatcher, single bounded mailbox
 src/trainer.rs    small typed action set
+src/stats.rs      active-character rank and save-stat readback
+src/teleport.rs   bounded native streaming job, saved position
 ```
 
 No per-native RVA table: the resolver scans the mapped PE exception directory

@@ -1,0 +1,195 @@
+//! Bounded native collision streaming for waypoint and short forward moves.
+//! Based on gta6master's Scarlett teleport research (MIT); no raw memory writes.
+use crate::native::{Guid,Player,Session};
+use std::{sync::{Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
+
+const VEHICLE:u64=0xE5D157829F6B52FE;
+const COORDS:u64=0x6C660BB25792A0F9;
+const HEADING:u64=0x91D0AAF83DCF226A;
+const FORWARD:u64=0xA44F6468DBED263F;
+const ACTIVE_WAYPOINT:u64=0x3954A11BDFD4E440;
+const WAYPOINT:u64=0x3C0878C4D64CF2F8;
+const FOCUS:u64=0x99BABF1DDA091077;
+const CLEAR_FOCUS:u64=0x1B6C104179335083;
+const COLLISION_REQUEST:u64=0xAF2E76B07C5728E9;
+const COLLISION_READY:u64=0xEC63BA54940423B9;
+const GROUND:u64=0x9CE61954D5D63565;
+const MOVE:u64=0xA3DF0FC3F6E71CA9;
+
+pub(crate) const WAYPOINT_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,ACTIVE_WAYPOINT,WAYPOINT,
+    FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,GROUND,MOVE];
+pub(crate) const FORWARD_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,FORWARD,
+    FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,MOVE];
+pub(crate) const SAVE_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING];
+pub(crate) const RETURN_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,FOCUS,CLEAR_FOCUS,
+    COLLISION_REQUEST,COLLISION_READY,MOVE];
+pub(crate) const CANCEL_REQUIRED:&[u64]=&[CLEAR_FOCUS];
+
+#[repr(C,align(16))]
+#[derive(Clone,Copy,Debug)]
+struct Vec3 { x:f32,y:f32,z:f32,padding:f32 }
+impl Vec3 {
+    fn new(x:f32,y:f32,z:f32)->Self { Self{x,y,z,padding:0.0} }
+    fn valid(self)->bool { [self.x,self.y,self.z].into_iter().all(|v|v.is_finite() && v.abs()<100_000.0) }
+    fn slots(self)->[u64;2] {
+        [u64::from(self.x.to_bits()) | (u64::from(self.y.to_bits())<<32),u64::from(self.z.to_bits())]
+    }
+    fn decode(r:[u64;4])->Result<Self,&'static str>{
+        let v=Self::new(f32::from_bits(r[0] as u32),f32::from_bits((r[0]>>32) as u32),f32::from_bits(r[1] as u32));
+        if v.valid() { Ok(v) } else { Err("Invalid native vector.") }
+    }
+    fn distance(self,other:Self)->f32 {
+        ((self.x-other.x).powi(2)+(self.y-other.y).powi(2)+(self.z-other.z).powi(2)).sqrt()
+    }
+}
+#[derive(Clone,Copy)]
+struct Saved { character:u32,position:Vec3,heading:f32 }
+static SAVED:Mutex<Option<Saved>>=Mutex::new(None);
+#[derive(Clone,Copy)]
+struct Job { player:Player,entity:Guid,position:Vec3,heading:f32,ground:bool,
+    started:Instant,placed:Option<Instant>,samples:u8,next_poll:Instant }
+static JOB:Mutex<Option<Job>>=Mutex::new(None);
+static BUSY:AtomicBool=AtomicBool::new(false);
+static CLEANUP:AtomicBool=AtomicBool::new(false);
+pub(crate) fn busy()->bool { BUSY.load(Ordering::Acquire)||CLEANUP.load(Ordering::Acquire) }
+pub(crate) fn has_saved(player:Player)->bool {
+    SAVED.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|s|s.character==player.character)
+}
+fn target(s:&Session<'_>,p:Player)->Result<Guid,&'static str>{
+    let [a,b]=p.ped.0;
+    Ok(s.optional_guid(VEHICLE,&[a,b,0])?.unwrap_or(p.ped))
+}
+fn coords(s:&Session<'_>,e:Guid)->Result<Vec3,&'static str>{
+    let [a,b]=e.0;
+    Vec3::decode(s.call(COORDS,&[a,b,1],2)?)
+}
+fn heading(s:&Session<'_>,e:Guid)->Result<f32,&'static str>{
+    let h=s.float(HEADING,&e.0)?;
+    if h.abs()<=360.0 { Ok(h) } else { Err("Invalid entity heading.") }
+}
+pub(crate) fn save(s:&Session<'_>,p:Player)->Result<&'static str,&'static str> {
+    let e=target(s,p)?;
+    let position=coords(s,e)?;
+    let heading=heading(s,e)?;
+    s.check_player(p)?;
+    if target(s,p)?!=e { return Err("Vehicle changed while saving."); }
+    *SAVED.lock().unwrap_or_else(|e|e.into_inner())=Some(Saved{character:p.character,position,heading});
+    Ok("Saved this position for the current character until game exit.")
+}
+#[derive(Clone,Copy)]
+pub(crate) enum Destination { Waypoint,Forward,Return }
+pub(crate) fn begin(s:&Session<'_>,p:Player,d:Destination)->Result<&'static str,&'static str>{
+    if busy() { return Err("Teleport or streaming cleanup already pending."); }
+    let e=target(s,p)?;
+    let (position,heading,ground)=match d {
+        Destination::Waypoint=>{
+            if !s.flag(ACTIVE_WAYPOINT,&[])? { return Err("Set a map waypoint first."); }
+            let w=Vec3::decode(s.call(WAYPOINT,&[],2)?)?;
+            if w.x==0.0 && w.y==0.0 { return Err("Waypoint position unavailable."); }
+            (w,heading(s,e)?,true)
+        },
+        Destination::Forward=>{
+            let pos=coords(s,e)?;
+            let forward=Vec3::decode(s.call(FORWARD,&e.0,2)?)?;
+            let norm=forward.distance(Vec3::new(0.0,0.0,0.0));
+            if !(0.9..=1.1).contains(&norm) { return Err("Forward-vector ABI not confirmed."); }
+            (Vec3::new(pos.x+5.0*forward.x,pos.y+5.0*forward.y,pos.z+5.0*forward.z),
+                heading(s,e)?,false)
+        },
+        Destination::Return=>{
+            let saved=(*SAVED.lock().unwrap_or_else(|e|e.into_inner()))
+                .filter(|v|v.character==p.character).ok_or("Save a position for this character first.")?;
+            (saved.position,saved.heading,false)
+        },
+    };
+    if !position.valid() { return Err("Invalid teleport coordinates."); }
+    s.check_player(p)?;
+    if target(s,p)?!=e { return Err("Vehicle changed before teleport."); }
+    let [x,y]=position.slots();
+    // Acquire the cleanup obligation before requesting streaming focus.
+    CLEANUP.store(true,Ordering::Release);
+    if let Err(e)=s.call(FOCUS,&[x,y,0,0],0) {
+        let _=cleanup(s); return Err(e);
+    }
+    if let Err(e)=s.call(COLLISION_REQUEST,&[x,y],0) {
+        let _=cleanup(s); return Err(e);
+    }
+    let now=Instant::now();
+    *JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(Job{
+        player:p,entity:e,position,heading,ground,started:now,placed:None,samples:0,next_poll:now
+    });
+    BUSY.store(true,Ordering::Release);
+    Ok("Loading teleport destination; cancel if necessary.")
+}
+fn cleanup(s:&Session<'_>)->Result<(),&'static str>{
+    if CLEANUP.load(Ordering::Acquire) {
+        s.call(CLEAR_FOCUS,&[],0).map_err(|_|"Streaming focus cleanup pending; restart if it cannot be cleared.")?;
+        CLEANUP.store(false,Ordering::Release);
+    }
+    Ok(())
+}
+pub(crate) fn cancel(s:&Session<'_>)->Result<&'static str,&'static str>{
+    *JOB.lock().unwrap_or_else(|e|e.into_inner())=None;
+    BUSY.store(false,Ordering::Release);
+    cleanup(s)?;
+    Ok("Teleport cancelled; streaming focus cleared.")
+}
+fn step(s:&Session<'_>,j:&mut Job)->Result<Option<&'static str>,&'static str>{
+    if j.started.elapsed()>Duration::from_secs(12) {
+        return Err(if j.placed.is_some() {"Teleport readback timed out."} else {"Destination loading timed out; no move issued."});
+    }
+    if Instant::now()<j.next_poll { return Ok(None); }
+    j.next_poll=Instant::now()+Duration::from_millis(100);
+    s.check_player(j.player)?;
+    if target(s,j.player)?!=j.entity { return Err("Player or current vehicle changed."); }
+    if let Some(t)=j.placed {
+        if t.elapsed()<Duration::from_millis(150) { return Ok(None); }
+        return if coords(s,j.entity)?.distance(j.position)<5.0 {
+            Ok(Some("Teleport position verified."))
+        } else { Err("Teleport issued, position readback differs.") };
+    }
+    let [x,y]=j.position.slots();
+    s.call(COLLISION_REQUEST,&[x,y],0)?;
+    if j.ground {
+        let probe=Vec3::new(j.position.x,j.position.y,j.position.z.max(1000.0));
+        let [a,b]=probe.slots();
+        let mut z=f32::NAN;
+        let mut normal=Vec3::new(f32::NAN,f32::NAN,f32::NAN);
+        if !s.flag(GROUND,&[a,b,&mut z as *mut f32 as u64,&mut normal as *mut Vec3 as u64])?
+            || !z.is_finite() || z.abs()>=10_000.0 {
+            j.samples=0; return Ok(None);
+        }
+        let offset=if j.entity==j.player.ped {0.5} else {1.0};
+        j.position.z=z+offset;
+    }
+    let [a,b]=j.position.slots();
+    if !s.flag(COLLISION_READY,&[a,b])? { j.samples=0; return Ok(None); }
+    j.samples=j.samples.saturating_add(1);
+    if j.samples<3 || j.started.elapsed()<Duration::from_millis(200) { return Ok(None); }
+    s.check_player(j.player)?;
+    if target(s,j.player)?!=j.entity { return Err("Vehicle changed before placement."); }
+    let [lo,hi]=j.entity.0;
+    s.call(MOVE,&[lo,hi,a,b,u64::from(j.heading.to_bits()),0,0,0],0)?;
+    j.placed=Some(Instant::now());
+    Ok(None)
+}
+pub(crate) fn tick(s:&Session<'_>)->Option<String>{
+    if !BUSY.load(Ordering::Acquire) { return None; }
+    let mut slot=JOB.lock().unwrap_or_else(|e|e.into_inner());
+    let outcome=match slot.as_mut() { Some(job)=>step(s,job),None=>Err("Missing teleport job.") };
+    let message=match outcome {
+        Ok(None)=>return None, Ok(Some(msg))=>msg.to_owned(),Err(e)=>format!("Teleport: {e}"),
+    };
+    *slot=None;
+    BUSY.store(false,Ordering::Release);
+    if let Err(e)=cleanup(s) { Some(format!("{message} {e}")) } else { Some(message) }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn packed_vector_roundtrip() {
+        let p=Vec3::new(-12.0,345.0,7.5); let [a,b]=p.slots();
+        assert_eq!(Vec3::decode([a,b,0,0]).unwrap().distance(p),0.0);
+        assert!(Vec3::decode([u64::MAX,u64::MAX,0,0]).is_err());
+    }
+}

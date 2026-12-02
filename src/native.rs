@@ -147,7 +147,7 @@ static PLAYER:Mutex<Option<(Player,Instant)>>=Mutex::new(None);
 static LAST_PROBE:Mutex<Option<Instant>>=Mutex::new(None);
 static EXECUTING:AtomicBool=AtomicBool::new(false);
 static PENDING:Mutex<Option<Request>>=Mutex::new(None);
-struct Request { action:Action,target:Player,queued:Instant }
+struct Request { action:Action,target:Option<Player>,queued:Instant }
 thread_local! { static IN_UPDATE:Cell<bool>=const { Cell::new(false) }; }
 
 fn status(s:impl Into<String>) {
@@ -261,10 +261,14 @@ impl Session<'_> {
         let v=f32::from_bits(self.scalar(hash,args)?);
         if v.is_finite() { Ok(v) } else { Err("Invalid native float.") }
     }
-    pub(crate) fn guid(&self,hash:u64,args:&[u64])->Result<Guid,&'static str> {
+    pub(crate) fn optional_guid(&self,hash:u64,args:&[u64])->Result<Option<Guid>,&'static str> {
         let r=self.call(hash,args,2)?;
         let g=Guid([r[0],r[1]]);
-        if g.valid() && self.flag(EXISTS,&g.0)? { Ok(g) } else { Err("Entity unavailable.") }
+        if g.0==[0,0] { return Ok(None); }
+        if g.valid() && self.flag(EXISTS,&g.0)? { Ok(Some(g)) } else { Err("Invalid entity GUID.") }
+    }
+    pub(crate) fn guid(&self,hash:u64,args:&[u64])->Result<Guid,&'static str> {
+        self.optional_guid(hash,args)?.ok_or("Entity unavailable.")
     }
     pub(crate) fn player(&self)->Result<Player,&'static str> {
         let index=self.scalar(PLAYER_INDEX,&[])?;
@@ -282,10 +286,20 @@ impl Session<'_> {
 
 pub(crate) fn submit(action:Action) {
     if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
+    if crate::teleport::busy() && action!=Action::CancelTeleport {
+        status("Teleport pending; wait or select Cancel teleport."); return;
+    }
+    if action==Action::CancelTeleport {
+        if let Ok(mut p)=PENDING.try_lock() {
+            *p=Some(Request { action,target:None,queued:Instant::now() });
+            status("Teleport cancellation queued.");
+        }
+        return;
+    }
     let Some(target)=player_snapshot() else { status("Waiting for a valid Story Mode player."); return; };
     let Ok(mut p)=PENDING.try_lock() else { status("Script mailbox busy."); return; };
     if p.is_some() { status("An action is already queued."); return; }
-    *p=Some(Request { action,target,queued:Instant::now() });
+    *p=Some(Request { action,target:Some(target),queued:Instant::now() });
     status(format!("Queued: {}",action.label()));
 }
 
@@ -321,11 +335,16 @@ extern "system" fn update_detour(collection:*mut c_void) {
     }
     let request=PENDING.try_lock().ok().and_then(|mut p|p.take());
     if let Some(r)=request {
-        let outcome=if r.queued.elapsed()>Duration::from_secs(2) {
+        let outcome=if r.action==Action::CancelTeleport {
+            crate::teleport::cancel(&session)
+        } else if r.queued.elapsed()>Duration::from_secs(2) {
             Err("Queued action expired; retry in gameplay.")
-        } else {
-            session.check_player(r.target).and_then(|_|trainer::execute(&session,r.target,r.action))
-        };
+        } else if crate::teleport::busy() {
+            Err("Teleport pending.")
+        } else if let Some(target)=r.target {
+            session.check_player(target).and_then(|_|trainer::execute(&session,target,r.action))
+        } else { Err("Missing action target.") };
         status(match outcome { Ok(s)=>s.to_owned(),Err(e)=>format!("Action refused/failed: {e}") });
     }
+    if let Some(message)=crate::teleport::tick(&session) { status(message); }
 }
