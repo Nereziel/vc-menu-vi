@@ -19,10 +19,24 @@ const FOCUS_ENABLED:u64=0xA062B76B21937A68;
 const FOCUS_GET:u64=0xCB46515410D66217;
 const FOCUS_CHARGE:u64=0x8C63A2329E25363C;
 const FOCUS_ACTIVE:u64=0x82569A0F4E9DDC34;
+// Port the three candidate Health/Stamina/Focus buff calls from the earlier
+// MIT Menyoo native_fitness.rs. NativeDB confirms Ped + BOOL + BOOL cells,
+// not the buff names/effects; no reliable readback is known.
+const BUFFS:[u64;3]=[0xB47AFE1F79A7F3AB,0x5C7300FDB87C96D6,0x21568C7116B0B85B];
+const BUFF_REQUIRED:&[u64]=&[HEALTH_GET,BUFFS[0],BUFFS[1],BUFFS[2]];
 const WANTED_GET:u64=0xF6740262543ACD06;
 const WANTED_CLEAR:u64=0x6D738559B1B46693;
 const VEHICLE_GET:u64=0xE5D157829F6B52FE;
 const IN_VEHICLE:u64=0xD86446245C11B5F8;
+const ANY_VEHICLE:u64=0xE2DA35F466854298;
+const ON_FOOT:u64=0x4C80A64DFE011982;
+const IS_ENTITY_VEHICLE:u64=0xA03313B33C26950B;
+const ENTITY_COORDS:u64=0x6C660BB25792A0F9;
+// Scarlett NativeDB: Vector3 (two cells), float radius, model key, int flags;
+// returns a two-cell Vehicle GUID. Filter flags are a cross-title hypothesis.
+const CLOSEST_VEHICLE:u64=0xC9BAE7E4AD0BA2FC;
+const CLOSEST_ROAD_FLAGS:u64=70;
+const NEARBY_LOCK_REQUIRED:&[u64]=&[ANY_VEHICLE,ON_FOOT,IS_ENTITY_VEHICLE,ENTITY_COORDS,CLOSEST_VEHICLE,crate::native::EXISTS];
 const SEAT_COUNT:u64=0x00C5E83C65A878C9;
 const MAX_PASSENGERS:u64=0xEA19D1F9563AA0E3;
 const MODEL_VEHICLE:u64=0xD21824F5CAB09D98;
@@ -101,7 +115,7 @@ pub(crate) enum Action {
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
     InspectWeather,SetWeather(Weather),ClearWeather,
     StartFitnessTrace,ReplayFitness(u64),
-    RefillAllVitals,BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
+    RefillAllVitals,TestAllBuffs(bool),BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
 }
 impl Action {
     pub(crate) fn allowed(self,cfg:config::Settings)->bool{
@@ -110,6 +124,7 @@ impl Action {
             Self::SetFitness(..)|Self::MaxFitness(..)=>cfg.fitness_saved,
             Self::StartFitnessTrace|Self::ReplayFitness(_)=>cfg.fitness_native,
             Self::Focus|Self::InspectFocus=>cfg.focus,
+            Self::TestAllBuffs(_)=>cfg.buffs,
             Self::Forward=>cfg.forward_teleport,
             Self::TestInfiniteClip(_)=>cfg.infinite_clip,
             Self::TestAcquireWeapon(_)=>cfg.weapon_acquisition,
@@ -129,6 +144,8 @@ impl Action {
             Self::Stamina=>"Refill stamina",
             Self::Vitals=>"Refill body vitals",
             Self::RefillAllVitals=>"Refill health, stamina & vitals",
+            Self::TestAllBuffs(true)=>"Apply all buffs (test)",
+            Self::TestAllBuffs(false)=>"Remove all buffs (test)",
             Self::BoostCapacities(false)=>"Boost all capacities +10",
             Self::BoostCapacities(true)=>"Max all capacities",
             Self::ToggleAssist(mode)=>mode.label(),
@@ -149,8 +166,8 @@ impl Action {
             Self::ClearWanted=>"Clear wanted level",
             Self::RefillAmmo=>"Refill current ammo type",
             Self::MaxOwnedAmmo=>"Max all owned ammo types",
-            Self::VehicleLock(false)=>"Unlock current vehicle",
-            Self::VehicleLock(true)=>"Lock current vehicle",
+            Self::VehicleLock(false)=>"Unlock vehicle",
+            Self::VehicleLock(true)=>"Lock vehicle",
             Self::ToggleTyreProtection=>"Toggle tyre protection",
             Self::InspectSeats=>"Refresh current vehicle seats",
             Self::MoveSeat(..)=>"Move to selected free seat",
@@ -207,6 +224,7 @@ impl Action {
             Self::Stamina=>&[HEALTH_GET,STAMINA_GET,STAMINA_MAX,STAMINA_SET],
             Self::Vitals=>&[HEALTH_GET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::Focus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET,FOCUS_CHARGE],
+            Self::TestAllBuffs(_)=>BUFF_REQUIRED,
             Self::InspectFocus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET],
             Self::InspectWeapons|Self::InspectAmmoPools=>equipment::INSPECT_REQUIRED,
             Self::RaiseAmmoPool(..)=>equipment::REQUIRED,
@@ -312,6 +330,112 @@ pub(crate) fn vehicle(s:&Session<'_>,p:Player)->Result<Guid,&'static str> {
 fn check_vehicle(s:&Session<'_>,p:Player,v:Guid)->Result<(),&'static str>{
     if vehicle(s,p)?!=v{return Err("Current vehicle changed.");}
     Ok(())
+}
+// The new lookup is optional: missing nearby handlers must not disable
+// ordinary lock/unlock when the protagonist is inside a vehicle.
+pub(crate) fn nearby_lock_available()->bool{
+    config::get().nearby_vehicle_lock&&crate::native::has_all(NEARBY_LOCK_REQUIRED)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct LockTarget{vehicle:Guid,nearby:bool}
+fn closest_vehicle_args(position:teleport::Vec3,radius:u8)->[u64;5]{
+    let [xy,z]=position.slots();
+    [xy,z,u64::from(f32::from(radius).to_bits()),0,CLOSEST_ROAD_FLAGS]
+}
+fn nearby_position_ok(origin:teleport::Vec3,target:teleport::Vec3,radius:u8)->bool{
+    origin.valid()&&target.valid()&&(2..=12).contains(&radius)
+        &&origin.distance(target)<=f32::from(radius)&&(origin.z-target.z).abs()<=2.5
+}
+fn check_on_foot(s:&Session<'_>,p:Player)->Result<(),&'static str>{
+    s.check_player(p)?;
+    let [a,b]=p.ped.0;
+    if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?)
+        ||s.optional_guid(VEHICLE_GET,&[a,b,0])?.is_some()
+        ||s.flag(ANY_VEHICLE,&[a,b,0,0,1])?
+        ||!s.flag(ON_FOOT,&p.ped.0)?{
+        return Err("Stand on foot beside the vehicle; wait for entry/exit to finish.");
+    }
+    Ok(())
+}
+fn check_nearby_lock_target(s:&Session<'_>,p:Player,v:Guid,radius:u8)->Result<(),&'static str>{
+    check_on_foot(s,p)?;
+    if !s.flag(crate::native::EXISTS,&v.0)?||!s.flag(IS_ENTITY_VEHICLE,&v.0)?{
+        return Err("Nearby vehicle no longer valid.");
+    }
+    if !nearby_position_ok(teleport::coords(s,p.ped)?,teleport::coords(s,v)?,radius){
+        return Err("Nearby vehicle out of range; move closer.");
+    }
+    s.check_player(p)
+}
+fn lock_target(s:&Session<'_>,p:Player,cfg:config::Settings)->Result<LockTarget,&'static str>{
+    s.check_player(p)?;
+    if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?){
+        return Err("Player dead or health unavailable.");
+    }
+    let [a,b]=p.ped.0;
+    if let Some(v)=s.optional_guid(VEHICLE_GET,&[a,b,0])?{
+        // Never fall back to another car during an ambiguous transition.
+        check_vehicle(s,p,v)?;
+        return Ok(LockTarget{vehicle:v,nearby:false});
+    }
+    if !cfg.nearby_vehicle_lock{return Err("Enter a current vehicle; nearby lookup disabled in INI.");}
+    s.preflight(NEARBY_LOCK_REQUIRED).map_err(|_|"Nearby vehicle natives unavailable; current vehicle lock still supported.")?;
+    check_on_foot(s,p)?;
+    let origin=teleport::coords(s,p.ped)?;
+    let radius=cfg.nearby_vehicle_radius_m;
+    let v=s.optional_guid(CLOSEST_VEHICLE,&closest_vehicle_args(origin,radius))?
+        .ok_or("No matching vehicle nearby; stand closer.")?;
+    check_nearby_lock_target(s,p,v,radius)?;
+    Ok(LockTarget{vehicle:v,nearby:true})
+}
+fn set_vehicle_lock(s:&Session<'_>,p:Player,lock:bool)->Result<&'static str,&'static str>{
+    let cfg=config::get();
+    let target=lock_target(s,p,cfg)?;
+    let v=target.vehicle;
+    let wanted=if lock{2}else{1};
+    let before=s.scalar(LOCK_GET,&v.0)?;
+    // Re-resolve the same target before issuing a write, not a stale UI
+    // sample or a different newly-arrived car.
+    if lock_target(s,p,cfg)?!=target{return Err("Lock target changed; retry beside the intended vehicle.");}
+    if before!=wanted{
+        let [a,b]=v.0;
+        s.call(LOCK_SET,&[a,b,u64::from(wanted)],0)?;
+    }
+    if target.nearby{
+        check_nearby_lock_target(s,p,v,cfg.nearby_vehicle_radius_m)
+            .map_err(|_|"Door lock request issued or unnecessary; nearby target no longer valid.")?;
+    }else{
+        check_vehicle(s,p,v)?;
+    }
+    if s.scalar(LOCK_GET,&v.0)?!=wanted{return Err("Door lock readback differs.");}
+    Ok(match (target.nearby,lock){
+        (false,true)=>"Current vehicle locked (state 2).",
+        (false,false)=>"Current vehicle unlocked (state 1).",
+        (true,true)=>"Nearby vehicle locked (state 2).",
+        (true,false)=>"Nearby vehicle unlocked (state 1).",
+    })
+}
+fn set_all_buffs(s:&Session<'_>,p:Player,enable:bool)->Result<&'static str,&'static str>{
+    s.preflight(BUFF_REQUIRED)?;
+    for (i,&hash) in BUFFS.iter().enumerate(){
+        let result=(||{
+            s.check_player(p)?;
+            if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?){
+                return Err("Player dead or health unavailable.");
+            }
+            let [a,b]=p.ped.0;
+            s.call(hash,&[a,b,u64::from(enable),1],0)?;
+            Ok(())
+        })();
+        if let Err(reason)=result{
+            experiments::note(format!("Buff candidate {hash:016X} failed: {reason}"));
+            return Err(if i==0{reason}else{"Partial buff dispatch; earlier requests may have applied."});
+        }
+        experiments::note(format!("Buff candidate {hash:016X}: enable={enable}; call issued."));
+    }
+    s.check_player(p).map_err(|_|"Buff calls issued; protagonist changed before completion.")?;
+    Ok(if enable{"All three buff calls issued; check HUD icons."}
+        else{"All three buff removal calls issued; check HUD icons."})
 }
 // Read-only protection snapshots, requested by the visible menu page.
 // The UI only publishes interest; the serialized script dispatcher owns
@@ -987,18 +1111,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             repair_vehicle(s,p,v,true)?;
             Ok("Engine, body and tank health verified at full.")
         },
-        Action::VehicleLock(lock)=>{
-            let v=vehicle(s,p)?;
-            let wanted=if lock{2}else{1};
-            if s.scalar(LOCK_GET,&v.0)?!=wanted{
-                check_vehicle(s,p,v)?;
-                let [a,b]=v.0;
-                s.call(LOCK_SET,&[a,b,u64::from(wanted)],0)?;
-            }
-            check_vehicle(s,p,v)?;
-            if s.scalar(LOCK_GET,&v.0)?!=wanted{return Err("Door lock readback differs.");}
-            Ok(if lock{"Current vehicle locked (state 2)."}else{"Current vehicle unlocked (state 1)."})
-        },
+        Action::VehicleLock(lock)=>set_vehicle_lock(s,p,lock),
+        Action::TestAllBuffs(enable)=>set_all_buffs(s,p,enable),
         Action::InspectSeats=>inspect_seats(s,p),
         Action::MoveSeat(v,slot)=>move_seat(s,p,v,slot),
         Action::ToggleTyreProtection=>{
@@ -1088,7 +1202,7 @@ mod tests{
         let off=config::Settings::default();
         for action in [Action::InspectFitness,Action::SetFitness(0,1,0),Action::MaxFitness([0;3]),
             Action::StartFitnessTrace,Action::ReplayFitness(1),Action::Focus,Action::InspectFocus,
-            Action::TestInfiniteClip(true),Action::TestInfiniteClip(false),Action::TestAcquireWeapon(0)]{
+            Action::TestInfiniteClip(true),Action::TestInfiniteClip(false),Action::TestAcquireWeapon(0),Action::TestAllBuffs(true),Action::TestAllBuffs(false)]{
             assert!(action.experimental());
             assert!(!action.allowed(off));
         }
@@ -1119,6 +1233,26 @@ mod tests{
         let diag=config::Settings{diagnostics:true,..off};
         assert!(!Action::TestAcquireWeapon(0).allowed(diag));
         assert!(!Action::Focus.allowed(diag));
+    }
+    #[test] fn closest_vehicle_abi_and_nearby_distance_guard(){
+        let p=teleport::Vec3::new(1.0,2.0,3.0);
+        let [a,b]=p.slots();
+        assert_eq!(closest_vehicle_args(p,6),[a,b,u64::from(6.0f32.to_bits()),0,70]);
+        assert!(nearby_position_ok(p,teleport::Vec3::new(4.0,6.0,3.0),6));
+        assert!(!nearby_position_ok(p,teleport::Vec3::new(8.0,2.0,3.0),6));
+        assert!(!nearby_position_ok(p,teleport::Vec3::new(1.0,2.0,6.0),6));
+        assert!(!nearby_position_ok(p,teleport::Vec3::new(f32::NAN,0.0,0.0),6));
+        assert!(!Action::VehicleLock(false).required().contains(&CLOSEST_VEHICLE));
+        assert!(NEARBY_LOCK_REQUIRED.contains(&CLOSEST_VEHICLE));
+    }
+    #[test] fn all_buffs_require_all_three_distinct_candidates(){
+        let cfg=config::Settings{buffs:true,..config::Settings::default()};
+        assert!(Action::TestAllBuffs(true).allowed(cfg));
+        assert!(Action::TestAllBuffs(false).allowed(cfg));
+        assert!(!Action::Focus.allowed(cfg));
+        assert_eq!(Action::TestAllBuffs(true).required(),BUFF_REQUIRED);
+        assert_eq!(Action::TestAllBuffs(false).required(),BUFF_REQUIRED);
+        assert!(BUFFS.iter().enumerate().all(|(i,h)|!BUFFS[..i].contains(h)));
     }
     #[test] fn vehicle_status_units_and_unknown_lock_states(){
         assert_eq!(speed_kmh(0.0),Some(0.0));

@@ -75,11 +75,14 @@ back = Backspace
 [features]
 forward_teleport = true
 vehicle_spawn = true
+nearby_vehicle_lock = true
+nearby_vehicle_radius_m = 6
 
 [experiments]
 fitness_saved = false
 fitness_native = false
 focus = false
+buffs = false
 infinite_clip = false
 weapon_acquisition = false
 diagnostics = false
@@ -91,14 +94,15 @@ diagnostics = false
 
 `[keys]` remaps toggle, four directions, confirm and back in both keyboard-capture and polling modes. Missing bindings keep their defaults; each virtual key must be unique, including defaults for omitted entries. Key names are case-insensitive: Insert, Delete, Home, End, PageUp, PageDown, Up, Down, Left, Right, Enter, Backspace, Escape, F1–F12, Numpad0–Numpad9, NumpadAdd and NumpadSubtract. Numeric keycodes, modifier combinations, mouse buttons and letter/number-row keys are not accepted. Numpad digit bindings require Num Lock for their digit virtual-key codes. The menu footer shows the selected bindings; confirmation prompts refer to the Confirm action. The rest of the documentation uses default key names.
 
-`[features]` controls the now regular forward teleport and road vehicle spawn actions. Both default to `true`; set either to `false` to disable and hide it. Older INIs may keep `forward_teleport` and `vehicle_spawn` under `[experiments]` as legacy aliases (their explicit values are preserved). To migrate, move the keys to `[features]` and do not leave duplicate definitions. No config automatically executes a spawn or teleport.
+`[features]` controls the now regular forward teleport and road vehicle spawn actions. Both default to `true`; set either to `false` to disable and hide it. Older INIs may keep `forward_teleport` and `vehicle_spawn` under `[experiments]` as legacy aliases (their explicit values are preserved). To migrate, move the keys to `[features]` and do not leave duplicate definitions. `nearby_vehicle_lock` enables the on-foot fallback for Lock/Unlock vehicle, default on. `nearby_vehicle_radius_m` is a 2–12 m integer, default 6. No config automatically executes a spawn, teleport or lock change.
 
-Set only the needed experiment flags to `true`. `fitness_saved` controls the saved level editor; `fitness_native` controls the native capture/replay page (including the saved-level readback used by that test). `focus`, `infinite_clip` and `weapon_acquisition` each enable their own test. `diagnostics` exposes the export-only menu if no other tests are enabled; enabled test pages always retain diagnostic export. No setting starts an action automatically. Boolean values must be `true` or `false`; missing settings use their defaults (menu, capture and regular optional features on, default keys/repeat, experiments off). Unknown/duplicate settings, conflicting bindings, out-of-range values, malformed or unreadable files reject the entire configuration: the regular menu remains available in polling mode using default keys, and both optional features and all experiments are disabled. A warning is shown on the root menu; the original config is preserved. No reload while the game is running.
+Set only the needed experiment flags to `true`. `fitness_saved` controls the saved level editor; `fitness_native` controls the native capture/replay page (including the saved-level readback used by that test). `focus`, `infinite_clip` and `weapon_acquisition` each enable their own test. `buffs = true` exposes Apply/Remove all buffs in Player / Health / appearance, and diagnostics export in Experiments. `diagnostics` exposes the export-only menu if no other tests are enabled; enabled test pages always retain diagnostic export. No setting starts an action automatically. Boolean values must be `true` or `false`; missing settings use their defaults (menu, capture and regular optional features on, default keys/repeat, experiments off). Unknown/duplicate settings, conflicting bindings, out-of-range values, malformed or unreadable files reject the entire configuration: the regular menu remains available in polling mode using default keys, and optional features (including nearby lock) and all experiments are disabled. A warning is shown on the root menu; the original config is preserved. No reload while the game is running.
 
 ## Initial scope
 
 - Player: refill health, stamina and body vitals individually or together;
   verified wanted clear; one-shot invincibility toggle with damage-flag readback.
+  Optional Apply/Remove all buffs (test) under Health / appearance, gated by `buffs`.
 - Player / Automatic assists: auto refill health, stamina and body vitals,
   auto clear wanted; default OFF, scoped to one current protagonist.
   Enable all survival assists enables health, stamina and body vitals together
@@ -116,7 +120,7 @@ Set only the needed experiment flags to `true`. `fitness_saved` controls the sav
 - Vehicle: service (repair, clean and refuel in one action), Maintenance submenu for individual repair, clean and refill fuel,
   start engine, upright stopped road vehicle, auto repair pinned to
   the current vehicle, access/protection submenu (invincibility, tyre protection,
-  lock/unlock, move to a free driver/front passenger seat in the stopped vehicle).
+  lock/unlock current or nearby vehicle, move to a free driver/front passenger seat in the stopped vehicle).
   Repair reads and verifies engine, body and tank health on the Scarlett 0–1 scale.
   Spawn vehicle offers the user-tested road vehicle catalog and checked single-request workflow.
 - Teleport: waypoint, near the available other protagonist (on foot), forward 5 m, four persistent saved positions per protagonist, return
@@ -291,3 +295,10 @@ Player and Vehicle access / protection display ON/OFF for the corresponding samp
 ### Keyboard capture implementation
 
 The process-lifetime proxy starts a dedicated low-level hook message-pump thread, following the [Microsoft LowLevelKeyboardProc contract](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc). It filters only the seven configured menu virtual keys for the exact eligible foreground host HWND, never records text or other key events, stores only bounded transient held/edge bits, and never invokes game natives, disk I/O or menu drawing from the callback. A press that began outside capture is not taken over while held; a captured release in the same foreground context remains paired even if the menu has since closed. Modifier combinations and injected events are passed through on initial down. The UI expires pending edges on foreground change and retains single-press confirmation. The hook is removed on normal message-thread shutdown. The default is capture enabled; `[menu]` / `capture_keys = false` restores old polling. This is not a game-wide input lock and is not yet verified in VIctory or other emulator input backends. No new game natives, RVAs or dependencies.
+
+
+### Lock/unlock a nearby vehicle and all-buffs experiment
+
+Vehicle / Vehicle access / protection keeps the current occupied vehicle as the first choice. If the protagonist is on foot, Lock/Unlock can select the closest matching vehicle within the configured radius (default 6 m), with an additional 2.5 m vertical-separation guard. The lookup is performed only on action execution; the passive lock display remains a sample of the occupied vehicle. It checks the same GUID again before writing, rejects entry/exit transitions and validates the selected entity/range, then reads lock state 1 (unlocked) or 2 (locked) back from that same entity. No broad area unlock, automatic entry, or changes to occupant/owner state. The Scarlett NativeDB documents GET_CLOSEST_VEHICLE (0xC9BAE7E4AD0BA2FC), a packed Vector3, radius, 64-bit model key, flags and a two-cell Vehicle result. The filter (model 0, flags 70) is a conventional road-vehicle candidate from [GTA V native reference](https://github.com/citizenfx/natives/blob/master/VEHICLE/GetClosestVehicle.md), not a verified VI filter; some vehicle classes may be missed. Nearby selection is not gameplay-confirmed. If lookup handlers are missing, current-vehicle locking still works; disable the fallback in the INI if necessary.
+
+The optional Player / Health / appearance buff actions port the three candidate Health/Stamina/Focus calls in [the earlier MIT Menyoo implementation](https://github.com/Nereziel/menyoo-dx12/blob/fc847b043d058524bc13d91156007bf759f44518/src/native_fitness.rs). They are distinct from meter refills and from Fitness levels. Scarlett NativeDB confirms the four input cells (Ped GUID, BOOL, BOOL) and void return, but the three names and effects are still unconfirmed. Apply uses (true, true), Remove uses (false, true), both as one serialized job with preflight of all three handlers and player checks before every call. No automatic reapplication, invented duration or guaranteed removal. Partial results may have applied if a later call fails. The UI reports calls issued, not verified buffs; inspect the HUD and export diagnostics from Experiments. Enable `buffs = true` only for testing on a backup save.

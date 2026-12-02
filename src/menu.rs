@@ -57,7 +57,8 @@ const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),Item::Action(Action
     Item::Action(Action::Vitals),Item::Action(Action::TogglePlayerDamageProtection),Item::Action(Action::ClearWanted),
     Item::Page(Page::HealthEditor),Item::Page(Page::Assists),Item::Back];
 const HEALTH_EDITOR:&[Item]=&[Item::Action(Action::InspectHealth),Item::HealthInfo,Item::HealthTarget,
-    Item::ApplyHealth,Item::Action(Action::CleanPlayer),Item::Back];
+    Item::ApplyHealth,Item::Action(Action::CleanPlayer),Item::Action(Action::TestAllBuffs(true)),
+    Item::Action(Action::TestAllBuffs(false)),Item::Back];
 const ASSISTS:&[Item]=&[Item::Action(Action::EnableSurvivalAssists),Item::Action(Action::ToggleAssist(assist::Mode::Health)),
     Item::Action(Action::ToggleAssist(assist::Mode::Stamina)),Item::Action(Action::ToggleAssist(assist::Mode::Wanted)),
     Item::Action(Action::ToggleAssist(assist::Mode::Vitals)),Item::Action(Action::StopAssists),Item::Back];
@@ -125,6 +126,7 @@ fn visible(item:Item,cfg:config::Settings)->bool{
 }
 static EXPERIMENT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static VEHICLE_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
+static HEALTH_EDITOR_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static TELEPORT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 const HIDDEN_PAGE:&[Item]=&[Item::Back];
 fn items(p:Page)->&'static [Item] {
@@ -135,7 +137,7 @@ fn items(p:Page)->&'static [Item] {
         // category is absent. The settings cannot change after startup.
         Page::Home=>if cfg.any(){HOME}else{&HOME[..HOME.len()-1]},
         Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
-        Page::Player=>PLAYER,Page::HealthEditor=>HEALTH_EDITOR,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>VEHICLE_MAINTENANCE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
+        Page::Player=>PLAYER,Page::HealthEditor=>HEALTH_EDITOR_ROWS.get_or_init(||HEALTH_EDITOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>VEHICLE_MAINTENANCE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
         Page::FitnessTest=>FITNESS_TEST,Page::FocusTest=>FOCUS_TEST,Page::WeaponTest=>WEAPON_TEST,Page::VehicleSpawn=>VEHICLE_SPAWN,Page::ClipTest=>CLIP_TEST,
         Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT_ROWS.get_or_init(||TELEPORT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER
     }
@@ -472,8 +474,17 @@ impl Nav {
                         trainer::sampled_protection(self.player,trainer::ProtectionScope::Vehicle).and_then(|v|v.damage_protected))),
                     Action::ToggleTyreProtection=>format!("Tyre protection: {}",trainer::protection_label(
                         trainer::sampled_protection(self.player,trainer::ProtectionScope::Vehicle).and_then(|v|v.tyres_protected))),
-                    Action::VehicleLock(lock)=>format!("{} vehicle [{}]",if lock{"Lock"}else{"Unlock"},trainer::sampled_lock_label(
-                        trainer::sampled_protection(self.player,trainer::ProtectionScope::Vehicle).and_then(|v|v.lock))),
+                    Action::VehicleLock(lock)=>{
+                        let verb=if lock{"Lock"}else{"Unlock"};
+                        let current=trainer::sampled_protection(self.player,trainer::ProtectionScope::Vehicle).and_then(|v|v.lock);
+                        if let Some(value)=current{
+                            format!("{verb} current vehicle [{}]",trainer::sampled_lock_label(Some(value)))
+                        }else if trainer::nearby_lock_available(){
+                            format!("{verb} current / nearby vehicle")
+                        }else{
+                            format!("{verb} current vehicle [?]")
+                        }
+                    },
                     Action::GrantCash(amount)=>format!("Add {} (transaction)",cash::amount_label(amount)),
                     _=>a.label().into(),
                 };
@@ -903,6 +914,17 @@ mod config_menu_tests{
         assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,diag)).count(),2);
         let all=config::Settings{fitness_saved:true,fitness_native:true,focus:true,infinite_clip:true,weapon_acquisition:true,diagnostics:true,..off};
         assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,all)).count(),7);
+    }
+    #[test] fn buffs_are_hidden_until_enabled_in_ini(){
+        let defaults=config::Settings::default();
+        let apply=Item::Action(Action::TestAllBuffs(true));
+        let remove=Item::Action(Action::TestAllBuffs(false));
+        assert!(!visible(apply,defaults)&&!visible(remove,defaults));
+        let cfg=config::Settings{buffs:true,..defaults};
+        assert!(visible(apply,cfg)&&visible(remove,cfg));
+        assert!(page_allowed(Page::Experiments,cfg));
+        assert_eq!(HEALTH_EDITOR.iter().filter(|&&i|visible(i,cfg)).count(),
+            HEALTH_EDITOR.iter().filter(|&&i|visible(i,defaults)).count()+2);
     }
     #[test] fn user_tested_features_are_normal_and_independently_configurable(){
         let defaults=config::Settings::default();
