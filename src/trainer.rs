@@ -24,6 +24,10 @@ const WANTED_GET:u64=0xF6740262543ACD06;
 const WANTED_CLEAR:u64=0x6D738559B1B46693;
 const VEHICLE_GET:u64=0xE5D157829F6B52FE;
 const SEAT_COUNT:u64=0x00C5E83C65A878C9;
+const MAX_PASSENGERS:u64=0xEA19D1F9563AA0E3;
+const MODEL_VEHICLE:u64=0xD21824F5CAB09D98;
+const SEAT_READ:&[u64]=&[HEALTH_GET,VEHICLE_GET,MODEL_GET,MODEL_VEHICLE,MODEL_BOAT,MODEL_TRAIN,SEAT_COUNT,MAX_PASSENGERS,SEAT_FREE,SEAT_PED];
+const SEAT_WRITE:&[u64]=&[HEALTH_GET,VEHICLE_GET,MODEL_GET,MODEL_VEHICLE,MODEL_BOAT,MODEL_TRAIN,SEAT_COUNT,MAX_PASSENGERS,SEAT_FREE,SEAT_PED,SEAT_SET,VEHICLE_STOPPED,IN_AIR,SPEED];
 const SEAT_FREE:u64=0x355B131B1FAD3E4E;
 const SEAT_PED:u64=0x8F49AC9944BF22DD;
 const SEAT_SET:u64=0x61E3F9C208A4F29D;
@@ -90,7 +94,7 @@ pub(crate) enum Action {
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),TestAcquireWeapon(u8),TestSpawnVehicle(u16,u8),CancelSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
-    VehicleLock(bool),ToggleTyreProtection,MoveSeat(bool),
+    VehicleLock(bool),ToggleTyreProtection,InspectSeats,MoveSeat(Guid,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
@@ -147,8 +151,8 @@ impl Action {
             Self::VehicleLock(false)=>"Unlock current vehicle",
             Self::VehicleLock(true)=>"Lock current vehicle",
             Self::ToggleTyreProtection=>"Toggle tyre protection",
-            Self::MoveSeat(false)=>"Move to free driver seat",
-            Self::MoveSeat(true)=>"Move to free front passenger seat",
+            Self::InspectSeats=>"Refresh current vehicle seats",
+            Self::MoveSeat(..)=>"Move to selected free seat",
             Self::RepairVehicle=>"Repair current vehicle",
             Self::CleanVehicle=>"Clean current vehicle",
             Self::StartEngine=>"Start engine",
@@ -221,7 +225,8 @@ impl Action {
             Self::MaxOwnedAmmo=>equipment::REQUIRED,
             Self::VehicleLock(_)=>&[VEHICLE_GET,LOCK_GET,LOCK_SET],
             Self::ToggleTyreProtection=>&[VEHICLE_GET,TYRES_BURST_GET,TYRES_BURST_SET],
-            Self::MoveSeat(_)=>&[HEALTH_GET,VEHICLE_GET,MODEL_GET,MODEL_BOAT,MODEL_TRAIN,SPEED,IN_AIR,SEAT_COUNT,SEAT_FREE,SEAT_PED,SEAT_SET],
+            Self::InspectSeats=>SEAT_READ,
+            Self::MoveSeat(..)=>SEAT_WRITE,
             Self::CleanVehicle=>&[VEHICLE_GET,VEHICLE_DIRT],
             Self::StartEngine=>&[VEHICLE_GET,VEHICLE_ENGINE],
             Self::RefillFuel=>&[VEHICLE_GET,VEHICLE_FUEL],
@@ -293,35 +298,119 @@ fn check_vehicle(s:&Session<'_>,p:Player,v:Guid)->Result<(),&'static str>{
     if vehicle(s,p)?!=v{return Err("Current vehicle changed.");}
     Ok(())
 }
-// Scarlett model/seat APIs use full-width model keys and signed seat indices.
-// A seat switch is restricted to the currently occupied, stopped vehicle and
-// never displaces an NPC, even if a script changes seat occupancy.
-fn move_seat(s:&Session<'_>,p:Player,passenger:bool)->Result<&'static str,&'static str>{
-    let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
-    if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
-    let v=vehicle(s,p)?;
+// Scarlett model keys are 64-bit. Seat indices are signed: -1 is the
+// driver, 0 is the first passenger. The UI uses a zero-based ordinal.
+const SEAT_LIMIT:usize=64;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum SeatState {Unavailable,Free,Occupied,Player}
+impl SeatState{
+    pub(crate) fn label(self)->&'static str{
+        match self{Self::Unavailable=>"Unavailable",Self::Free=>"Free",Self::Occupied=>"Occupied",Self::Player=>"Current seat"}
+    }
+}
+#[derive(Clone,Copy)]
+pub(crate) struct SeatSample{
+    player:Player,pub vehicle:Guid,model:u64,pub count:u8,pub current:u8,
+    states:[SeatState;SEAT_LIMIT],at:std::time::Instant,
+}
+impl SeatSample{
+    pub(crate) fn state(self,slot:u8)->SeatState{
+        if slot<self.count{self.states[usize::from(slot)]}else{SeatState::Unavailable}
+    }
+}
+static SEAT_VIEW:std::sync::Mutex<Option<SeatSample>>=std::sync::Mutex::new(None);
+fn invalidate_seats(){
+    *SEAT_VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
+}
+pub(crate) fn sampled_seats(player:Option<Player>)->Option<SeatSample>{
+    (*SEAT_VIEW.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|v|Some(v.player)==player&&v.at.elapsed()<std::time::Duration::from_secs(30))
+}
+fn seat_arg(slot:u8,count:u8)->Option<u64>{
+    if slot>=count||count==0||usize::from(count)>SEAT_LIMIT{return None;}
+    Some(if slot==0{u64::MAX}else{u64::from(slot-1)})
+}
+pub(crate) fn seat_label(slot:u8)->String{
+    match slot{0=>"Driver".into(),1=>"Front passenger".into(),_=>format!("Passenger seat {slot}")}
+}
+fn seat_count(model_count:u32,passengers:u32)->Option<u8>{
+    if !(1..=SEAT_LIMIT as u32).contains(&model_count)||passengers.checked_add(1)!=Some(model_count){return None;}
+    Some(model_count as u8)
+}
+fn seat_layout(s:&Session<'_>,p:Player,v:Guid)->Result<(u64,u8),&'static str>{
+    check_vehicle(s,p,v)?;
     let model=s.call(MODEL_GET,&v.0,1)?[0];
-    if model==0||model==u64::MAX||s.flag(MODEL_BOAT,&[model])?||s.flag(MODEL_TRAIN,&[model])?{
+    if model==0||model==u64::MAX||!s.flag(MODEL_VEHICLE,&[model])?||s.flag(MODEL_BOAT,&[model])?||s.flag(MODEL_TRAIN,&[model])?{
         return Err("Seat switching unavailable for this model.");
     }
-    let count=s.scalar(SEAT_COUNT,&[model])?;
-    if !(1..=64).contains(&count)||(passenger&&count<2){return Err("Requested seat does not exist.");}
-    let seat=if passenger{0}else{u64::MAX};
+    let count=seat_count(s.scalar(SEAT_COUNT,&[model])?,s.scalar(MAX_PASSENGERS,&v.0)?)
+        .ok_or("Model and vehicle seat counts disagree or are unavailable.")?;
+    Ok((model,count))
+}
+fn read_seats(s:&Session<'_>,p:Player,v:Guid)->Result<SeatSample,&'static str>{
+    let health=s.scalar(HEALTH_GET,&p.ped.0)?;
+    if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
+    let (model,count)=seat_layout(s,p,v)?;
     let [a,b]=v.0;
-    let args=[a,b,seat];
-    if s.optional_guid(SEAT_PED,&args)?==Some(p.ped){return Ok("Player already occupies selected seat.");}
-    if s.optional_guid(SEAT_PED,&args)?.is_some()||!s.flag(SEAT_FREE,&args)?{return Err("Selected seat occupied or unavailable.");}
+    let mut states=[SeatState::Unavailable;SEAT_LIMIT];
+    let mut current=None;
+    for slot in 0..count{
+        check_vehicle(s,p,v)?;
+        let args=[a,b,seat_arg(slot,count).ok_or("Invalid seat index.")?];
+        states[usize::from(slot)]=match s.optional_guid(SEAT_PED,&args)?{
+            Some(occupant) if occupant==p.ped=>{
+                if current.replace(slot).is_some(){return Err("Player reported in multiple seats.");}
+                SeatState::Player
+            },
+            Some(_)=>SeatState::Occupied,
+            None if s.flag(SEAT_FREE,&args)?=>SeatState::Free,
+            None=>SeatState::Unavailable,
+        };
+    }
+    let current=current.ok_or("Player is not seated in the current vehicle.")?;
     check_vehicle(s,p,v)?;
-    if s.flag(IN_AIR,&v.0)?||!(0.0..=0.5).contains(&s.float(SPEED,&v.0)?){
+    if s.optional_guid(SEAT_PED,&[a,b,seat_arg(current,count).ok_or("Invalid current seat.")?])?!=Some(p.ped){
+        return Err("Player seat changed during sample.");
+    }
+    Ok(SeatSample{player:p,vehicle:v,model,count,current,states,at:std::time::Instant::now()})
+}
+fn inspect_seats(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    invalidate_seats();
+    let v=vehicle(s,p)?;
+    let sample=read_seats(s,p,v)?;
+    *SEAT_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(sample);
+    Ok("Current vehicle seat occupancy sampled.")
+}
+fn move_seat(s:&Session<'_>,p:Player,v:Guid,slot:u8)->Result<&'static str,&'static str>{
+    let sample=sampled_seats(Some(p)).filter(|sample|sample.vehicle==v)
+        .ok_or("Seat sample expired or vehicle changed; refresh seats.")?;
+    if sample.state(slot)!=SeatState::Free{return Err("Selected seat was not sampled as free.");}
+    invalidate_seats();
+    let live=read_seats(s,p,v)?;
+    if live.model!=sample.model||live.count!=sample.count||live.current!=sample.current{
+        return Err("Vehicle layout or current seat changed; refresh seats.");
+    }
+    if live.state(slot)!=SeatState::Free{return Err("Selected seat is no longer free.");}
+    if !s.flag(VEHICLE_STOPPED,&v.0)?||s.flag(IN_AIR,&v.0)?||!(0.0..=0.5).contains(&s.float(SPEED,&v.0)?){
         return Err("Stop the vehicle on the ground first.");
     }
-    if s.optional_guid(SEAT_PED,&args)?.is_some()||!s.flag(SEAT_FREE,&args)?{return Err("Selected seat no longer free.");}
+    let [a,b]=v.0;
+    let target=[a,b,seat_arg(slot,live.count).ok_or("Invalid selected seat.")?];
+    let origin=[a,b,seat_arg(live.current,live.count).ok_or("Invalid current seat.")?];
+    check_vehicle(s,p,v)?;
+    if s.optional_guid(SEAT_PED,&origin)?!=Some(p.ped){return Err("Player left the sampled seat.");}
+    if s.optional_guid(SEAT_PED,&target)?.is_some()||!s.flag(SEAT_FREE,&target)?{
+        return Err("Selected seat no longer free.");
+    }
     check_vehicle(s,p,v)?;
     let [lo,hi]=p.ped.0;
-    s.call(SEAT_SET,&[lo,hi,a,b,seat],0)?;
+    s.call(SEAT_SET,&[lo,hi,a,b,target[2]],0)?;
     check_vehicle(s,p,v)?;
-    if s.optional_guid(SEAT_PED,&args)?==Some(p.ped){Ok("Selected seat occupancy verified.")}
-    else{Err("Seat change not confirmed by occupant readback.")}
+    if s.optional_guid(SEAT_PED,&target)?!=Some(p.ped){return Err("Seat change not confirmed by occupant readback.");}
+    if let Ok(updated)=read_seats(s,p,v){
+        *SEAT_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(updated);
+    }
+    Ok("Selected seat occupancy verified.")
 }
 // A fresh, protagonist-bound sample is a draft baseline, not a save-stat.
 type HealthSample=[u32;2];
@@ -716,7 +805,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             if s.scalar(LOCK_GET,&v.0)?!=wanted{return Err("Door lock readback differs.");}
             Ok(if lock{"Current vehicle locked (state 2)."}else{"Current vehicle unlocked (state 1)."})
         },
-        Action::MoveSeat(passenger)=>move_seat(s,p,passenger),
+        Action::InspectSeats=>inspect_seats(s,p),
+        Action::MoveSeat(v,slot)=>move_seat(s,p,v,slot),
         Action::ToggleTyreProtection=>{
             let v=vehicle(s,p)?;
             let burst=s.flag(TYRES_BURST_GET,&v.0)?;
@@ -826,6 +916,21 @@ mod tests{
         let diag=config::Settings{diagnostics:true,..off};
         assert!(!Action::TestAcquireWeapon(0).allowed(diag));
         assert!(!Action::Focus.allowed(diag));
+    }
+    #[test] fn seat_ordinals_use_signed_native_indices_and_checked_counts(){
+        assert_eq!(seat_count(4,3),Some(4));
+        assert_eq!(seat_count(1,0),Some(1));
+        assert_eq!(seat_count(4,4),None);
+        assert_eq!(seat_count(65,64),None);
+        assert_eq!(seat_count(0,u32::MAX),None);
+        assert_eq!(seat_arg(0,4),Some(u64::MAX));
+        assert_eq!(seat_arg(1,4),Some(0));
+        assert_eq!(seat_arg(3,4),Some(2));
+        assert_eq!(seat_arg(4,4),None);
+        assert_eq!(seat_arg(0,0),None);
+        assert_eq!(seat_label(0),"Driver");
+        assert!(!Action::InspectSeats.experimental());
+        assert!(!Action::MoveSeat(Guid([1,2]),1).experimental());
     }
     #[test] fn health_editor_bounds(){
         assert!(!valid_health_target(99));
