@@ -24,6 +24,11 @@ const MODEL_TRAIN:u64=0x3E120E8B03F73707;
 pub(crate) const REQUIRED:&[u64]=&[MODEL_VALID,MODEL_VEHICLE,MODEL_REQUEST,MODEL_LOADED,
     MODEL_RELEASE,COLLISION,COORDS,HEADING,SPEED,CURRENT_VEHICLE,HEALTH,MODEL_BOAT,MODEL_TRAIN];
 pub(crate) const DISTANCES:[u8;6]=[5,10,15,20,25,30];
+pub(crate) const RECHECK_REQUIRED:&[u64]=&[HEALTH,COORDS,native::EXISTS];
+const STAGE_TIMEOUT:Duration=Duration::from_secs(20);
+const REJECTION_COOLDOWN:Duration=Duration::from_secs(2);
+const RECHECK_WINDOW:Duration=Duration::from_secs(60);
+const RECHECK_RANGE:f32=50.0;
 
 #[repr(C,align(16))]
 struct Request{
@@ -82,12 +87,57 @@ impl Pool{
 struct Workers{create:InternalCode,guid:InternalCode,pool_pointer:usize}
 static WORKERS:OnceLock<Result<Workers,&'static str>>=OnceLock::new();
 static BUSY:AtomicBool=AtomicBool::new(false);
-static BLOCKED:AtomicBool=AtomicBool::new(false);
+// Only the documented return/status pairs establish rejection or acceptance.
+// A mismatched or unknown response remains fail-closed.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Submission{NotAttempted,Rejected(i32),Accepted(u32),Unknown}
+fn classify_submission(status:i32,id:u32)->Submission{
+    match (status,id){
+        (1..=4,u32::MAX)=>Submission::Rejected(status),
+        (5,id) if id!=u32::MAX=>Submission::Accepted(id),
+        _=>Submission::Unknown,
+    }
+}
+#[derive(Clone)]
 struct Job{
     player:Player,preset:vehicle_catalog::Preset,origin:Vec3,target:Vec3,heading:f32,
-    started:Instant,last_poll:Instant,attempted:bool,request:Option<u32>,before:Option<(Pool,Vec<u32>)>,
+    started:Instant,last_poll:Instant,submission:Submission,before:Option<(Pool,Vec<u32>)>,
 }
 static JOB:Mutex<Option<Job>>=Mutex::new(None);
+enum Recovery{Ready,Cooldown(Instant),Uncertain(Job),Broken}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Finish{Detected,Timeout,Cancelled,Failed}
+impl Recovery{
+    fn after_job(job:Job,released:bool,finish:Finish,now:Instant)->Self{
+        if !released{return Self::Broken;}
+        match (job.submission,finish){
+            (Submission::NotAttempted,_)=>Self::Ready,
+            (Submission::Rejected(_),_)=>Self::Cooldown(now+REJECTION_COOLDOWN),
+            (Submission::Accepted(_),Finish::Detected)=>Self::Ready,
+            (Submission::Accepted(_),Finish::Timeout|Finish::Cancelled)=>Self::Uncertain(job),
+            _=>Self::Broken,
+        }
+    }
+    fn can_begin(&self,now:Instant)->bool{
+        matches!(self,Self::Ready)||matches!(self,Self::Cooldown(until) if now>=*until)
+    }
+    fn can_recheck(&self,p:Option<Player>,now:Instant)->bool{
+        matches!(self,Self::Uncertain(j) if Some(j.player)==p
+            && now.saturating_duration_since(j.started)<RECHECK_WINDOW)
+    }
+    fn label(&self,now:Instant)->&'static str{
+        match self{
+            Self::Ready=>"Spawn: ready; stand on clear ground",
+            Self::Cooldown(until) if now<*until=>"Spawn: rejected; short cooldown",
+            Self::Cooldown(_)=>"Spawn: ready for explicit retry",
+            Self::Uncertain(j) if now.saturating_duration_since(j.started)<RECHECK_WINDOW=>
+                "Spawn: pending; check last spawn",
+            Self::Uncertain(_)=>"Spawn: unresolved; restart required",
+            Self::Broken=>"Spawn: invalid state; restart required",
+        }
+    }
+}
+static RECOVERY:Mutex<Recovery>=Mutex::new(Recovery::Ready);
 pub(crate) fn prepare(s:&Session<'_>){
     let _=WORKERS.set((||{
         if !config::get().vehicle_spawn{return Err("Vehicle spawn disabled in INI.");}
@@ -102,13 +152,17 @@ fn workers()->Result<&'static Workers,&'static str>{
 }
 pub(crate) fn busy()->bool{BUSY.load(Ordering::Acquire)}
 pub(crate) fn available()->bool{
-    config::get().vehicle_spawn&&workers().is_ok()&&!BLOCKED.load(Ordering::Acquire)
+    config::get().vehicle_spawn&&workers().is_ok()&&!busy()
+        &&RECOVERY.lock().unwrap_or_else(|e|e.into_inner()).can_begin(Instant::now())
+}
+pub(crate) fn can_recheck(player:Option<Player>)->bool{
+    config::get().vehicle_spawn&&workers().is_ok()&&!busy()
+        &&RECOVERY.lock().unwrap_or_else(|e|e.into_inner()).can_recheck(player,Instant::now())
 }
 pub(crate) fn state_label()->&'static str{
     if busy(){"Spawn: loading / observing"}
-    else if BLOCKED.load(Ordering::Acquire){"Spawn: uncertain outcome; restart required"}
     else if let Err(e)=workers(){e}
-    else{"Spawn: enabled; stop on foot on clear ground"}
+    else{RECOVERY.lock().unwrap_or_else(|e|e.into_inner()).label(Instant::now())}
 }
 fn check_workers(s:&Session<'_>,w:&Workers)->Result<(),&'static str>{
     if !s.internal_current(w.create)||!s.internal_current(w.guid)||s.image_data(POOL_RVA,8)!=Some(w.pool_pointer){
@@ -161,7 +215,7 @@ pub(crate) fn begin(s:&Session<'_>,p:Player,index:u16,distance:u8)->Result<&'sta
     s.call(MODEL_REQUEST,&[preset.model,0],0)?;
     let now=Instant::now();
     *JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(Job{player:p,preset,origin,target,heading,
-        started:now,last_poll:now,attempted:false,request:None,before:None});
+        started:now,last_poll:now,submission:Submission::NotAttempted,before:None});
     BUSY.store(true,Ordering::Release);
     experiments::note(format!("Spawn requested model {:016X} ({}) at {:?}",preset.model,preset.name,target));
     Ok("Vehicle model loading; stay on foot near the original position.")
@@ -180,13 +234,24 @@ fn submit(s:&Session<'_>,w:&Workers,j:&mut Job)->Result<(),&'static str>{
     s.check_player(j.player)?;
     let create:extern "system" fn(*mut Request,*const Callbacks,*mut i32)->u32=
         unsafe{std::mem::transmute(w.create.address)};
-    j.attempted=true; // Never repeat even a rejected/ambiguous call.
+    j.submission=Submission::Unknown; // Fail closed until the return is classified.
     j.before=Some((p,states));
     let id=create(&mut request,&callbacks,&mut status);
+    j.submission=classify_submission(status,id);
     experiments::note(format!("Spawn worker returned id={id:08X} status={status}"));
-    if status!=5||id==u32::MAX{return Err("Create request not accepted; no retry.");}
-    j.request=Some(id);
-    Ok(())
+    match j.submission{
+        Submission::Accepted(_)=>{
+            // Give an accepted request its own observation window even when
+            // model streaming consumed nearly the entire loading timeout.
+            j.started=Instant::now();
+            Ok(())
+        },
+        Submission::Rejected(1)=>Err("Vehicle queue not ready."),
+        Submission::Rejected(2)=>Err("Vehicle model or position rejected."),
+        Submission::Rejected(3)=>Err("Vehicle model cannot be resolved."),
+        Submission::Rejected(4)=>Err("Vehicle job submission failed."),
+        _=>Err("Unknown spawn worker response; do not retry."),
+    }
 }
 fn is_new_slot(before:u32,after:u32)->bool{before!=after&&(after&0x1FFFF)==0x1FFFF}
 fn observe(s:&Session<'_>,w:&Workers,j:&Job)->Result<Option<Guid>,&'static str>{
@@ -217,65 +282,152 @@ fn observe(s:&Session<'_>,w:&Workers,j:&Job)->Result<Option<Guid>,&'static str>{
     s.check_player(j.player)?;
     Ok(found)
 }
-enum Step{Waiting,Submitted,Detected(Guid)}
+enum Step{Waiting,Submitted,Detected(Guid),Unconfirmed}
 fn step(s:&Session<'_>,j:&mut Job)->Result<Step,&'static str>{
     let w=workers()?;
     alive(s,j.player)?;
-    if j.started.elapsed()>=Duration::from_secs(20){
-        return Err(if j.attempted{"Spawn unconfirmed; accepted request may still complete."}else{"Vehicle model loading timed out."});
+    if j.started.elapsed()>=STAGE_TIMEOUT{
+        return if matches!(j.submission,Submission::Accepted(_)){Ok(Step::Unconfirmed)}
+            else{Err("Vehicle model loading timed out.")};
     }
     let [a,b]=j.target.slots();
     s.call(COLLISION,&[a,b],0)?;
-    if !j.attempted{
+    if j.submission==Submission::NotAttempted{
         if standing(s,j.player)?.distance(j.origin)>3.0{return Err("Player moved away during model loading.");}
         if !s.flag(MODEL_LOADED,&[j.preset.model])?{return Ok(Step::Waiting);}
         submit(s,w,j)?;
         return Ok(Step::Submitted);
     }
+    if !matches!(j.submission,Submission::Accepted(_)){return Err("Invalid spawn job state.");}
     Ok(match observe(s,w,j)?{Some(g)=>Step::Detected(g),None=>Step::Waiting})
 }
 fn release(s:&Session<'_>,job:&Job)->bool{s.call(MODEL_RELEASE,&[job.preset.model],0).is_ok()}
-fn finish(s:&Session<'_>,slot:&mut Option<Job>,uncertain:bool,message:String)->String{
-    let released=slot.as_ref().is_some_and(|j|release(s,j));
-    if uncertain||!released{BLOCKED.store(true,Ordering::Release);}
-    *slot=None;
+fn finish(s:&Session<'_>,slot:&mut Option<Job>,reason:Finish,message:String)->String{
+    let recovery=if let Some(job)=slot.take(){
+        let released=release(s,&job);
+        Recovery::after_job(job,released,reason,Instant::now())
+    }else{Recovery::Broken};
+    let suffix=match &recovery{
+        Recovery::Ready=>"",
+        Recovery::Cooldown(_)=>" Retry manually after 2 seconds.",
+        Recovery::Uncertain(_)=>" Use Check last spawn near the original target; no new request issued.",
+        Recovery::Broken=>" Unsafe or unconfirmed state; restart required.",
+    };
+    let message=format!("{message}{suffix}");
+    *RECOVERY.lock().unwrap_or_else(|e|e.into_inner())=recovery;
     BUSY.store(false,Ordering::Release);
-    let message=if !released{format!("{message} Model release unconfirmed; restart required.")}
-        else if uncertain{format!("{message} Further spawn requests blocked until restart.")}else{message};
     experiments::note(&message);
     message
 }
 pub(crate) fn cancel(s:&Session<'_>)->Result<&'static str,&'static str>{
     let mut slot=JOB.lock().unwrap_or_else(|e|e.into_inner());
     let Some(j)=slot.as_ref() else{return Err("No active vehicle spawn.");};
-    let attempted=j.attempted;
-    let msg=if attempted{"Stopped observing; submitted vehicle may still appear."}else{"Vehicle model loading stopped."};
-    let released=release(s,j);
-    if attempted||!released{BLOCKED.store(true,Ordering::Release);}
-    *slot=None;
-    BUSY.store(false,Ordering::Release);
-    experiments::note(msg);
-    if released{Ok(msg)}else{Err("Spawn stopped; model release unconfirmed; restart required.")}
+    let accepted=matches!(j.submission,Submission::Accepted(_));
+    let message=if accepted{"Stopped local observation; submitted vehicle may still appear."}
+        else{"Vehicle model loading stopped."};
+    let _=finish(s,&mut slot,Finish::Cancelled,message.into());
+    let recovery=RECOVERY.lock().unwrap_or_else(|e|e.into_inner());
+    match &*recovery{
+        Recovery::Broken=>Err("Spawn stopped; unsafe state, restart required."),
+        Recovery::Uncertain(_)=>Ok("Observation stopped; use Check last spawn near original target."),
+        _=>Ok(message),
+    }
+}
+// Read-only follow-up on the retained pre-submit snapshot. The game's task
+// may have completed after local timeout/cancellation. A unique match is
+// observational evidence, NOT an exact request-to-entity receipt.
+pub(crate) fn recheck(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    if !can_recheck(Some(p)){return Err("No recoverable spawn for this player, or recheck window expired.");}
+    s.preflight(RECHECK_REQUIRED)?;
+    alive(s,p)?;
+    let j={
+        let recovery=RECOVERY.lock().unwrap_or_else(|e|e.into_inner());
+        match &*recovery{
+            Recovery::Uncertain(j) if recovery.can_recheck(Some(p),Instant::now())=>j.clone(),
+            _=>return Err("No recoverable spawn."),
+        }
+    };
+    if teleport::coords(s,p.ped)?.distance(j.target)>RECHECK_RANGE{
+        return Err("Return near the original spawn target before checking.");
+    }
+    let w=workers()?;
+    match observe(s,w,&j){
+        Ok(None)=>Err("No unique matching vehicle yet; previous request remains unresolved."),
+        Ok(Some(g))=>{
+            *RECOVERY.lock().unwrap_or_else(|e|e.into_inner())=Recovery::Ready;
+            experiments::note(format!("Late spawn match: {} / {:?} / GUID {:X?}; attribution not guaranteed.",j.preset.name,j.submission,g.0));
+            Ok("Late matching vehicle detected; further spawns available.")
+        },
+        Err(e)=>{
+            *RECOVERY.lock().unwrap_or_else(|e|e.into_inner())=Recovery::Broken;
+            experiments::note(format!("Late spawn check failed: {e}; restart required."));
+            Err("Late observation unsafe or ambiguous; restart required.")
+        }
+    }
 }
 pub(crate) fn tick(s:&Session<'_>)->Option<String>{
     if !busy(){return None;}
     let mut slot=JOB.lock().unwrap_or_else(|e|e.into_inner());
-    let Some(j)=slot.as_mut() else{return Some(finish(s,&mut slot,true,"Spawn job missing.".into()));};
+    let Some(j)=slot.as_mut() else{return Some(finish(s,&mut slot,Finish::Failed,"Spawn job missing.".into()));};
     if j.last_poll.elapsed()<Duration::from_millis(100){return None;}
     j.last_poll=Instant::now();
     match step(s,j){
         Ok(Step::Waiting)=>None,
         Ok(Step::Submitted)=>Some("Vehicle create request accepted; waiting for a new matching entity.".into()),
         Ok(Step::Detected(g))=>{
-            let msg=format!("New {} detected near target (request {:?}, GUID {:X?}); attribution not guaranteed.",j.preset.name,j.request,g.0);
-            Some(finish(s,&mut slot,false,msg))
+            let msg=format!("New {} detected near target ({:?}, GUID {:X?}); attribution not guaranteed.",j.preset.name,j.submission,g.0);
+            Some(finish(s,&mut slot,Finish::Detected,msg))
         },
-        Err(e)=>{let uncertain=j.attempted;Some(finish(s,&mut slot,uncertain,format!("Spawn: {e}")))}
+        Ok(Step::Unconfirmed)=>Some(finish(s,&mut slot,Finish::Timeout,"Spawn unconfirmed; accepted request may still complete.".into())),
+        Err(e)=>Some(finish(s,&mut slot,Finish::Failed,format!("Spawn: {e}"))),
     }
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn only_documented_worker_pairs_allow_recovery(){
+        for status in 1..=4{
+            assert_eq!(classify_submission(status,u32::MAX),Submission::Rejected(status));
+            assert_eq!(classify_submission(status,123),Submission::Unknown);
+        }
+        assert_eq!(classify_submission(5,123),Submission::Accepted(123));
+        assert_eq!(classify_submission(5,u32::MAX),Submission::Unknown);
+        assert_eq!(classify_submission(0,u32::MAX),Submission::Unknown);
+        assert_eq!(classify_submission(-1,u32::MAX),Submission::Unknown);
+    }
+    fn test_job(submission:Submission,started:Instant)->Job{
+        Job{player:Player{ped:Guid([1,2]),index:0,character:0x2FE5AF54},
+            preset:vehicle_catalog::get(0).unwrap(),origin:Vec3::new(1.0,2.0,3.0),
+            target:Vec3::new(1.0,7.0,4.0),heading:0.0,started,last_poll:started,
+            submission,before:None}
+    }
+    #[test] fn rejected_jobs_allow_manual_retry_but_not_automatic_duplicate(){
+        let now=Instant::now();
+        let recovered=Recovery::after_job(test_job(Submission::Rejected(1),now),true,Finish::Failed,now);
+        assert!(!recovered.can_begin(now));
+        assert!(recovered.can_begin(now+REJECTION_COOLDOWN));
+        assert!(!recovered.can_recheck(Some(test_job(Submission::Rejected(1),now).player),now));
+        assert!(Recovery::after_job(test_job(Submission::NotAttempted,now),true,Finish::Cancelled,now).can_begin(now));
+        assert!(!Recovery::after_job(test_job(Submission::Rejected(1),now),false,Finish::Failed,now)
+            .can_begin(now+REJECTION_COOLDOWN));
+    }
+    #[test] fn accepted_timeout_preserves_only_bounded_read_only_observation(){
+        let now=Instant::now();
+        let job=test_job(Submission::Accepted(123),now);
+        let player=job.player;
+        let other=Player{character:0x257E5BAC,..player};
+        for reason in [Finish::Timeout,Finish::Cancelled]{
+            let recovered=Recovery::after_job(job.clone(),true,reason,now);
+            assert!(!recovered.can_begin(now+RECHECK_WINDOW));
+            assert!(recovered.can_recheck(Some(player),now+STAGE_TIMEOUT));
+            assert!(!recovered.can_recheck(Some(other),now));
+            assert!(!recovered.can_recheck(Some(player),now+RECHECK_WINDOW));
+        }
+        assert!(Recovery::after_job(job.clone(),true,Finish::Detected,now).can_begin(now));
+        let broken=Recovery::after_job(job,true,Finish::Failed,now);
+        assert!(!broken.can_begin(now)&&!broken.can_recheck(Some(player),now));
+        assert!(!Recovery::after_job(test_job(Submission::Unknown,now),true,Finish::Failed,now).can_begin(now));
+    }
     #[test] fn request_layout_defaults(){
         let r=Request::new(0x72439F02BA1A9AC3,Vec3::new(1.0,2.0,3.0),0.25);
         assert_eq!(r.region,-1);assert_eq!(r.source_index,-1);

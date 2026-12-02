@@ -107,7 +107,7 @@ impl Weather {
 pub(crate) enum Action {
     Health,Stamina,Vitals,Focus,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
-    InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,
+    InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
     VehicleLock(bool),ToggleTyreProtection,InspectSeats,MoveSeat(Guid,u8),EnterSeat(Guid,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
@@ -127,7 +127,7 @@ impl Action {
             Self::TestInfiniteClip(_)=>cfg.infinite_clip,
             Self::AcquireWeapon(_)=>cfg.weapon_acquisition,
             Self::EnterSeat(..)=>cfg.nearby_vehicle_entry,
-            Self::SpawnVehicle(..)|Self::CancelSpawn=>cfg.vehicle_spawn,
+            Self::SpawnVehicle(..)|Self::CancelSpawn|Self::RecheckSpawn=>cfg.vehicle_spawn,
             _=>true,
         }
     }
@@ -163,6 +163,7 @@ impl Action {
             Self::EquipWeapon(_)=>"Equip selected firearm",
             Self::SpawnVehicle(..)=>"Spawn selected vehicle",
             Self::CancelSpawn=>"Stop spawn / observation",
+            Self::RecheckSpawn=>"Check last spawn",
             Self::ClearWanted=>"Clear wanted level",
             Self::RefillAmmo=>"Refill current ammo type",
             Self::MaxOwnedAmmo=>"Max all owned ammo types",
@@ -231,6 +232,7 @@ impl Action {
             Self::EquipWeapon(_)=>equipment::EQUIP_REQUIRED,
             Self::SpawnVehicle(..)=>spawn::REQUIRED,
             Self::CancelSpawn=>&[],
+            Self::RecheckSpawn=>spawn::RECHECK_REQUIRED,
             Self::ClearWanted=>&[WANTED_GET,WANTED_CLEAR],
             Self::RefillAllVitals=>&[HEALTH_GET,ENTITY_HEALTH_MAX,HEALTH_SET,STAMINA_GET,STAMINA_MAX,STAMINA_SET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::BoostCapacities(_)=>stats::WRITE,
@@ -1183,6 +1185,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::EquipWeapon(i)=>equipment::equip(s,p,i),
         Action::SpawnVehicle(i,distance)=>spawn::begin(s,p,i,distance),
         Action::CancelSpawn=>spawn::cancel(s),
+        Action::RecheckSpawn=>spawn::recheck(s,p),
         Action::RepairVehicle=>{
             let v=vehicle(s,p)?;
             repair_vehicle(s,p,v,true)?;
@@ -1297,6 +1300,8 @@ mod tests{
         let no_spawn=config::Settings{vehicle_spawn:false,..off};
         assert!(!Action::SpawnVehicle(0,10).allowed(no_spawn));
         assert!(!Action::CancelSpawn.allowed(no_spawn));
+        assert!(!Action::RecheckSpawn.allowed(no_spawn));
+        assert!(Action::RecheckSpawn.allowed(off));
         assert!(Action::Forward.allowed(no_spawn));
         let no_forward=config::Settings{forward_teleport:false,..off};
         assert!(!Action::Forward.allowed(no_forward));

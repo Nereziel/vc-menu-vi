@@ -69,7 +69,7 @@ const CAPACITY_TOOLS:&[Item]=&[Item::RankStep,Item::Action(Action::BoostCapaciti
 const EXPERIMENTS:&[Item]=&[Item::Page(Page::Fitness),Item::Page(Page::FocusTest),
     Item::ExportLog,Item::Back];
 const CLIP_TEST:&[Item]=&[Item::Action(Action::TestInfiniteClip(true)),Item::Action(Action::TestInfiniteClip(false)),Item::ExportLog,Item::Back];
-const VEHICLE_SPAWN:&[Item]=&[Item::SpawnState,Item::VehicleCategory,Item::VehicleChoice,Item::SpawnDistance,Item::SpawnVehicle,Item::Action(Action::CancelSpawn),Item::ExportLog,Item::Back];
+const VEHICLE_SPAWN:&[Item]=&[Item::SpawnState,Item::VehicleCategory,Item::VehicleChoice,Item::SpawnDistance,Item::SpawnVehicle,Item::Action(Action::CancelSpawn),Item::Action(Action::RecheckSpawn),Item::ExportLog,Item::Back];
 const WEAPON_CATALOG:&[Item]=&[Item::InventoryState,Item::Action(Action::InspectWeapons),Item::FirearmCategory,Item::FirearmChoice,Item::FirearmInfo,
     Item::AcquireWeapon,Item::EquipWeapon,Item::ExportLog,Item::Back];
 const FOCUS_TEST:&[Item]=&[Item::Action(Action::InspectFocus),Item::FocusInfo(0),Item::FocusInfo(1),Item::ExportLog,Item::Back];
@@ -386,7 +386,7 @@ impl Nav {
                     if let Some(i)=self.selected_vehicle(){
                         let distance=spawn::DISTANCES[self.spawn_distance];
                         if self.spawn_arm.is_some_and(|(j,d,at)|j==i&&d==distance&&at.elapsed()<=Duration::from_secs(5)){
-                            self.spawn_arm=None;native::submit(Action::SpawnVehicle(i,distance));
+                            self.spawn_arm=None;if let Some(p)=self.player{native::submit_for_player(Action::SpawnVehicle(i,distance),p);}
                         }else{
                             self.spawn_arm=Some((i,distance,Instant::now()));
                             native::status("Spawn selected road vehicle? Confirm again within 5s. Risk of crash.");
@@ -450,6 +450,7 @@ impl Nav {
                         && match a {Action::InspectCash=>cash::available(),Action::GrantCash(amount)=>cash::valid_amount(amount)&&cash::can_grant(),
                             Action::AcquireWeapon(index)=>acquisition::can_acquire(self.player,index),
                             Action::SpawnVehicle(..)=>spawn::available(),
+                            Action::RecheckSpawn=>spawn::can_recheck(self.player),
                             Action::StopAssists=>assist::any(),_=>true}
                 };
                 let label=match a {
