@@ -8,11 +8,18 @@ Small Rust native-first trainer for **offline Story Mode, Scarlett 1.0.2.1** (ti
 Windows x64, Rust 1.88+ (MSVC toolchain), Visual Studio C++ Build Tools, CMake
 if needed by MinHook.
 
+Run `build.cmd` from Explorer or PowerShell (with the stable MSVC Rust toolchain installed):
+
 ```powershell
-cargo build --release --target x86_64-pc-windows-msvc
+.\build.cmd
 ```
 
-Copy `target/x86_64-pc-windows-msvc/release/dxgi.dll` beside the actual
+The script builds the Windows x64 release and copies the resulting `dxgi.dll`
+into the repository root only after a successful Cargo build. A failed build
+returns a nonzero exit code; an existing root DLL may be from an earlier build.
+The original Cargo output remains in `target/x86_64-pc-windows-msvc/release/`.
+
+Copy the root `dxgi.dll` beside the actual
 DXGI-loading game/host executable. Back up any existing local DXGI proxy;
 do not overwrite another mod. No loader, assets or RVA JSON is required.
 The optional vc-menu-vi.ini controls experimental features; the standard menu works without it.
