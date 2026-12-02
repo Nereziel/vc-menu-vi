@@ -29,7 +29,9 @@ Set environment variable `VC_MENU_VI=0` before launch to use forwarding only.
 
 Insert opens/closes the menu; Up/Down navigates, Enter or a mouse click
 selects, Left/Right edits a capacity draft in steps of five, Enter applies it.
-Backspace goes back or closes the root menu. Native discovery starts on the first opening. If the
+Backspace or the Back row returns to the parent menu with the submenu entry selected.
+Backspace at the root closes the menu. Insert preserves the current page and selection
+when closing/reopening. Native discovery starts on the first opening. If the
 supported image is not yet mapped, restart and open the menu after loading
 the game. This first UI is a nonactivating Win32 tool window **inside the host
 process**, not an injected DX12-rendered overlay: use windowed/borderless mode.

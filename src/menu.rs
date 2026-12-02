@@ -19,6 +19,20 @@ const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Page { Home,Player,HealthEditor,Assists,Statistics,CapacityTools,Fitness,Cash,Vehicle,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,Equipment,AmmoPools,World,Weather,Experiments,FitnessTest,FocusTest,WeaponTest,SpawnTest,ClipTest }
 impl Page {
+    fn parent(self)->Option<Self>{
+        Some(match self {
+            Self::Home=>return None,
+            Self::Player|Self::Statistics|Self::Vehicle|Self::Teleport|Self::Equipment|Self::World|Self::Experiments=>Self::Home,
+            Self::Assists|Self::HealthEditor=>Self::Player,
+            Self::Cash|Self::CapacityTools=>Self::Statistics,
+            Self::VehicleProtection=>Self::Vehicle,
+            Self::VehicleSeats|Self::VehicleStatus=>Self::VehicleProtection,
+            Self::Locations|Self::Coordinates=>Self::Teleport,
+            Self::Fitness|Self::FitnessTest|Self::FocusTest|Self::WeaponTest|Self::SpawnTest|Self::ClipTest=>Self::Experiments,
+            Self::AmmoPools=>Self::Equipment,
+            Self::Weather=>Self::World,
+        })
+    }
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",Self::CapacityTools=>"Capacity shortcuts",
             Self::HealthEditor=>"Health / appearance",Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",Self::FocusTest=>"Special ability test",Self::WeaponTest=>"Weapon acquisition test",Self::SpawnTest=>"Vehicle spawn test",Self::ClipTest=>"No reload test",
@@ -113,6 +127,10 @@ fn items(p:Page)->&'static [Item] {
         Page::FitnessTest=>FITNESS_TEST,Page::FocusTest=>FOCUS_TEST,Page::WeaponTest=>WEAPON_TEST,Page::SpawnTest=>SPAWN_TEST,Page::ClipTest=>CLIP_TEST,
         Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER
     }
+}
+// Restore the actual submenu entry, not its index in the unfiltered list.
+fn return_selection(rows:&[Item],child:Page)->usize{
+    rows.iter().position(|item|matches!(item,Item::Page(p) if *p==child)).unwrap_or(0)
 }
 struct Nav { page:Page,selected:usize,draft:stats::RankEdits,rank_step:usize,fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,replay_arm:Option<(u64,Instant)>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,acquire_arm:Option<(u8,Instant)>,vehicle_category:u8,vehicle_ordinal:usize,spawn_distance:usize,spawn_arm:Option<(u16,u8,Instant)>,cash_amount:u32,cash_step:usize,clock_draft:Option<[u8;2]>,health_draft:Option<(u32,u32)>,pool_choice:Option<u32>,reserve_draft:Option<(u32,i32,i32)>,seat_slot:u8 }
 static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],rank_step:1,fitness_draft:[None;3],player:None,replay_arm:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,acquire_arm:None,vehicle_category:0,vehicle_ordinal:0,spawn_distance:1,spawn_arm:None,cash_amount:1000,cash_step:1,clock_draft:None,health_draft:None,pool_choice:None,reserve_draft:None,seat_slot:0});
@@ -254,8 +272,11 @@ impl Nav {
         }
     }
     fn back(&mut self) {
-        self.page=match self.page {Page::Assists|Page::HealthEditor=>Page::Player,Page::Cash|Page::CapacityTools=>Page::Statistics,Page::VehicleProtection=>Page::Vehicle,Page::VehicleSeats|Page::VehicleStatus=>Page::VehicleProtection,Page::Locations|Page::Coordinates=>Page::Teleport,Page::Fitness|Page::FitnessTest|Page::FocusTest|Page::WeaponTest|Page::SpawnTest|Page::ClipTest=>Page::Experiments,Page::AmmoPools=>Page::Equipment,Page::Weather=>Page::World,_=>Page::Home};
-        self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.acquire_arm=None;self.spawn_arm=None; self.coord_draft=None; self.clock_draft=None; self.health_draft=None; self.reserve_draft=None;
+        let child=self.page;
+        let Some(parent)=child.parent() else{return;};
+        self.page=parent;
+        self.selected=return_selection(items(parent),child);
+        self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.acquire_arm=None;self.spawn_arm=None; self.coord_draft=None; self.clock_draft=None; self.health_draft=None; self.reserve_draft=None;
     }
     fn activate(&mut self) {
         self.sync();
@@ -712,6 +733,32 @@ pub(crate) fn run(module:usize) {
 #[cfg(test)]
 mod config_menu_tests{
     use super::*;
+    #[test] fn back_restores_submenu_entry_at_every_depth(){
+        for (parent,rows) in [
+            (Page::Home,HOME),(Page::Player,PLAYER),(Page::Statistics,STATS),
+            (Page::Vehicle,VEHICLE),(Page::VehicleProtection,VEHICLE_PROTECTION),
+            (Page::Teleport,TELEPORT),(Page::Equipment,EQUIPMENT),
+            (Page::World,WORLD),(Page::Experiments,EXPERIMENTS),
+        ]{
+            for (index,item) in rows.iter().enumerate(){
+                if let Item::Page(child)=*item{
+                    assert_eq!(child.parent(),Some(parent));
+                    assert_eq!(return_selection(rows,child),index);
+                }
+            }
+        }
+        assert_eq!(Page::Home.parent(),None);
+        assert_eq!(return_selection(VEHICLE_PROTECTION,Page::VehicleStatus),7);
+        assert_eq!(return_selection(VEHICLE,Page::VehicleProtection),7);
+        assert_eq!(return_selection(HOME,Page::Vehicle),2);
+    }
+    #[test] fn back_uses_filtered_experiment_indices(){
+        let cfg=config::Settings{focus:true,vehicle_spawn:true,..config::Settings::default()};
+        let rows:Vec<_>=EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect();
+        assert_eq!(return_selection(&rows,Page::FocusTest),0);
+        assert_eq!(return_selection(&rows,Page::SpawnTest),1);
+        assert_eq!(return_selection(&rows,Page::Fitness),0);
+    }
     #[test] fn basic_pages_fit_fixed_window(){
         for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WORLD,WEATHER]{
             assert!(page.len()<=9);
