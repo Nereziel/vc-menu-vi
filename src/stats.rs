@@ -15,7 +15,10 @@ const ITEMS:[u32;4]=[0x9DCAFF51,0xBCE54899,0x5370CE85,0x3FCF821A];
 const KINDS:[u32;2]=[0xE118B47E,0x87F41B44];
 const LEVEL_KIND:u32=0x29BF0DEE;
 const LEVEL_ITEMS:[u32;3]=[0xBA36579A,0x151FA137,0xE391E9E5];
-const LEVEL_MAX:[i32;3]=[4,3,3];
+pub(crate) const LEVEL_MAX:[u8;3]=[4,3,3];
+pub(crate) const LEVEL_NAMES:[&str;3]=["Strength","Cardio","Focus"];
+pub(crate) const FITNESS_READ:&[u64]=&[SAVE_GET];
+pub(crate) const FITNESS_WRITE:&[u64]=&[SAVE_GET,SAVE_SET];
 pub(crate) const NAMES:[&str;4]=["Health capacity","Stamina capacity","Melee stamina capacity","Focus capacity"];
 
 #[repr(C,align(16))]
@@ -24,7 +27,6 @@ struct StatId { kind:u32,item:u32,scope:u32,index:i32 }
 pub(crate) struct Snapshot {
     pub player:Player,
     pub ranks:[[u8;2];4],
-    pub levels:[Option<u8>;3],
     pub observed:Instant,
 }
 static SNAPSHOT:Mutex<Option<Snapshot>>=Mutex::new(None);
@@ -53,24 +55,16 @@ fn saved(s:&Session<'_>,id:&StatId)->Result<i32,&'static str> {
 }
 fn collect(s:&Session<'_>,p:Player)->Result<Snapshot,&'static str> {
     s.preflight(READ)?;
-    let scope=scope(p)?;
     let mut ranks=[[0;2];4];
     for (i,pair_out) in ranks.iter_mut().enumerate() { *pair_out=pair(s,p,i)?; }
-    let mut levels=[None;3];
-    for i in 0..3 {
-        let id=StatId {kind:LEVEL_KIND,item:LEVEL_ITEMS[i],scope,index:-1};
-        if let Ok(v)=saved(s,&id) {
-            if (0..=LEVEL_MAX[i]).contains(&v) { levels[i]=Some(v as u8); }
-        }
-    }
     s.check_player(p)?;
-    Ok(Snapshot {player:p,ranks,levels,observed:Instant::now()})
+    Ok(Snapshot {player:p,ranks,observed:Instant::now()})
 }
 pub(crate) fn refresh(s:&Session<'_>,p:Player)->Result<&'static str,&'static str> {
     *SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner())=None;
     let data=collect(s,p)?;
     *SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner())=Some(data);
-    Ok("Capacity ranks read. Fitness levels are read-only.")
+    Ok("Capacity ranks read.")
 }
 
 pub(crate) fn set_rank(s:&Session<'_>,p:Player,i:u8,value:u8,expected:[u8;2])
@@ -103,4 +97,133 @@ pub(crate) fn set_rank(s:&Session<'_>,p:Player,i:u8,value:u8,expected:[u8;2])
     if data.ranks[i]!=[value,value] { return Err("Final capacity readback mismatch."); }
     *SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner())=Some(data);
     Ok("Capacity rank and paired save values verified.")
+}
+
+
+// Save Garage's independently documented save research confirms currentlevel
+// and a separate ScriptCharacterPhysique record with level/points fields.
+// That record is NOT addressed by the generic StatId setter. Do not infer a
+// runtime pointer from save-file field hashes. This editor deliberately writes
+// only the known currentlevel stat and never claims live physique/persistence.
+#[derive(Clone,Copy,Debug)]
+pub(crate) struct FitnessSnapshot {
+    pub player:Player,
+    pub levels:[Option<u8>;3],
+    pub observed:Instant,
+}
+static FITNESS:Mutex<Option<FitnessSnapshot>>=Mutex::new(None);
+
+pub(crate) fn fitness_snapshot(player:Player)->Option<FitnessSnapshot>{
+    (*FITNESS.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|s|s.player==player && s.observed.elapsed()<Duration::from_secs(30))
+}
+fn level_id(scope:u32,i:usize)->StatId {
+    StatId{kind:LEVEL_KIND,item:LEVEL_ITEMS[i],scope,index:-1}
+}
+fn read_level(s:&Session<'_>,scope:u32,i:usize)->Result<u8,&'static str>{
+    if i>=LEVEL_ITEMS.len(){return Err("Invalid fitness attribute.");}
+    let v=saved(s,&level_id(scope,i))?;
+    if (0..=i32::from(LEVEL_MAX[i])).contains(&v) {Ok(v as u8)}
+    else {Err("Saved fitness level outside its documented range.")}
+}
+fn collect_fitness(s:&Session<'_>,p:Player)->Result<FitnessSnapshot,&'static str>{
+    s.preflight(FITNESS_READ)?;
+    s.check_player(p)?;
+    let owner=scope(p)?;
+    let levels=std::array::from_fn(|i|read_level(s,owner,i).ok());
+    s.check_player(p)?;
+    if levels.iter().all(Option::is_none) {return Err("Saved fitness levels unavailable.");}
+    Ok(FitnessSnapshot {player:p,levels,observed:Instant::now()})
+}
+pub(crate) fn refresh_fitness(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    *FITNESS.lock().unwrap_or_else(|e|e.into_inner())=None;
+    let data=collect_fitness(s,p)?;
+    *FITNESS.lock().unwrap_or_else(|e|e.into_inner())=Some(data);
+    Ok("Saved fitness levels read; live physique is separate.")
+}
+
+fn valid_level_edit(i:usize,value:u8,expected:u8)->bool{
+    LEVEL_MAX.get(i).is_some_and(|&m|value<=m && expected<=m)
+}
+pub(crate) fn set_level(s:&Session<'_>,p:Player,i:u8,value:u8,expected:u8)
+    ->Result<&'static str,&'static str>
+{
+    let i=i as usize;
+    if !valid_level_edit(i,value,expected){return Err("Invalid fitness level edit.");}
+    let mut edits=[None;3];
+    edits[i]=Some((value,expected));
+    apply_fitness(s,p,edits)
+}
+pub(crate) fn max_fitness(s:&Session<'_>,p:Player,expected:[u8;3])
+    ->Result<&'static str,&'static str>
+{
+    apply_fitness(s,p,std::array::from_fn(|i|Some((LEVEL_MAX[i],expected[i]))))
+}
+fn apply_fitness(s:&Session<'_>,p:Player,edits:[Option<(u8,u8)>;3])
+    ->Result<&'static str,&'static str>
+{
+    s.preflight(FITNESS_WRITE)?;
+    s.check_player(p)?;
+    let owner=scope(p)?;
+    if edits.iter().all(Option::is_none){return Err("No fitness level selected.");}
+    // Preflight every selected stat BEFORE issuing a multi-stat edit. A
+    // missing/unknown stat or stale UI baseline must not create a new entry.
+    for (i,edit) in edits.iter().copied().enumerate() {
+        if let Some((value,expected))=edit {
+            if !valid_level_edit(i,value,expected){return Err("Invalid fitness level.");}
+            if read_level(s,owner,i)?!=expected {
+                return Err("Saved fitness level changed; refresh Fitness first.");
+            }
+        }
+    }
+    *FITNESS.lock().unwrap_or_else(|e|e.into_inner())=None;
+    for (i,edit) in edits.iter().copied().enumerate() {
+        let Some((value,expected))=edit else {continue;};
+        s.check_player(p)?;
+        if read_level(s,owner,i)?!=expected {
+            return Err("Fitness level changed; previous selected writes may have applied.");
+        }
+        if value==expected{continue;}
+        let id=level_id(owner,i);
+        if !s.flag(SAVE_SET,&[&id as *const StatId as u64,u64::from(value)])? {
+            return Err("Saved level setter rejected; earlier writes may have applied.");
+        }
+        if read_level(s,owner,i)?!=value{
+            return Err("Saved level readback mismatch; earlier writes may have applied.");
+        }
+    }
+    let data=collect_fitness(s,p)?;
+    for (i,edit) in edits.iter().copied().enumerate() {
+        if let Some((value,_))=edit {
+            if data.levels[i]!=Some(value) {return Err("Final saved level readback mismatch.");}
+        }
+    }
+    *FITNESS.lock().unwrap_or_else(|e|e.into_inner())=Some(data);
+    Ok("Saved level verified. Live Fitness may overwrite it.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn fitness_ranges_are_independent(){
+        assert_eq!(LEVEL_MAX,[4,3,3]);
+        assert!(valid_level_edit(0,4,0));
+        assert!(valid_level_edit(1,3,2));
+        assert!(valid_level_edit(2,0,3));
+        assert!(!valid_level_edit(0,5,0));
+        assert!(!valid_level_edit(1,4,0));
+        assert!(!valid_level_edit(2,0,4));
+        assert!(!valid_level_edit(3,0,0));
+    }
+    #[test] fn fitness_stats_use_distinct_items_and_character_scope(){
+        let lucia=level_id(0xB3634B85,0);
+        let jason=level_id(0x25350E5C,0);
+        assert_eq!(std::mem::size_of::<StatId>(),16);
+        assert_eq!(lucia.kind,0x29BF0DEE);
+        assert_eq!(lucia.item,0xBA36579A);
+        assert_ne!(lucia.scope,jason.scope);
+        assert_eq!(lucia.index,-1);
+        assert_ne!(level_id(lucia.scope,0).item,level_id(lucia.scope,1).item);
+        assert_ne!(level_id(lucia.scope,1).item,level_id(lucia.scope,2).item);
+    }
 }

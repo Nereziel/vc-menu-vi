@@ -17,21 +17,23 @@ const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,Statistics,Cash,Vehicle,Teleport,Equipment,World }
+enum Page { Home,Player,Statistics,Fitness,Cash,Vehicle,Teleport,Equipment,World }
 impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",
-            Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::Teleport=>"Teleport",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
+            Self::Fitness=>"Fitness (experimental)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::Teleport=>"Teleport",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
     }
 }
 #[derive(Clone,Copy)]
-enum Item { Page(Page),Action(Action),Rank(u8),Levels,CashBalance,CashState,Back }
+enum Item { Page(Page),Action(Action),Rank(u8),Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World)];
 const PLAYER:&[Item]=&[Item::Action(Action::Health),Item::Action(Action::Stamina),Item::Action(Action::Focus),
     Item::Action(Action::TogglePlayerInvincible),Item::Action(Action::ClearWanted),Item::Back];
 const STATS:&[Item]=&[Item::Action(Action::InspectStats),Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
-    Item::Levels,Item::Page(Page::Cash),Item::Back];
+    Item::Page(Page::Fitness),Item::Page(Page::Cash),Item::Back];
+const FITNESS:&[Item]=&[Item::Action(Action::InspectFitness),Item::Level(0),Item::Level(1),Item::Level(2),
+    Item::MaxFitness,Item::FitnessWarning,Item::Back];
 const CASH:&[Item]=&[Item::CashBalance,Item::CashState,Item::Action(Action::InspectCash),
     Item::Action(Action::GrantCash(cash::AMOUNTS[0])),Item::Action(Action::GrantCash(cash::AMOUNTS[1])),
     Item::Action(Action::GrantCash(cash::AMOUNTS[2])),Item::Action(Action::GrantCash(cash::AMOUNTS[3])),
@@ -44,16 +46,29 @@ const EQUIPMENT:&[Item]=&[Item::Action(Action::Armor),Item::Action(Action::Refil
 const WORLD:&[Item]=&[Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Back];
 fn items(p:Page)->&'static [Item] {
     match p { Page::Home=>HOME,Page::Player=>PLAYER,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,
-        Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Equipment=>EQUIPMENT,Page::World=>WORLD }
+        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Equipment=>EQUIPMENT,Page::World=>WORLD }
 }
-struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],player:Option<native::Player> }
-static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],player:None});
+struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player> }
+static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],fitness_draft:[None;3],player:None});
 impl Nav {
     fn sync(&mut self) {
         let p=native::player_snapshot();
-        if self.player!=p { self.player=p; self.draft=[None;4]; }
+        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; }
+        let levels=self.fitness().map_or([None;3],|v|v.levels);
+        for (i,draft) in self.fitness_draft.iter_mut().enumerate() {
+            if draft.is_some_and(|(_,expected)|levels[i]!=Some(expected)){*draft=None;}
+        }
     }
     fn stats(&self)->Option<stats::Snapshot> { stats::snapshot(self.player?) }
+    fn fitness(&self)->Option<stats::FitnessSnapshot> {stats::fitness_snapshot(self.player?)}
+    fn level(&self,i:u8)->Option<(u8,u8)> {
+        let expected=self.fitness()?.levels[i as usize]?;
+        Some(self.fitness_draft[i as usize].filter(|&(_,old)|old==expected).unwrap_or((expected,expected)))
+    }
+    fn all_levels(&self)->Option<[u8;3]> {
+        let values=self.fitness()?.levels;
+        Some([values[0]?,values[1]?,values[2]?])
+    }
     fn rank(&self,i:u8)->Option<(u8,[u8;2])> {
         let pair=self.stats()?.ranks[i as usize];
         Some((self.draft[i as usize].unwrap_or(pair[0].max(pair[1])),pair))
@@ -64,22 +79,36 @@ impl Nav {
     }
     fn adjust(&mut self,d:i32) {
         self.sync();
-        if let Item::Rank(i)=items(self.page)[self.selected] {
-            if let Some((current,_))=self.rank(i) {
-                self.draft[i as usize]=Some((i32::from(current)+d*5).clamp(0,100) as u8);
-            }
+        match items(self.page)[self.selected] {
+            Item::Rank(i)=>{
+                if let Some((current,_))=self.rank(i) {
+                    self.draft[i as usize]=Some((i32::from(current)+d*5).clamp(0,100) as u8);
+                }
+            },
+            Item::Level(i)=>{
+                if native::has_all(stats::FITNESS_WRITE) && !teleport::busy() && !cash::busy() {
+                    if let Some((current,expected))=self.level(i) {
+                        let value=(i32::from(current)+d).clamp(0,i32::from(stats::LEVEL_MAX[i as usize])) as u8;
+                        self.fitness_draft[i as usize]=Some((value,expected));
+                    }
+                }
+            },
+            _=>{},
         }
     }
     fn back(&mut self) {
-        self.page=if self.page==Page::Cash {Page::Statistics} else {Page::Home}; self.selected=0; self.draft=[None;4];
+        self.page=if matches!(self.page,Page::Cash|Page::Fitness) {Page::Statistics} else {Page::Home}; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
     }
     fn activate(&mut self) {
         self.sync();
         match items(self.page)[self.selected] {
-            Item::Page(p)=>{ self.page=p; self.selected=0; self.draft=[None;4]; },
+            Item::Page(p)=>{ self.page=p; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
+                if p==Page::Fitness && self.fitness().is_none() {native::submit(Action::InspectFitness);}
+            },
             Item::Back=>self.back(),
             Item::Action(a)=>{
                 if a==Action::InspectStats { self.draft=[None;4]; }
+                if a==Action::InspectFitness { self.fitness_draft=[None;3]; }
                 native::submit(a);
             },
             Item::Rank(i)=>{
@@ -90,7 +119,25 @@ impl Nav {
                     }
                 }
             },
-            Item::Levels|Item::CashBalance|Item::CashState=>{},
+            Item::Level(i)=>{
+                if self.row(Item::Level(i)).1 {
+                    if let Some((value,expected))=self.level(i) {
+                        if self.fitness_draft[i as usize].is_some() && value!=expected {
+                            native::submit(Action::SetFitness(i,value,expected));
+                            self.fitness_draft[i as usize]=None;
+                        }
+                    }
+                }
+            },
+            Item::MaxFitness=>{
+                if self.row(Item::MaxFitness).1 {
+                    if let Some(expected)=self.all_levels(){
+                        native::submit(Action::MaxFitness(expected));
+                        self.fitness_draft=[None;3];
+                    }
+                }
+            },
+            Item::FitnessWarning|Item::CashBalance|Item::CashState=>{},
         }
     }
     fn row(&self,item:Item)->(String,bool) {
@@ -117,11 +164,18 @@ impl Nav {
             },
             Item::CashBalance=>(cash::balance_label(self.player),false),
             Item::CashState=>(cash::transaction_label(self.player),false),
-            Item::Levels=>{
-                let levels=self.stats().map_or([None;3],|v|v.levels);
-                let label=|i:usize| levels[i].map_or("?".into(),|v|v.to_string());
-                (format!("Levels: STR {} / 4   CAR {} / 3   FOC {} / 3",label(0),label(1),label(2)),false)
+            Item::Level(i)=>{
+                let max=stats::LEVEL_MAX[i as usize]+1;
+                let label=self.level(i).map_or("refresh first".into(),|(value,expected)|{
+                    if value!=expected {format!("{} -> {} / {max}",expected+1,value+1)}
+                    else {format!("{} / {max}",expected+1)}
+                });
+                (format!("{}: {label}",stats::LEVEL_NAMES[i as usize]),
+                    native::has_all(stats::FITNESS_WRITE) && self.level(i).is_some() && !teleport::busy() && !cash::busy())
             },
+            Item::MaxFitness=>("Max all Fitness levels".into(),
+                native::has_all(stats::FITNESS_WRITE) && self.all_levels().is_some() && !teleport::busy() && !cash::busy()),
+            Item::FitnessWarning=>("Saved stats only; live levels may differ".into(),false),
         }
     }
 }

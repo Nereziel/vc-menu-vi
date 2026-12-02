@@ -80,3 +80,7 @@ Menu categories, Insert, active-player capacity drafts, one-shot damage-flag tog
 ## Cash transaction exception
 
 The user requested the proven Menyoo cash transaction path in the small trainer. `cash.rs` isolates the known-build inventory getter, balance getter and game-owned reward submit worker, using the MIT research from Menyoo and gta6master. This is intentionally not a guessed native hash or a general RVA editor. Preserve one in-flight job, exact readback, identity checks, bounded amounts and no automatic retries. Optional initialization refuses incompatible mappings while leaving native-only functions available. The Cash Transaction submenu is under Statistics. Direct cash writes remain excluded.
+
+## Fitness editor scope
+
+A separate Fitness submenu provides per-attribute editable saved levels and Max all Fitness, using the existing native integer stat ABI. Independent Save Garage research (NotHGM/save-garage, c68c09eb, engine/levels.py) corroborates the ranges and the separate ScriptCharacterPhysique record. Only factual layout/behavior observations were consulted; no GPL source was copied. The currentlevel setters are experimental and verify only immediate saved-stat readback. Live progression and the secondary record require additional verified Xbox-build research; saved-only writes may be overwritten. No rank or cosmetic physique value is presented as Strength/Cardio/Focus level. The user can set a draft with Left/Right, apply with Enter, or maximize all three after reading them; failed reads disable the affected edits.

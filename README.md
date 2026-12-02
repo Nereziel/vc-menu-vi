@@ -33,7 +33,10 @@ display, controller support and DPI scaling are not implemented.
 - Player: refill health, stamina, experimental focus; clear wanted; one-shot
   invincibility toggle with damage-flag readback.
 - Statistics: refresh current/paired capacity ranks, draft and apply a 0–100
-  value to one capacity, read-only strength/cardio/focus levels.
+  value to one capacity.
+- Statistics / Fitness (experimental): edit saved Strength (1–5), Cardio
+  (1–4), Focus (1–4), or Max all Fitness levels. Left/Right changes a draft;
+  Enter applies it. Refresh is independent of capacity ranks.
 - Statistics / Cash Transaction: read the active character's balance and add
   $100, $1,000, $10,000, $100,000 or $1,000,000 using the game-owned reward
   transaction worker (not a direct cash write).
@@ -50,7 +53,7 @@ model changer, GPU sculptor, graphics effects, memory editor or script loader.
 Invincibility changes one flag on the selected entity; it is not automatically
 reapplied or restored on protagonist/vehicle changes. Toggle back if needed.
 Statistics edits persist via paired save-stat natives and may partially apply
-if a later native fails. Read-only fitness levels are not the capacity ranks.
+if a later native fails. Fitness levels are not the capacity ranks.
 Waypoint/forward teleport native ABI is not live-verified; use offline free
 roam, not missions, interiors, aircraft or boats for ground waypoint moves.
 Streaming focus is cleared on completion/cancellation; if cleanup fails,
@@ -97,3 +100,7 @@ Sources and licensing: [THIRD_PARTY.md](THIRD_PARTY.md).
 ### Cash transaction exception
 
 Cash is deliberately not advertised as a pure native implementation. It ports the previously working Menyoo/gta6master reward submission path for Scarlett 1.0.2.1, with three pinned internal workers and two data RVAs isolated in `cash.rs`. They are validated against the title image, executable pages, PE unwind entries (leaf exception only for the two getters), entry fingerprints, vtable and transaction sentinel. Optional worker validation failure disables cash without disabling normal natives. No RVA file is needed. The reward request is 0x40 bytes and the game worker is documented to copy its payload. The trainer binds the request to the current protagonist and inventory, submits at most $100,000 per batch, waits for exact balance readback before the next batch, and never retries an unconfirmed reward. A timeout or character/inventory change stops further submission and starts a ten-second cooldown; the previous engine-owned reward may still complete. Balance readback is not a direct transaction-status query. Other trainer actions are suspended while cash is pending. No direct cash setter or arbitrary inventory editor is included. This port requires a fresh in-game test; address and layout checks cannot prove native/internal ABI safety.
+
+### Fitness level editing (experimental)
+
+Fitness uses the native integer save-stat getter and setter for the active protagonist's existing `currentlevel` keys (muscle, cardio, focus). The UI displays one-based levels; the internal ranges are 0–4, 0–3, 0–3. Every edit checks the exact player, current value and range, and confirms immediate readback. Max all preflights all three existing values before writing any. No live `ScriptCharacterPhysique` pointer or transition native is known for Scarlett. Independent [Save Garage research](https://github.com/NotHGM/save-garage/blob/c68c09eb40224b5f3267891cbacb59bb54771111/engine/levels.py) documents a second level/points copy, and strength quarter-level progress; changing the stats alone can be overwritten by gameplay or on load. The trainer does **not** modify that record, progression counters or workout data. Saved-stat readback does not establish an actual in-game level change or durable persistence. Back up the save and compare the Fitness app before and after the edit, normal gameplay and reload. No automatic reapplication or invented RVA is used.

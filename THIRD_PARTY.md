@@ -20,3 +20,5 @@ distributed. Individual native hashes are used to identify handlers, not
 hardcoded per-function RVAs.
 
 The Cash Transaction backend uses the documented reward-request ABI and worker addresses from `oakboat/gta6master/src/player_progress.cpp` and the earlier Rust port in `Nereziel/menyoo-dx12/src/native_fitness.rs`, at the pinned revisions above. The original MIT copyright notices are retained.
+
+Fitness range and duplicate-record behavior reference: [NotHGM/save-garage](https://github.com/NotHGM/save-garage/blob/c68c09eb40224b5f3267891cbacb59bb54771111/engine/levels.py), GPL-3.0 with repository notices. Consulted factual save research only; no Save Garage source is included or ported.

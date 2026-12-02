@@ -30,7 +30,7 @@ const CLOCK_SET:u64=0x04D21127C5AD3A60;
 pub(crate) enum Action {
     Health,Stamina,Armor,Focus,ClearWanted,RefillAmmo,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
-    InspectStats,SetRank(u8,u8,[u8;2]),InspectCash,GrantCash(u32),
+    InspectStats,SetRank(u8,u8,[u8;2]),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,Forward,SavePosition,ReturnPosition,CancelTeleport,Noon,Midnight,
 }
 impl Action {
@@ -50,6 +50,9 @@ impl Action {
             Self::ToggleVehicleInvincible=>"Toggle vehicle invincibility",
             Self::InspectStats=>"Refresh statistics",
             Self::SetRank(..)=>"Apply capacity rank",
+            Self::InspectFitness=>"Refresh Fitness",
+            Self::SetFitness(..)=>"Apply saved Fitness level",
+            Self::MaxFitness(..)=>"Max all Fitness levels (experimental)",
             Self::InspectCash=>"Refresh cash balance",
             Self::GrantCash(100)=>"Add $100 (transaction)",
             Self::GrantCash(1_000)=>"Add $1,000 (transaction)",
@@ -82,6 +85,8 @@ impl Action {
             Self::ToggleVehicleInvincible=>&[VEHICLE_GET,INVINCIBLE_SET,CAN_DAMAGE],
             Self::InspectStats=>stats::READ,
             Self::SetRank(..)=>stats::WRITE,
+            Self::InspectFitness=>stats::FITNESS_READ,
+            Self::SetFitness(..)|Self::MaxFitness(..)=>stats::FITNESS_WRITE,
             Self::InspectCash|Self::GrantCash(_)=>&[], // pinned internal worker checks in cash.rs
             Self::Waypoint=>teleport::WAYPOINT_REQUIRED,
             Self::Forward=>teleport::FORWARD_REQUIRED,
@@ -190,6 +195,9 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         },
         Action::InspectStats=>stats::refresh(s,p),
         Action::SetRank(i,value,expected)=>stats::set_rank(s,p,i,value,expected),
+        Action::InspectFitness=>stats::refresh_fitness(s,p),
+        Action::SetFitness(i,value,expected)=>stats::set_level(s,p,i,value,expected),
+        Action::MaxFitness(expected)=>stats::max_fitness(s,p,expected),
         Action::InspectCash=>cash::refresh(s,p),
         Action::GrantCash(amount)=>cash::grant(s,p,amount),
         Action::Waypoint=>teleport::begin(s,p,Destination::Waypoint),
