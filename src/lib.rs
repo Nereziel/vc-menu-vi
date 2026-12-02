@@ -1,0 +1,12 @@
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+
+mod resolver;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod dxgi;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod native;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod trainer;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod menu;

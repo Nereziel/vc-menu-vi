@@ -1,0 +1,75 @@
+# VC Menu VI
+
+Small Rust native-first trainer for **offline Story Mode, Scarlett 1.0.2.1** (timestamp
+`6AF783D4`, image size `0B06D000`). A new project, not a fork of the Menyoo feature tree.
+
+## Build and install
+
+Windows x64, Rust 1.88+ (MSVC toolchain), Visual Studio C++ Build Tools, CMake
+if needed by MinHook.
+
+```powershell
+cargo build --release --target x86_64-pc-windows-msvc
+```
+
+Copy `target/x86_64-pc-windows-msvc/release/dxgi.dll` beside the actual
+DXGI-loading game/host executable. Back up any existing local DXGI proxy;
+do not overwrite another mod. No loader, assets, INI or RVA JSON is required.
+The proxy forwards the 19 known DXGI exports to the system DLL. It does not
+chain other proxies. Delete the local DLL after closing the game to uninstall.
+Set environment variable `VC_MENU_VI=0` before launch to use forwarding only.
+
+F7 opens/closes the menu; Up/Down + Enter or a mouse click selects an action;
+Backspace closes it. Native discovery starts on the first opening. If the
+supported image is not yet mapped, restart and open the menu after loading
+the game. This first UI is a nonactivating Win32 tool window **inside the host
+process**, not an injected DX12-rendered overlay: use windowed/borderless mode.
+Keyboard input is not suppressed in the game yet. Fullscreen-exclusive
+display, controller support and DPI scaling are not implemented.
+
+## Initial scope
+
+- Player: refill health, stamina, equipped armor; experimental focus refill;
+  clear wanted level.
+- Weapons: refill current weapon.
+- Vehicle: repair, clean, start current engine.
+- World: 12:00 / 00:00.
+- Automatic Lucia/Jason detection; no raw ped pointer passed as a native GUID.
+
+No continuous cheats, cash, spawn, teleport, model changer, GPU sculptor,
+graphics effects, memory editor or script loader in 0.1.0. Add only individual
+features after their native ABI and behavior are verified.
+
+## Design
+
+```text
+src/dxgi.rs       System32 proxy and lazy menu bootstrap
+src/menu.rs       compact Win32 UI
+src/resolver.rs   pure PE runtime-function/native-stub pattern resolver
+src/native.rs     exact-build detection, dynamic hash cache, native call frame,
+                  MinHook script UpdateAll dispatcher, single bounded mailbox
+src/trainer.rs    small typed action set
+```
+
+No per-native RVA table: the resolver scans the mapped PE exception directory
+and executable .text snapshot, rejects ambiguous hashes and ambiguous
+UpdateAll signatures, requires core handlers and revalidates the entry
+fingerprint before native invocation. The scanner is still specific to the
+known build and stub pattern. No TLS spoofing, direct game-state writes or
+native calls from the menu thread. The dispatcher captures a Story Mode GUID
+and character before queueing, expires stale requests, and checks the target
+again on the script-update thread. Health, stamina, armor and focus check
+readback; requests with no reliable readback are labeled issued, not verified.
+
+## Status and limitations
+
+Experimental source baseline, **not yet compiled or tested against the game**.
+The Xbox native context (including return-cell count), prototype and
+script-update context are based on previous research, not a new verification.
+A resolved hash does not establish a correct ABI; native calls can crash the
+game. Use a backup save and the supported offline build only. No online-mode
+support, bypasses, injection loader or anti-cheat evasion. Hook and original
+trampoline stay resident until process exit. Do not unload the DLL live.
+The resolver tests use synthetic PE-stub data; they do not prove live behavior.
+
+Sources and licensing: [THIRD_PARTY.md](THIRD_PARTY.md).

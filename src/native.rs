@@ -1,0 +1,331 @@
+//! Dynamic native resolution, typed cell layout and bounded script dispatch.
+//! No handler addresses in configuration; no game calls from the UI thread.
+use crate::{resolver::{self,Handler},trainer::{self,Action}};
+use minhook::MinHook;
+use std::{cell::Cell,collections::HashMap,ffi::c_void,mem::{size_of,MaybeUninit},
+    sync::{Mutex,OnceLock,atomic::{AtomicBool,AtomicU8,AtomicUsize,Ordering}},
+    time::{Duration,Instant}};
+use windows_sys::Win32::System::{
+    Diagnostics::Debug::ReadProcessMemory,
+    Memory::{VirtualQuery,MEM_COMMIT,MEMORY_BASIC_INFORMATION,PAGE_GUARD,PAGE_NOACCESS,
+        PAGE_EXECUTE,PAGE_EXECUTE_READ,PAGE_EXECUTE_READWRITE,PAGE_EXECUTE_WRITECOPY},
+    Threading::GetCurrentProcess,
+};
+
+const TIMESTAMP:u32=0x6AF783D4;
+const IMAGE_SIZE:u32=0x0B06D000;
+const MIN_HANDLERS:usize=1000;
+const MAX_REGIONS:usize=400_000;
+pub(crate) const PLAYER_INDEX:u64=0x26A8372BB81C7A4F;
+pub(crate) const PLAYER_CHARACTER:u64=0x6BB683FC651CCE47;
+pub(crate) const CURRENT_CHAR:u64=0x726FFB7950D1EB82;
+pub(crate) const GET_PLAYER_PED:u64=0x2DFE46C8D8A0DAA1;
+pub(crate) const EXISTS:u64=0xD1F0E9882BD42914;
+const CORE:[u64;5]=[PLAYER_INDEX,PLAYER_CHARACTER,CURRENT_CHAR,GET_PLAYER_PED,EXISTS];
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct Guid(pub [u64;2]);
+impl Guid {
+    fn valid(self)->bool { self.0 != [0,0] && !self.0.contains(&u64::MAX) }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct Player { pub ped:Guid,pub index:u32,pub character:u32 }
+impl Player {
+    pub(crate) fn name(self)->&'static str {
+        match self.character { 0x2FE5AF54=>"Lucia",0x257E5BAC=>"Jason",_=>"Unknown" }
+    }
+}
+
+fn read_raw(address:usize, out:*mut c_void, size:usize)->bool {
+    if address<0x10000 || size==0 || address.checked_add(size).is_none() { return false; }
+    let mut copied=0;
+    unsafe {
+        ReadProcessMemory(GetCurrentProcess(),address as *const c_void,out,size,&mut copied)!=0 && copied==size
+    }
+}
+// Only integer and byte-array types are read here, for which every bit pattern is valid.
+fn read<T:Copy>(address:usize)->Option<T> {
+    let mut v=MaybeUninit::<T>::uninit();
+    if read_raw(address,v.as_mut_ptr().cast(),size_of::<T>()) {
+        Some(unsafe { v.assume_init() })
+    } else { None }
+}
+fn read_vec(address:usize,size:usize)->Option<Vec<u8>> {
+    if !(1..=IMAGE_SIZE as usize).contains(&size) { return None; }
+    let mut bytes=vec![0u8;size];
+    read_raw(address,bytes.as_mut_ptr().cast(),size).then_some(bytes)
+}
+
+#[derive(Clone,Copy)]
+struct Image { base:usize,text:u32,text_size:u32,pdata:u32,pdata_size:u32 }
+fn range_ok(rva:u32,len:u32)->bool {
+    rva!=0 && len!=0 && rva.checked_add(len).is_some_and(|v| v<=IMAGE_SIZE)
+}
+fn parse_image(base:usize)->Option<Image> {
+    if read::<u16>(base)?!=0x5A4D { return None; }
+    let offset=read::<u32>(base.checked_add(0x3c)?)?;
+    if !(0x40..=0x1000).contains(&offset) { return None; }
+    let pe=base.checked_add(offset as usize)?;
+    if read::<u32>(pe)?!=0x4550 || read::<u16>(pe+4)?!=0x8664
+        || read::<u32>(pe+8)?!=TIMESTAMP { return None; }
+    let sections=read::<u16>(pe+6)? as usize;
+    let optional=read::<u16>(pe+20)? as usize;
+    if !(1..=96).contains(&sections) || !(0xf0..=0x1000).contains(&optional) { return None; }
+    let opt=pe+24;
+    if read::<u16>(opt)?!=0x20b || read::<u32>(opt+56)?!=IMAGE_SIZE
+        || read::<u32>(opt+108)?<4 { return None; }
+    let pdata=read::<u32>(opt+136)?;
+    let pdata_size=read::<u32>(opt+140)?;
+    if !range_ok(pdata,pdata_size) || pdata_size%12!=0 || pdata_size/12>2_000_000 { return None; }
+    let headers=read::<u32>(opt+60)? as usize;
+    if opt.checked_sub(base)?.checked_add(optional)?.checked_add(sections*40)?>headers { return None; }
+    let mut text=None;
+    for i in 0..sections {
+        let s=opt+optional+i*40;
+        if read::<[u8;8]>(s)?==*b".text\0\0\0" {
+            let size=read::<u32>(s+8)?;
+            let rva=read::<u32>(s+12)?;
+            let flags=read::<u32>(s+36)?;
+            if !range_ok(rva,size) || flags&0x20000000==0 || text.is_some() { return None; }
+            text=Some((rva,size));
+        }
+    }
+    let (text,text_size)=text?;
+    Some(Image { base,text,text_size,pdata,pdata_size })
+}
+
+fn find_image()->Result<Image,&'static str> {
+    let mut at=0x10000usize;
+    let mut found:Option<Image>=None;
+    let mut visited=std::collections::HashSet::new();
+    let mut reached_end=false;
+    for _ in 0..MAX_REGIONS {
+        let mut mbi=MEMORY_BASIC_INFORMATION::default();
+        if unsafe { VirtualQuery(at as *const c_void,&mut mbi,size_of::<MEMORY_BASIC_INFORMATION>()) }==0 {
+            reached_end=true; break;
+        }
+        let start=mbi.BaseAddress as usize;
+        let allocation=mbi.AllocationBase as usize;
+        if mbi.State==MEM_COMMIT && mbi.Protect&(PAGE_NOACCESS|PAGE_GUARD)==0 {
+            for candidate in [allocation,start] {
+                if candidate<0x10000 || !visited.insert(candidate) { continue; }
+                if let Some(image)=parse_image(candidate) {
+                    if found.is_some_and(|v| v.base!=candidate) { return Err("Multiple supported title images found."); }
+                    found=Some(image);
+                }
+            }
+        }
+        let Some(next)=start.checked_add(mbi.RegionSize) else { return Err("Memory range overflow."); };
+        if next<=at { return Err("Memory scan did not advance."); }
+        at=next;
+        if at>=0x0000_8000_0000_0000 { reached_end=true; break; }
+    }
+    if !reached_end { return Err("Mapped image scan exceeded its limit."); }
+    found.ok_or("Supported Scarlett 1.0.2.1 image not found.")
+}
+
+struct Runtime { image:Image,handlers:HashMap<u64,Handler> }
+impl Runtime {
+    fn address(&self,h:Handler)->Option<usize> {
+        if h.rva<self.image.text || h.rva.checked_add(16)?>self.image.text.checked_add(self.image.text_size)? {
+            return None;
+        }
+        let addr=self.image.base.checked_add(h.rva as usize)?;
+        let mut mbi=MEMORY_BASIC_INFORMATION::default();
+        if unsafe { VirtualQuery(addr as *const c_void,&mut mbi,size_of::<MEMORY_BASIC_INFORMATION>()) }==0
+            || mbi.State!=MEM_COMMIT || mbi.Protect&(PAGE_NOACCESS|PAGE_GUARD)!=0
+            || mbi.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY)==0
+            || read::<[u8;16]>(addr)!=Some(h.fingerprint) { return None; }
+        Some(addr)
+    }
+}
+static RUNTIME:OnceLock<Runtime>=OnceLock::new();
+static ORIGINAL:AtomicUsize=AtomicUsize::new(0);
+static INIT:AtomicU8=AtomicU8::new(0); // 0 idle, 1 scanning, 2 ready, 3 failed
+static RESULT:Mutex<String>=Mutex::new(String::new());
+static PLAYER:Mutex<Option<(Player,Instant)>>=Mutex::new(None);
+static LAST_PROBE:Mutex<Option<Instant>>=Mutex::new(None);
+static EXECUTING:AtomicBool=AtomicBool::new(false);
+static PENDING:Mutex<Option<Request>>=Mutex::new(None);
+struct Request { action:Action,target:Player,queued:Instant }
+thread_local! { static IN_UPDATE:Cell<bool>=const { Cell::new(false) }; }
+
+fn status(s:impl Into<String>) {
+    *RESULT.lock().unwrap_or_else(|e|e.into_inner())=s.into();
+}
+pub(crate) fn message()->String {
+    RESULT.lock().unwrap_or_else(|e|e.into_inner()).clone()
+}
+pub(crate) fn ready()->bool { INIT.load(Ordering::Acquire)==2 }
+pub(crate) fn has_all(hashes:&[u64])->bool {
+    ready() && RUNTIME.get().is_some_and(|r| hashes.iter().all(|h|r.handlers.contains_key(h)))
+}
+pub(crate) fn player_snapshot()->Option<Player> {
+    (*PLAYER.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|(_,t)|t.elapsed()<Duration::from_secs(2)).map(|(p,_)|p)
+}
+pub(crate) fn state()->String {
+    match INIT.load(Ordering::Acquire) {
+        0=>"Press F7 to initialize.".into(),
+        1=>"Scanning native handlers...".into(),
+        2=>format!("{} handlers | {}",RUNTIME.get().map_or(0,|r|r.handlers.len()),
+            player_snapshot().map_or("Waiting for Story Mode",Player::name)),
+        _=>"Initialization refused - restart to retry.".into(),
+    }
+}
+
+pub(crate) fn request_init() {
+    if INIT.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err() { return; }
+    if std::thread::Builder::new().name("vc-native-init".into()).spawn(||{
+        match install() {
+            Ok(())=>{ status("Ready. Actions run in script update."); INIT.store(2,Ordering::Release); },
+            Err(e)=>{ status(e); INIT.store(3,Ordering::Release); },
+        }
+    }).is_err() {
+        status("Could not start native resolver.");
+        INIT.store(3,Ordering::Release);
+    }
+}
+
+fn install()->Result<(),&'static str> {
+    let image=find_image()?;
+    status("Reading title code and exception directory.");
+    let text=read_vec(image.base+image.text as usize,image.text_size as usize).ok_or("Title .text unreadable.")?;
+    let pdata=read_vec(image.base+image.pdata as usize,image.pdata_size as usize).ok_or("PE exception directory unreadable.")?;
+    let resolved=resolver::resolve(image.text,&text,&pdata)?;
+    drop(text); drop(pdata);
+    if resolved.handlers.len()<MIN_HANDLERS || !CORE.iter().all(|h|resolved.handlers.contains_key(h)) {
+        return Err("Native resolution failed core validation.");
+    }
+    let update=resolved.update;
+    let runtime=Runtime { image,handlers:resolved.handlers };
+    let address=runtime.address(update).ok_or("Script UpdateAll address changed.")?;
+    if !CORE.iter().all(|h|runtime.handlers.get(h).is_some_and(|v|runtime.address(*v).is_some())) {
+        return Err("Core native fingerprint validation failed.");
+    }
+    status(format!("Resolved {} unique handlers; {} ambiguous hashes excluded.",runtime.handlers.len(),resolved.ambiguous));
+    RUNTIME.set(runtime).map_err(|_|"Native runtime already installed.")?;
+    let target=address as *mut c_void;
+    let original=unsafe { MinHook::create_hook(target,update_detour as *const () as *mut c_void) }
+        .map_err(|_|"Could not create script-update hook.")?;
+    if original.is_null() {
+        let _=unsafe { MinHook::remove_hook(target) };
+        return Err("Missing original script-update trampoline.");
+    }
+    ORIGINAL.store(original as usize,Ordering::Release);
+    // Keep the trampoline and module mapped for the lifetime of the host.
+    // On ambiguous enable failure, do not free an original a callback may use.
+    unsafe { MinHook::enable_hook(target) }.map_err(|_|"Script hook enable failed; restart game.")?;
+    Ok(())
+}
+
+#[repr(C)]
+struct Context {
+    args:*mut u64,
+    result:*mut u64,
+    arg_count:u32,
+    return_count:u32,
+}
+#[repr(align(16))]
+struct Aligned<const N:usize>([u64;N]);
+
+// Construction stays private to the script-update callback.
+pub(crate) struct Session<'a> { runtime:&'a Runtime }
+impl Session<'_> {
+    pub(crate) fn preflight(&self,hashes:&[u64])->Result<(),&'static str> {
+        if hashes.iter().all(|h| self.runtime.handlers.get(h)
+            .is_some_and(|v|self.runtime.address(*v).is_some())) { Ok(()) }
+        else { Err("Native missing, ambiguous or changed.") }
+    }
+    pub(crate) fn call(&self,hash:u64,args:&[u64],ret:u32)->Result<[u64;4],&'static str> {
+        if args.len()>32 || ret>4 { return Err("Invalid native call frame."); }
+        let h=self.runtime.handlers.get(&hash).ok_or("Native handler unavailable.")?;
+        let address=self.runtime.address(*h).ok_or("Native handler changed.")?;
+        let mut a=Aligned([0u64;32]); a.0[..args.len()].copy_from_slice(args);
+        let mut r=Aligned([u64::MAX;4]);
+        let mut c=Context { args:a.0.as_mut_ptr(),
+            result:if ret==0 { std::ptr::null_mut() } else { r.0.as_mut_ptr() },
+            arg_count:args.len() as u32,return_count:ret };
+        let handler:extern "system" fn(*mut Context)=unsafe { std::mem::transmute(address) };
+        handler(&mut c);
+        Ok(r.0)
+    }
+    pub(crate) fn scalar(&self,hash:u64,args:&[u64])->Result<u32,&'static str> {
+        let v=self.call(hash,args,1)?[0] as u32;
+        if v==u32::MAX { Err("Native scalar unavailable.") } else { Ok(v) }
+    }
+    pub(crate) fn flag(&self,hash:u64,args:&[u64])->Result<bool,&'static str> {
+        match self.call(hash,args,1)?[0] as u8 { 0=>Ok(false),1=>Ok(true),_=>Err("Invalid native boolean.") }
+    }
+    pub(crate) fn float(&self,hash:u64,args:&[u64])->Result<f32,&'static str> {
+        let v=f32::from_bits(self.scalar(hash,args)?);
+        if v.is_finite() { Ok(v) } else { Err("Invalid native float.") }
+    }
+    pub(crate) fn guid(&self,hash:u64,args:&[u64])->Result<Guid,&'static str> {
+        let r=self.call(hash,args,2)?;
+        let g=Guid([r[0],r[1]]);
+        if g.valid() && self.flag(EXISTS,&g.0)? { Ok(g) } else { Err("Entity unavailable.") }
+    }
+    pub(crate) fn player(&self)->Result<Player,&'static str> {
+        let index=self.scalar(PLAYER_INDEX,&[])?;
+        let hash=self.scalar(PLAYER_CHARACTER,&[u64::from(index)])?;
+        let character=match hash { 0xD058819F=>0x2FE5AF54,0x072B3FF4=>0x257E5BAC,
+            _=>return Err("No supported Story Mode protagonist.") };
+        if self.scalar(CURRENT_CHAR,&[])?!=character { return Err("Protagonist changing."); }
+        let ped=self.guid(GET_PLAYER_PED,&[u64::from(index)])?;
+        Ok(Player { ped,index,character })
+    }
+    pub(crate) fn check_player(&self,p:Player)->Result<(),&'static str> {
+        if self.player()?==p { Ok(()) } else { Err("Player changed; action cancelled.") }
+    }
+}
+
+pub(crate) fn submit(action:Action) {
+    if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
+    let Some(target)=player_snapshot() else { status("Waiting for a valid Story Mode player."); return; };
+    let Ok(mut p)=PENDING.try_lock() else { status("Script mailbox busy."); return; };
+    if p.is_some() { status("An action is already queued."); return; }
+    *p=Some(Request { action,target,queued:Instant::now() });
+    status(format!("Queued: {}",action.label()));
+}
+
+struct Execution;
+impl Drop for Execution {
+    fn drop(&mut self) { EXECUTING.store(false,Ordering::Release); }
+}
+struct Recursion;
+impl Drop for Recursion { fn drop(&mut self) { IN_UPDATE.with(|c|c.set(false)); } }
+
+extern "system" fn update_detour(collection:*mut c_void) {
+    let addr=ORIGINAL.load(Ordering::Acquire);
+    if addr==0 { return; }
+    let original:extern "system" fn(*mut c_void)=unsafe { std::mem::transmute(addr) };
+    if IN_UPDATE.with(|c|c.replace(true)) {
+        original(collection); return;
+    }
+    let _recursion=Recursion;
+    original(collection);
+    if !ready() || EXECUTING.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {
+        return;
+    }
+    let _execution=Execution;
+    let Some(runtime)=RUNTIME.get() else { return; };
+    let session=Session { runtime };
+    let now=Instant::now();
+    if let Ok(mut last)=LAST_PROBE.try_lock() {
+        if last.is_none_or(|t|t.elapsed()>=Duration::from_millis(300)) {
+            let current=session.player().ok().map(|p|(p,now));
+            *PLAYER.lock().unwrap_or_else(|e|e.into_inner())=current;
+            *last=Some(now);
+        }
+    }
+    let request=PENDING.try_lock().ok().and_then(|mut p|p.take());
+    if let Some(r)=request {
+        let outcome=if r.queued.elapsed()>Duration::from_secs(2) {
+            Err("Queued action expired; retry in gameplay.")
+        } else {
+            session.check_player(r.target).and_then(|_|trainer::execute(&session,r.target,r.action))
+        };
+        status(match outcome { Ok(s)=>s.to_owned(),Err(e)=>format!("Action refused/failed: {e}") });
+    }
+}
