@@ -183,6 +183,9 @@ const PRESETS:[Preset;178]=[
     Preset{model:0xC7F646CD87F9A2F4,name:"Übermacht FCR 1000",category:11},
     Preset{model:0x98DF87F7F6F8963D,name:"Übermacht Rebla GTS",category:7},
 ];
+pub(crate) fn name_for_model(model:u64)->Option<&'static str>{
+    PRESETS.iter().find(|p|p.model==model).map(|p|p.name)
+}
 pub(crate) fn count(category:u8)->usize{PRESETS.iter().filter(|v|v.category==category).count()}
 pub(crate) fn index(category:u8,ordinal:usize)->Option<u16>{
     PRESETS.iter().enumerate().filter(|(_,v)|v.category==category).nth(ordinal).map(|(i,_)|i as u16)
@@ -197,6 +200,7 @@ mod tests{
             assert!(p.model>u64::from(u32::MAX));
             assert!(!PRESETS[..i].iter().any(|v|v.model==p.model));
             assert!(!p.name.is_empty());
+            assert_eq!(name_for_model(p.model),Some(p.name));
         }
         for c in 0..CATEGORIES.len() as u8{assert!(count(c)>0);assert!(index(c,count(c)).is_none());}
     }

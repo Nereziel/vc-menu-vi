@@ -23,11 +23,12 @@ const FOCUS_ACTIVE:u64=0x82569A0F4E9DDC34;
 const WANTED_GET:u64=0xF6740262543ACD06;
 const WANTED_CLEAR:u64=0x6D738559B1B46693;
 const VEHICLE_GET:u64=0xE5D157829F6B52FE;
+const IN_VEHICLE:u64=0xD86446245C11B5F8;
 const SEAT_COUNT:u64=0x00C5E83C65A878C9;
 const MAX_PASSENGERS:u64=0xEA19D1F9563AA0E3;
 const MODEL_VEHICLE:u64=0xD21824F5CAB09D98;
-const SEAT_READ:&[u64]=&[HEALTH_GET,VEHICLE_GET,MODEL_GET,MODEL_VEHICLE,MODEL_BOAT,MODEL_TRAIN,SEAT_COUNT,MAX_PASSENGERS,SEAT_FREE,SEAT_PED];
-const SEAT_WRITE:&[u64]=&[HEALTH_GET,VEHICLE_GET,MODEL_GET,MODEL_VEHICLE,MODEL_BOAT,MODEL_TRAIN,SEAT_COUNT,MAX_PASSENGERS,SEAT_FREE,SEAT_PED,SEAT_SET,VEHICLE_STOPPED,IN_AIR,SPEED];
+const SEAT_READ:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,MODEL_GET,MODEL_VEHICLE,MODEL_BOAT,MODEL_TRAIN,SEAT_COUNT,MAX_PASSENGERS,SEAT_FREE,SEAT_PED];
+const SEAT_WRITE:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,MODEL_GET,MODEL_VEHICLE,MODEL_BOAT,MODEL_TRAIN,SEAT_COUNT,MAX_PASSENGERS,SEAT_FREE,SEAT_PED,SEAT_SET,VEHICLE_STOPPED,IN_AIR,SPEED];
 const SEAT_FREE:u64=0x355B131B1FAD3E4E;
 const SEAT_PED:u64=0x8F49AC9944BF22DD;
 const SEAT_SET:u64=0x61E3F9C208A4F29D;
@@ -42,7 +43,7 @@ const LOCK_GET:u64=0xB0DB962C379802EB;
 const LOCK_SET:u64=0xF8A2AA2669087595;
 const TYRES_BURST_GET:u64=0x04A118052839F2CC;
 const TYRES_BURST_SET:u64=0xCAEF901A142F5B16;
-const REPAIR_REQUIRED:&[u64]=&[VEHICLE_GET,VEHICLE_REPAIR,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,ENGINE_HEALTH_SET,BODY_HEALTH_SET,TANK_HEALTH_SET];
+const REPAIR_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_REPAIR,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,ENGINE_HEALTH_SET,BODY_HEALTH_SET,TANK_HEALTH_SET];
 const VEHICLE_DIRT:u64=0x116EA2F58A73CB9F;
 const VEHICLE_ENGINE:u64=0x3465D18749B305EB;
 const VEHICLE_DOORS_SHUT:u64=0xA4EE0DA55B00329B;
@@ -59,8 +60,9 @@ const MODEL_TRAIN:u64=0x3E120E8B03F73707;
 // GTA VI WEAPON::_SET_PED_INFINITE_AMMO_CLIP, two GUID cells + bool.
 // https://gta6.gg/natives/0x494358BE0455E1F9/ (no getter; test only).
 const INFINITE_CLIP:u64=0x494358BE0455E1F9;
-const INVINCIBLE_SET:u64=0x3BD903475A3C78C9;
+const CAN_DAMAGE_SET:u64=0x46F179E0F2F92ADD;
 const CAN_DAMAGE:u64=0x0D0FFA028A20618C;
+const VEHICLE_STATUS_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,MODEL_GET,SPEED,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,LOCK_GET,CAN_DAMAGE];
 const CLOCK_HOUR:u64=0x3D4E6E6637D30DF7;
 const CLOCK_MINUTE:u64=0x47DC2440B1E9DDCE;
 const CLOCK_SET:u64=0x04D21127C5AD3A60;
@@ -93,7 +95,7 @@ pub(crate) enum Action {
     Health,Stamina,Vitals,Focus,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),TestAcquireWeapon(u8),TestSpawnVehicle(u16,u8),CancelSpawn,
-    RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
+    RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
     VehicleLock(bool),ToggleTyreProtection,InspectSeats,MoveSeat(Guid,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
@@ -157,8 +159,9 @@ impl Action {
             Self::CleanVehicle=>"Clean current vehicle",
             Self::StartEngine=>"Start engine",
             Self::RefillFuel=>"Refill fuel",
-            Self::TogglePlayerInvincible=>"Toggle invincibility",
-            Self::ToggleVehicleInvincible=>"Toggle vehicle invincibility",
+            Self::TogglePlayerDamageProtection=>"Toggle player damage protection",
+            Self::ToggleVehicleDamageProtection=>"Toggle vehicle damage protection",
+            Self::InspectVehicleStatus=>"Refresh current vehicle status",
             Self::InspectStats=>"Refresh statistics",
             Self::ApplyRanks(_)=>"Apply capacity drafts",
             Self::InspectFitness=>"Refresh Fitness",
@@ -199,8 +202,8 @@ impl Action {
             Self::InspectHealth=>&[HEALTH_GET,ENTITY_HEALTH_MAX],
             Self::SetMaxHealth(..)=>&[HEALTH_GET,ENTITY_HEALTH_MAX,PED_HEALTH_MAX_SET,HEALTH_SET],
             Self::CleanPlayer=>&[HEALTH_GET,PED_CLEAR_BLOOD,PED_CLEAR_DIRT,PED_CLEAR_WETNESS],
-            Self::StopEngine=>&[HEALTH_GET,VEHICLE_GET,VEHICLE_ENGINE,VEHICLE_STOPPED,IN_AIR,SPEED,SEAT_PED],
-            Self::CloseVehicleDoors=>&[HEALTH_GET,VEHICLE_GET,VEHICLE_DOORS_SHUT,VEHICLE_STOPPED,IN_AIR,SPEED],
+            Self::StopEngine=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_ENGINE,VEHICLE_STOPPED,IN_AIR,SPEED,SEAT_PED],
+            Self::CloseVehicleDoors=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_DOORS_SHUT,VEHICLE_STOPPED,IN_AIR,SPEED],
             Self::Stamina=>&[STAMINA_GET,STAMINA_MAX,STAMINA_SET],
             Self::Vitals=>&[HEALTH_GET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::Focus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET,FOCUS_CHARGE],
@@ -216,22 +219,23 @@ impl Action {
             Self::ToggleAssist(mode)=>mode.required(),
             Self::EnableSurvivalAssists=>Self::RefillAllVitals.required(),
             Self::StopAssists=>&[],
-            Self::UprightVehicle=>&[VEHICLE_GET,ROTATION_GET,ROTATION_SET,UPRIGHT,SPEED,IN_AIR,MODEL_GET,MODEL_BOAT,MODEL_TRAIN],
-            Self::ServiceVehicle=>&[VEHICLE_GET,VEHICLE_REPAIR,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,
+            Self::UprightVehicle=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,ROTATION_GET,ROTATION_SET,UPRIGHT,SPEED,IN_AIR,MODEL_GET,MODEL_BOAT,MODEL_TRAIN],
+            Self::ServiceVehicle=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_REPAIR,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,
                 ENGINE_HEALTH_SET,BODY_HEALTH_SET,TANK_HEALTH_SET,VEHICLE_DIRT,VEHICLE_FUEL],
             Self::TestInfiniteClip(_)=>&[HEALTH_GET,INFINITE_CLIP],
             Self::RefillAmmo=>assist::Mode::Ammo.required(),
             Self::RepairVehicle=>REPAIR_REQUIRED,
             Self::MaxOwnedAmmo=>equipment::REQUIRED,
-            Self::VehicleLock(_)=>&[VEHICLE_GET,LOCK_GET,LOCK_SET],
-            Self::ToggleTyreProtection=>&[VEHICLE_GET,TYRES_BURST_GET,TYRES_BURST_SET],
+            Self::VehicleLock(_)=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,LOCK_GET,LOCK_SET],
+            Self::ToggleTyreProtection=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,TYRES_BURST_GET,TYRES_BURST_SET],
             Self::InspectSeats=>SEAT_READ,
             Self::MoveSeat(..)=>SEAT_WRITE,
-            Self::CleanVehicle=>&[VEHICLE_GET,VEHICLE_DIRT],
-            Self::StartEngine=>&[VEHICLE_GET,VEHICLE_ENGINE],
-            Self::RefillFuel=>&[VEHICLE_GET,VEHICLE_FUEL],
-            Self::TogglePlayerInvincible=>&[INVINCIBLE_SET,CAN_DAMAGE],
-            Self::ToggleVehicleInvincible=>&[VEHICLE_GET,INVINCIBLE_SET,CAN_DAMAGE],
+            Self::CleanVehicle=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_DIRT],
+            Self::StartEngine=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_ENGINE],
+            Self::RefillFuel=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_FUEL],
+            Self::TogglePlayerDamageProtection=>&[HEALTH_GET,CAN_DAMAGE_SET,CAN_DAMAGE],
+            Self::ToggleVehicleDamageProtection=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,CAN_DAMAGE_SET,CAN_DAMAGE],
+            Self::InspectVehicleStatus=>VEHICLE_STATUS_REQUIRED,
             Self::InspectStats=>stats::READ,
             Self::ApplyRanks(_)=>stats::WRITE,
             Self::InspectFitness=>stats::FITNESS_READ,
@@ -290,11 +294,21 @@ pub(crate) fn focus_label(player:Option<Player>,slot:usize)->String{
 }
 
 pub(crate) fn vehicle(s:&Session<'_>,p:Player)->Result<Guid,&'static str> {
+    s.check_player(p)?;
     let [lo,hi]=p.ped.0;
-    s.guid(VEHICLE_GET,&[lo,hi,0]).map_err(|_|"Enter a current vehicle first.")
+    if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?){
+        return Err("Player dead or health unavailable.");
+    }
+    let v=s.guid(VEHICLE_GET,&[lo,hi,0]).map_err(|_|"Enter a current vehicle first.")?;
+    // Require occupancy of this exact vehicle, not an associated vehicle.
+    let [a,b]=v.0;
+    if !s.flag(IN_VEHICLE,&[lo,hi,a,b,0,0,0])?{
+        return Err("Player is not confirmed inside the current vehicle.");
+    }
+    s.check_player(p)?;
+    Ok(v)
 }
 fn check_vehicle(s:&Session<'_>,p:Player,v:Guid)->Result<(),&'static str>{
-    s.check_player(p)?;
     if vehicle(s,p)?!=v{return Err("Current vehicle changed.");}
     Ok(())
 }
@@ -591,6 +605,44 @@ fn vehicle_health(s:&Session<'_>,v:Guid,get:u64)->Result<f32,&'static str>{
     let health=s.float(get,&v.0)?;
     if normalized_vehicle_health(health){Ok(health)}else{Err("Unsupported vehicle health scale.")}
 }
+#[derive(Clone,Copy)]
+pub(crate) struct VehicleStatus {
+    player:Player,pub model:u64,pub health:[Option<f32>;3],
+    pub speed_kmh:Option<f32>,pub lock:u32,pub can_damage:bool,at:std::time::Instant,
+}
+static VEHICLE_STATUS:std::sync::Mutex<Option<VehicleStatus>>=std::sync::Mutex::new(None);
+fn invalidate_vehicle_status(){
+    *VEHICLE_STATUS.lock().unwrap_or_else(|e|e.into_inner())=None;
+}
+pub(crate) fn sampled_vehicle_status(player:Option<Player>)->Option<VehicleStatus>{
+    (*VEHICLE_STATUS.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|v|Some(v.player)==player&&v.at.elapsed()<std::time::Duration::from_secs(15))
+}
+fn speed_kmh(speed:f32)->Option<f32>{
+    if (0.0..=1000.0).contains(&speed){Some(speed*3.6)}else{None}
+}
+pub(crate) fn lock_label(lock:u32)->String{
+    match lock{1=>"Unlocked (1)".into(),2=>"Locked (2)".into(),_=>format!("Native state: {lock}")}
+}
+fn inspect_vehicle_status(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    invalidate_vehicle_status();
+    let v=vehicle(s,p)?;
+    let model=s.call(MODEL_GET,&v.0,1)?[0];
+    if model==0||model==u64::MAX{return Err("Vehicle model unavailable.");}
+    let mut health=[None;3];
+    for (i,(get,_)) in HEALTH_PAIRS.into_iter().enumerate(){
+        check_vehicle(s,p,v)?;
+        health[i]=vehicle_health(s,v,get).ok();
+    }
+    let speed=speed_kmh(s.float(SPEED,&v.0)?);
+    let lock=s.scalar(LOCK_GET,&v.0)?;
+    let can_damage=s.flag(CAN_DAMAGE,&v.0)?;
+    check_vehicle(s,p,v)?;
+    *VEHICLE_STATUS.lock().unwrap_or_else(|e|e.into_inner())=Some(VehicleStatus{
+        player:p,model,health,speed_kmh:speed,lock,can_damage,at:std::time::Instant::now(),
+    });
+    Ok("Vehicle status sampled; refresh after switching vehicles.")
+}
 // Scarlett health is a normalized fraction, not GTA V's 0..1000 scale.
 // Auto mode repairs only when damage is actually observed. Manual repair also
 // invokes SET_VEHICLE_FIXED for cosmetic/wheel damage not reflected in health.
@@ -600,6 +652,7 @@ pub(crate) fn repair_vehicle(s:&Session<'_>,p:Player,v:Guid,force:bool)->Result<
     let mut damaged=false;
     for (get,_) in HEALTH_PAIRS{damaged|=vehicle_health(s,v,get)?<0.99;}
     if !damaged && !force{return Ok(());}
+    invalidate_vehicle_status();
     check_vehicle(s,p,v)?;
     let [a,b]=v.0;
     s.call(VEHICLE_REPAIR,&[a,b],0)?;
@@ -675,7 +728,15 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
     s.preflight(action.required())?;
     s.check_player(p)?;
     let [lo,hi]=p.ped.0;
+    // Never present a stale status sample after a manual vehicle mutation.
+    if matches!(action,Action::ServiceVehicle|Action::RepairVehicle|Action::CleanVehicle|
+        Action::StartEngine|Action::StopEngine|Action::CloseVehicleDoors|Action::RefillFuel|
+        Action::VehicleLock(_)|Action::ToggleTyreProtection|Action::ToggleVehicleDamageProtection|
+        Action::UprightVehicle|Action::MoveSeat(..)){
+        invalidate_vehicle_status();
+    }
     match action {
+        Action::InspectVehicleStatus=>inspect_vehicle_status(s,p),
         Action::InspectHealth=>{
             invalidate_health();
             read_health(s,p)?;
@@ -855,17 +916,22 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             s.call(VEHICLE_FUEL,&[a,b,u64::from(1.0f32.to_bits())],0)?;
             Ok("Fuel refill requested.")
         },
-        Action::TogglePlayerInvincible|Action::ToggleVehicleInvincible=>{
-            let e=if action==Action::TogglePlayerInvincible {p.ped} else {vehicle(s,p)?};
+        Action::TogglePlayerDamageProtection|Action::ToggleVehicleDamageProtection=>{
+            let is_vehicle=action==Action::ToggleVehicleDamageProtection;
+            let e=if is_vehicle{vehicle(s,p)?}else{
+                if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?){
+                    return Err("Player dead or health unavailable.");
+                }
+                p.ped
+            };
             let before=s.flag(CAN_DAMAGE,&e.0)?;
-            s.check_player(p)?;
-            if action==Action::ToggleVehicleInvincible && vehicle(s,p)?!=e {
-                return Err("Current vehicle changed.");
-            }
+            if is_vehicle{check_vehicle(s,p,e)?;}else{s.check_player(p)?;}
             let [a,b]=e.0;
-            s.call(INVINCIBLE_SET,&[a,b,u64::from(before)],0)?;
-            if s.flag(CAN_DAMAGE,&e.0)?==before { return Err("Invincibility readback unchanged."); }
-            Ok(if before {"Invincibility enabled (one-shot)."} else {"Invincibility disabled."})
+            // Use the setter that actually corresponds to the getter.
+            s.call(CAN_DAMAGE_SET,&[a,b,u64::from(!before)],0)?;
+            if is_vehicle{check_vehicle(s,p,e)?;}else{s.check_player(p)?;}
+            if s.flag(CAN_DAMAGE,&e.0)?==before{return Err("Damage flag readback unchanged.");}
+            Ok(if before{"Damage disabled (one-shot flag verified)."}else{"Damage enabled (flag verified)."})
         },
         Action::InspectClock=>refresh_clock(s,p),
         Action::SetClock(hour,minute)=>set_clock(s,p,hour,minute),
@@ -916,6 +982,21 @@ mod tests{
         let diag=config::Settings{diagnostics:true,..off};
         assert!(!Action::TestAcquireWeapon(0).allowed(diag));
         assert!(!Action::Focus.allowed(diag));
+    }
+    #[test] fn vehicle_status_units_and_unknown_lock_states(){
+        assert_eq!(speed_kmh(0.0),Some(0.0));
+        assert!((speed_kmh(10.0).unwrap()-36.0).abs()<0.001);
+        assert!(speed_kmh(f32::NAN).is_none());
+        assert!(speed_kmh(-1.0).is_none());
+        assert_eq!(lock_label(2),"Locked (2)");
+        assert_eq!(lock_label(7),"Native state: 7");
+        for action in [Action::InspectVehicleStatus,Action::RepairVehicle,Action::ServiceVehicle,
+            Action::ToggleVehicleDamageProtection,Action::InspectSeats,Action::CleanVehicle]{
+            assert!(action.required().contains(&IN_VEHICLE));
+            assert!(action.required().contains(&HEALTH_GET));
+            assert!(!action.experimental());
+        }
+        assert!(Action::TogglePlayerDamageProtection.required().contains(&CAN_DAMAGE_SET));
     }
     #[test] fn seat_ordinals_use_signed_native_indices_and_checked_counts(){
         assert_eq!(seat_count(4,3),Some(4));
