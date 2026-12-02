@@ -226,6 +226,13 @@ struct Context {
     arg_count:u32,
     return_count:u32,
 }
+const _:()={
+    assert!(std::mem::size_of::<Context>()==0x18);
+    assert!(std::mem::offset_of!(Context,args)==0);
+    assert!(std::mem::offset_of!(Context,result)==8);
+    assert!(std::mem::offset_of!(Context,arg_count)==0x10);
+    assert!(std::mem::offset_of!(Context,return_count)==0x14);
+};
 #[repr(align(16))]
 struct Aligned<const N:usize>([u64;N]);
 
@@ -291,6 +298,16 @@ pub(crate) fn submit(action:Action) {
     }
     if action==Action::CancelTeleport {
         if let Ok(mut p)=PENDING.try_lock() {
+            let queued_move=p.as_ref().is_some_and(|r|matches!(r.action,
+                Action::Waypoint|Action::Forward|Action::ReturnPosition));
+            if !crate::teleport::busy() && !queued_move {
+                status("No teleport pending.");
+                return;
+            }
+            if p.is_some() && !queued_move && !p.as_ref().is_some_and(|r|r.action==Action::CancelTeleport) {
+                status("Another action is queued; retry cancellation.");
+                return;
+            }
             *p=Some(Request { action,target:None,queued:Instant::now() });
             status("Teleport cancellation queued.");
         }
