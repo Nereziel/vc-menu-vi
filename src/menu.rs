@@ -55,10 +55,10 @@ enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),Max
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
 const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),Item::Action(Action::Health),Item::Action(Action::Stamina),
-    Item::Action(Action::Vitals),Item::Action(Action::TogglePlayerDamageProtection),Item::Action(Action::ClearWanted),
+    Item::Action(Action::Focus),Item::Action(Action::TogglePlayerDamageProtection),Item::Action(Action::ClearWanted),
     Item::Page(Page::HealthEditor),Item::Page(Page::Assists),Item::Back];
 const HEALTH_EDITOR:&[Item]=&[Item::Action(Action::InspectHealth),Item::HealthInfo,Item::HealthTarget,
-    Item::ApplyHealth,Item::Action(Action::CleanPlayer),Item::Action(Action::TestAllBuffs(true)),
+    Item::ApplyHealth,Item::Action(Action::Vitals),Item::Action(Action::CleanPlayer),Item::Action(Action::TestAllBuffs(true)),
     Item::Action(Action::TestAllBuffs(false)),Item::Back];
 const ASSISTS:&[Item]=&[Item::Action(Action::EnableSurvivalAssists),Item::Action(Action::ToggleAssist(assist::Mode::Health)),
     Item::Action(Action::ToggleAssist(assist::Mode::Stamina)),Item::Action(Action::ToggleAssist(assist::Mode::Wanted)),
@@ -72,7 +72,7 @@ const CLIP_TEST:&[Item]=&[Item::Action(Action::TestInfiniteClip(true)),Item::Act
 const VEHICLE_SPAWN:&[Item]=&[Item::SpawnState,Item::VehicleCategory,Item::VehicleChoice,Item::SpawnDistance,Item::SpawnVehicle,Item::Action(Action::CancelSpawn),Item::ExportLog,Item::Back];
 const WEAPON_TEST:&[Item]=&[Item::InventoryState,Item::Action(Action::InspectWeapons),Item::FirearmCategory,Item::FirearmChoice,Item::FirearmInfo,
     Item::AcquireWeapon,Item::ExportLog,Item::Back];
-const FOCUS_TEST:&[Item]=&[Item::Action(Action::InspectFocus),Item::FocusInfo(0),Item::FocusInfo(1),Item::Action(Action::Focus),Item::ExportLog,Item::Back];
+const FOCUS_TEST:&[Item]=&[Item::Action(Action::InspectFocus),Item::FocusInfo(0),Item::FocusInfo(1),Item::ExportLog,Item::Back];
 const FITNESS_TEST:&[Item]=&[Item::TraceToggle,Item::TraceState,Item::TraceLast,Item::Replay,
     Item::SampleBefore,Item::SampleAfter,Item::Action(Action::InspectFitness),Item::ExportLog,Item::Back];
 const FITNESS:&[Item]=&[Item::Action(Action::InspectFitness),Item::Level(0),Item::Level(1),Item::Level(2),
@@ -127,6 +127,7 @@ fn visible(item:Item,cfg:config::Settings)->bool{
 }
 static EXPERIMENT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static VEHICLE_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
+static PLAYER_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static HEALTH_EDITOR_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static EQUIPMENT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static TELEPORT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
@@ -139,7 +140,7 @@ fn items(p:Page)->&'static [Item] {
         // category is absent. The settings cannot change after startup.
         Page::Home=>if cfg.any(){HOME}else{&HOME[..HOME.len()-1]},
         Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
-        Page::Player=>PLAYER,Page::HealthEditor=>HEALTH_EDITOR_ROWS.get_or_init(||HEALTH_EDITOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>VEHICLE_MAINTENANCE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
+        Page::Player=>PLAYER_ROWS.get_or_init(||PLAYER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::HealthEditor=>HEALTH_EDITOR_ROWS.get_or_init(||HEALTH_EDITOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>VEHICLE_MAINTENANCE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
         Page::FitnessTest=>FITNESS_TEST,Page::FocusTest=>FOCUS_TEST,Page::WeaponTest=>WEAPON_TEST,Page::VehicleSpawn=>VEHICLE_SPAWN,Page::ClipTest=>CLIP_TEST,
         Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT_ROWS.get_or_init(||TELEPORT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT_ROWS.get_or_init(||EQUIPMENT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER
     }
@@ -922,6 +923,17 @@ mod config_menu_tests{
         assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,diag)).count(),2);
         let all=config::Settings{fitness_saved:true,fitness_native:true,focus:true,infinite_clip:true,weapon_acquisition:true,diagnostics:true,..off};
         assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,all)).count(),5);
+    }
+    #[test] fn focus_refill_has_one_player_entry_and_respects_ini(){
+        let off=config::Settings::experiments_off();
+        let on=config::Settings::default();
+        assert_eq!(PLAYER.iter().filter(|&&i|matches!(i,Item::Action(Action::Focus))&&visible(i,on)).count(),1);
+        assert_eq!(PLAYER.iter().filter(|&&i|matches!(i,Item::Action(Action::Focus))&&visible(i,off)).count(),0);
+        assert!(!FOCUS_TEST.iter().any(|i|matches!(i,Item::Action(Action::Focus))));
+        assert!(HEALTH_EDITOR.iter().any(|i|matches!(i,Item::Action(Action::Vitals))));
+        let rows:Vec<_>=PLAYER.iter().copied().filter(|&i|visible(i,off)).collect();
+        assert_eq!(return_selection(&rows,Page::HealthEditor),5);
+        assert!(matches!(rows.last(),Some(Item::Back)));
     }
     #[test] fn buffs_are_hidden_until_enabled_in_ini(){
         let defaults=config::Settings::experiments_off();

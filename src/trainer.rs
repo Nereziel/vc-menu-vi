@@ -155,7 +155,7 @@ impl Action {
             Self::ServiceVehicle=>"Service vehicle (repair, clean, fuel)",
             Self::TestInfiniteClip(true)=>"No reload ON (test)",
             Self::TestInfiniteClip(false)=>"No reload OFF (test)",
-            Self::Focus=>"Charge enabled ability (test)",
+            Self::Focus=>"Refill Focus (test)",
             Self::InspectFocus=>"Read special ability state",
             Self::InspectWeapons=>"Refresh owned firearm catalog",
             Self::InspectAmmoPools=>"Refresh owned ammo types",
@@ -298,6 +298,23 @@ fn read_focus(s:&Session<'_>,p:Player)->Result<[FocusSlot;2],&'static str>{
     }
     s.check_player(p)?;
     Ok(result)
+}
+// The getter's units and maximum are unknown. Report only an observed
+// increase, never claim that a charge filled the HUD or invent a maximum.
+fn focus_charge_result(before:[FocusSlot;2],after:[FocusSlot;2])->Result<&'static str,&'static str>{
+    let mut increased=false;
+    let mut unchanged=false;
+    for (a,b) in before.into_iter().zip(after){
+        if !a.enabled{continue;}
+        if !b.enabled||b.active{return Err("Focus charge issued; ability state changed. Check HUD.");}
+        if b.amount+0.001<a.amount{return Err("Focus charge issued; sampled amount decreased. Check HUD.");}
+        if b.amount>a.amount+0.001{increased=true;}else{unchanged=true;}
+    }
+    match (increased,unchanged){
+        (true,false)=>Ok("Focus amount increased; full meter not verified."),
+        (true,true)=>Ok("Focus partially increased; another slot unchanged. Check HUD."),
+        _=>Err("Focus charge issued; no amount increase confirmed. Check HUD."),
+    }
 }
 fn store_focus(player:Player,before:[FocusSlot;2],after:Option<[FocusSlot;2]>){
     *FOCUS_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(FocusView{player,before,after});
@@ -1087,7 +1104,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             let after=read_focus(s,p)?;
             store_focus(p,before,Some(after));
             experiments::note(format!("{} ability AFTER: {:?}",p.name(),after));
-            Ok("Charge requested; compare raw values and HUD. Full Focus not established.")
+            focus_charge_result(before,after)
         },
         Action::ClearWanted=>{
             let current=s.scalar(WANTED_GET,&p.ped.0)?;
@@ -1234,6 +1251,15 @@ mod tests{
         let diag=config::Settings{diagnostics:true,..off};
         assert!(!Action::TestAcquireWeapon(0).allowed(diag));
         assert!(!Action::Focus.allowed(diag));
+    }
+    #[test] fn focus_result_reports_observed_change_not_full_meter(){
+        let slot=|amount|FocusSlot{enabled:true,active:false,amount};
+        let off=FocusSlot{enabled:false,active:false,amount:0.0};
+        assert!(focus_charge_result([slot(1.0),off],[slot(2.0),off]).is_ok());
+        assert!(focus_charge_result([slot(1.0),off],[slot(1.0),off]).is_err());
+        assert!(focus_charge_result([slot(2.0),off],[slot(1.0),off]).is_err());
+        assert!(focus_charge_result([slot(1.0),slot(1.0)],[slot(2.0),slot(1.0)]).unwrap().contains("partially"));
+        assert!(focus_charge_result([slot(1.0),off],[off,off]).is_err());
     }
     #[test] fn closest_vehicle_abi_and_nearby_distance_guard(){
         let p=teleport::Vec3::new(1.0,2.0,3.0);
