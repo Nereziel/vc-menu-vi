@@ -1,7 +1,7 @@
 //! Bounded native collision streaming for waypoint and short forward moves.
 //! Based on gta6master's Scarlett teleport research (MIT); no raw memory writes.
 use crate::native::{Guid,Player,Session};
-use std::{sync::{Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
+use std::{fs,io::{self,Read,Write},path::{Path,PathBuf},sync::{Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 
 const VEHICLE:u64=0xE5D157829F6B52FE;
 const COORDS:u64=0x6C660BB25792A0F9;
@@ -48,7 +48,121 @@ impl Vec3 {
 }
 #[derive(Clone,Copy)]
 struct Saved { position:Vec3,heading:f32 }
-static SAVED:Mutex<[[Option<Saved>;SLOT_COUNT as usize];2]>=Mutex::new([[None;SLOT_COUNT as usize];2]);
+type Slots=[[Option<Saved>;SLOT_COUNT as usize];2];
+const EMPTY:Slots=[[None;SLOT_COUNT as usize];2];
+const FILE_HEADER:&str="VCMENU_LOCATIONS_V1";
+const FILE_LIMIT:u64=4096;
+struct Store {slots:Slots,revision:u64,writable:bool,status:&'static str}
+static SAVED:Mutex<Store>=Mutex::new(Store{slots:EMPTY,revision:0,writable:false,status:"Storage: starting"});
+impl Store{
+    fn changed(&mut self){
+        self.revision=self.revision.wrapping_add(1);
+        if self.writable{self.status="Storage: save pending";}
+    }
+}
+fn encode_slots(slots:Slots)->String{
+    use std::fmt::Write as _;
+    let mut out=format!("{FILE_HEADER}\n");
+    for (i,rows) in slots.iter().enumerate(){
+        let name=if i==0{"lucia"}else{"jason"};
+        for (j,slot) in rows.iter().enumerate(){
+            if let Some(v)=slot{
+                let _=writeln!(out,"{name} {} {} {} {} {}",j+1,v.position.x,v.position.y,v.position.z,v.heading);
+            }
+        }
+    }
+    out
+}
+fn decode_slots(data:&str)->Result<Slots,&'static str>{
+    if data.len()>FILE_LIMIT as usize{return Err("Location file too large.");}
+    let mut lines=data.lines();
+    if lines.next()!=Some(FILE_HEADER){return Err("Unknown location file version.");}
+    let mut out=EMPTY;
+    for line in lines{
+        let fields:Vec<_>=line.split_whitespace().collect();
+        if fields.len()!=6{return Err("Invalid location row.");}
+        let i=match fields[0]{"lucia"=>0,"jason"=>1,_=>return Err("Unknown character in location file.")};
+        let j=fields[1].parse::<u8>().ok().and_then(|v|v.checked_sub(1)).and_then(slot_index).ok_or("Invalid location index.")?;
+        let number=|k:usize|fields[k].parse::<f32>().map_err(|_|"Invalid location number.");
+        let position=Vec3::new(number(2)?,number(3)?,number(4)?);
+        let heading=number(5)?;
+        if !position.valid() || !heading.is_finite() || heading.abs()>360.0 || out[i][j].is_some(){
+            return Err("Invalid or duplicate saved location.");
+        }
+        out[i][j]=Some(Saved{position,heading});
+    }
+    Ok(out)
+}
+fn read_location_file(path:&Path)->io::Result<Option<String>>{
+    match fs::File::open(path){
+        Ok(file)=>{
+            let mut data=String::new();
+            file.take(FILE_LIMIT+1).read_to_string(&mut data)?;
+            if data.len()>FILE_LIMIT as usize{return Err(io::Error::new(io::ErrorKind::InvalidData,"Location file too large"));}
+            Ok(Some(data))
+        },
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),
+        Err(e)=>Err(e),
+    }
+}
+fn atomic_write(path:&Path,data:&str,revision:u64)->io::Result<()>{
+    let tmp=path.with_extension(format!("tmp-{}-{revision}",std::process::id()));
+    let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written=f.write_all(data.as_bytes()).and_then(|_|f.sync_all());
+    drop(f);
+    let result=written.and_then(|_|fs::rename(&tmp,path));
+    if result.is_err(){let _=fs::remove_file(&tmp);}
+    result
+}
+// Owned by the UI thread, not the script dispatcher. Disk I/O never holds
+// the shared slot mutex. Check for external file changes before each write.
+pub(crate) struct LocationFile {path:PathBuf,baseline:Option<String>,attempted:u64}
+impl LocationFile{
+    pub(crate) fn load()->Option<Self>{
+        let result=(||->Result<Self,&'static str>{
+            let path=std::env::current_exe().map_err(|_|"Storage: host path unavailable")?.with_file_name("vc-menu-vi-locations-v1.txt");
+            let baseline=read_location_file(&path).map_err(|_|"Storage: file unreadable; session only")?;
+            let slots=match baseline.as_deref(){
+                Some(s)=>decode_slots(s).map_err(|_|"Storage: invalid file; session only")?,
+                None=>EMPTY,
+            };
+            let mut store=SAVED.lock().unwrap_or_else(|e|e.into_inner());
+            store.slots=slots;
+            store.writable=true;
+            store.status=if baseline.is_some(){"Storage: loaded from disk"}else{"Storage: ready"};
+            Ok(Self{path,baseline,attempted:store.revision})
+        })();
+        match result{
+            Ok(file)=>Some(file),
+            Err(msg)=>{SAVED.lock().unwrap_or_else(|e|e.into_inner()).status=msg;None},
+        }
+    }
+    pub(crate) fn flush(&mut self){
+        let (slots,revision)={
+            let store=SAVED.lock().unwrap_or_else(|e|e.into_inner());
+            if !store.writable || store.revision==self.attempted{return;}
+            (store.slots,store.revision)
+        };
+        self.attempted=revision;
+        match read_location_file(&self.path){
+            Ok(current) if current==self.baseline=>{},
+            _=>{
+                let mut store=SAVED.lock().unwrap_or_else(|e|e.into_inner());
+                store.writable=false;
+                store.status="Storage: file changed/unreadable; session only";
+                return;
+            }
+        }
+        let data=encode_slots(slots);
+        let result=atomic_write(&self.path,&data,revision);
+        if result.is_ok(){self.baseline=Some(data);}
+        let mut store=SAVED.lock().unwrap_or_else(|e|e.into_inner());
+        if store.revision==revision{
+            store.status=if result.is_ok(){"Storage: saved to disk"}else{"Storage: write failed; session only"};
+        }
+    }
+}
+pub(crate) fn storage_label()->&'static str{SAVED.lock().unwrap_or_else(|e|e.into_inner()).status}
 static PREVIOUS:Mutex<[Option<Saved>;2]>=Mutex::new([None;2]);
 #[derive(Clone,Copy)]
 struct PositionSample {player:Player,position:Vec3}
@@ -60,7 +174,7 @@ fn slot_index(slot:u8)->Option<usize>{(slot<SLOT_COUNT).then_some(usize::from(sl
 fn saved(player:Player,slot:u8)->Option<Saved>{
     let i=owner(player.character)?;
     let j=slot_index(slot)?;
-    SAVED.lock().unwrap_or_else(|e|e.into_inner())[i][j]
+    SAVED.lock().unwrap_or_else(|e|e.into_inner()).slots[i][j]
 }
 fn previous(player:Player)->Option<Saved>{
     let i=owner(player.character)?;
@@ -110,13 +224,17 @@ pub(crate) fn save(s:&Session<'_>,p:Player,slot:u8)->Result<&'static str,&'stati
     let heading=heading(s,e)?;
     s.check_player(p)?;
     if target(s,p)?!=e { return Err("Vehicle changed while saving."); }
-    SAVED.lock().unwrap_or_else(|e|e.into_inner())[i][j]=Some(Saved{position,heading});
-    Ok("Position saved in selected character slot until game exit.")
+    let mut store=SAVED.lock().unwrap_or_else(|e|e.into_inner());
+    store.slots[i][j]=Some(Saved{position,heading});
+    store.changed();
+    Ok("Position saved in character slot; check storage status.")
 }
 pub(crate) fn clear(p:Player,slot:u8)->Result<&'static str,&'static str>{
     let i=owner(p.character).ok_or("Unknown protagonist.")?;
     let j=slot_index(slot).ok_or("Invalid location slot.")?;
-    SAVED.lock().unwrap_or_else(|e|e.into_inner())[i][j]=None;
+    let mut store=SAVED.lock().unwrap_or_else(|e|e.into_inner());
+    store.slots[i][j]=None;
+    store.changed();
     Ok("Selected location cleared.")
 }
 pub(crate) fn sample(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
@@ -261,6 +379,35 @@ mod tests {
         assert!(valid_xy(-99_999,99_999));
         assert!(!valid_xy(i32::MIN,0));
         assert!(!valid_xy(0,100_000));
+    }
+    #[test] fn persistent_location_codec_is_strict(){
+        let mut slots=EMPTY;
+        slots[0][0]=Some(Saved{position:Vec3::new(-12.125,345.0,7.5),heading:0.25});
+        slots[1][3]=Some(Saved{position:Vec3::new(1.0,2.0,3.0),heading:-90.0});
+        let data=encode_slots(slots);
+        let decoded=decode_slots(&data).unwrap();
+        assert_eq!(encode_slots(decoded),data);
+        assert!(decoded[0][3].is_none());
+        assert!(decoded[1][0].is_none());
+        for malformed in [
+            "wrong\n",
+            "VCMENU_LOCATIONS_V1\nlucia 0 1 2 3 4\n",
+            "VCMENU_LOCATIONS_V1\njason 5 1 2 3 4\n",
+            "VCMENU_LOCATIONS_V1\njason 1 NaN 2 3 4\n",
+            "VCMENU_LOCATIONS_V1\nlucia 1 1 2 3 361\n",
+            "VCMENU_LOCATIONS_V1\nlucia 1 1 2 3 4\nlucia 1 1 2 3 4\n",
+        ]{assert!(decode_slots(malformed).is_err());}
+        assert!(decode_slots(&"x".repeat(4097)).is_err());
+    }
+    #[test] fn replace_location_file(){
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("vc-menu-vi-locations-test-{}-{nonce}",std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path=dir.join("locations.txt");
+        atomic_write(&path,"first",1).unwrap();
+        atomic_write(&path,"second",2).unwrap();
+        assert_eq!(read_location_file(&path).unwrap().as_deref(),Some("second"));
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test] fn packed_vector_roundtrip() {
         let p=Vec3::new(-12.0,345.0,7.5); let [a,b]=p.slots();

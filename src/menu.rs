@@ -27,7 +27,7 @@ impl Page {
 }
 #[derive(Clone,Copy)]
 enum Item { Page(Page),Action(Action),Rank(u8),Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,
-    Slot,SlotInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,
+    Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,
     FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,MaxSelectedAmmo,
     TraceToggle,TraceState,TraceLast,Replay,SampleBefore,SampleAfter,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
@@ -59,7 +59,7 @@ const VEHICLE_PROTECTION:&[Item]=&[Item::Action(Action::ToggleVehicleInvincible)
     Item::Action(Action::VehicleLock(false)),Item::Action(Action::VehicleLock(true)),Item::Back];
 const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Page(Page::Locations),Item::Page(Page::Coordinates),
     Item::Action(Action::PreviousPosition),Item::Action(Action::CancelTeleport),Item::Back];
-const LOCATIONS:&[Item]=&[Item::Slot,Item::SlotInfo,Item::SaveSlot,Item::LoadSlot,Item::ClearSlot,Item::Back];
+const LOCATIONS:&[Item]=&[Item::Slot,Item::SlotInfo,Item::StorageInfo,Item::SaveSlot,Item::LoadSlot,Item::ClearSlot,Item::Back];
 const COORDINATES:&[Item]=&[Item::Action(Action::InspectPosition),Item::PositionInfo,Item::CoordStep,
     Item::CoordAxis(0),Item::CoordAxis(1),Item::GoCoordinates,Item::Action(Action::CancelTeleport),Item::Back];
 const EQUIPMENT:&[Item]=&[Item::Action(Action::RefillAmmo),Item::Action(Action::MaxOwnedAmmo),
@@ -195,7 +195,7 @@ impl Nav {
                 }
             },
             Item::MaxSelectedAmmo=>{if let Some(i)=self.selected_weapon(){if self.row(Item::MaxSelectedAmmo).1{native::submit(Action::MaxSelectedAmmo(i));}}},
-            Item::Slot|Item::SlotInfo|Item::CoordStep|Item::CoordAxis(_)|Item::PositionInfo|
+            Item::Slot|Item::SlotInfo|Item::StorageInfo|Item::CoordStep|Item::CoordAxis(_)|Item::PositionInfo|
             Item::FocusInfo(_)|Item::FirearmCategory|Item::FirearmChoice|Item::FirearmInfo=>{},
             Item::TraceToggle=>{
                 if experiments::capturing(){
@@ -254,6 +254,7 @@ impl Nav {
             },
             Item::Slot=>(format!("Location slot: {} / {}  < >",self.slot+1,teleport::SLOT_COUNT),true),
             Item::SlotInfo=>(teleport::saved_label(self.player,self.slot),false),
+            Item::StorageInfo=>(teleport::storage_label().into(),false),
             Item::FocusInfo(i)=>(trainer::focus_label(self.player,usize::from(i)),false),
             Item::FirearmCategory=>(format!("Category: {}  < >",equipment::CATEGORIES[usize::from(self.weapon_category)]),true),
             Item::FirearmChoice=>(format!("{} / {}: {}  < >",self.weapon_ordinal+1,equipment::category_len(self.weapon_category),self.selected_weapon().map_or("None",equipment::weapon_name)),true),
@@ -396,6 +397,7 @@ pub(crate) fn run(module:usize) {
         class.as_ptr(),title.as_ptr(),WS_POPUP,30,30,WIDTH,HEIGHT,
         std::ptr::null_mut(),std::ptr::null_mut(),module as _,std::ptr::null()) };
     if hwnd.is_null() { return; }
+    let mut location_file=teleport::LocationFile::load();
     let keys=[VK_INSERT,VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,VK_RETURN,VK_BACK];
     let mut down=[false;7];
     let mut open=false;
@@ -405,7 +407,7 @@ pub(crate) fn run(module:usize) {
     loop {
         let mut msg=MSG::default();
         while unsafe { PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE) }!=0 {
-            if msg.message==WM_QUIT { return; }
+            if msg.message==WM_QUIT { if let Some(file)=location_file.as_mut(){file.flush();} return; }
             unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
         let mut edges=[false;7];
@@ -447,6 +449,7 @@ pub(crate) fn run(module:usize) {
             NAV.lock().unwrap_or_else(|e|e.into_inner()).replay_arm=None;
             unsafe { ShowWindow(hwnd,SW_HIDE); } shown=false;
         }
+        if let Some(file)=location_file.as_mut(){file.flush();}
         std::thread::sleep(Duration::from_millis(20));
     }
 }
