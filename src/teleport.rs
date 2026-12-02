@@ -15,6 +15,15 @@ const COLLISION_REQUEST:u64=0xAF2E76B07C5728E9;
 const COLLISION_READY:u64=0xEC63BA54940423B9;
 const GROUND:u64=0x9CE61954D5D63565;
 const MOVE:u64=0xA3DF0FC3F6E71CA9;
+// Scarlett NativeDB's secondary-story-ped getter returns a two-cell GUID.
+// It can also return the other protagonist parked outside the playable world.
+const SECONDARY:u64=0xDA47D31E9BE29968;
+const HEALTH:u64=0x158C3F087DC97878;
+const ON_FOOT:u64=0x4C80A64DFE011982;
+const IN_AIR:u64=0xB68DFF497791C813;
+const IN_WATER:u64=0x53BB98DC221A3EDA;
+const IS_PED:u64=0xD225B15A307E896E;
+const VISIBLE:u64=0x805BFB3500369134;
 
 pub(crate) const WAYPOINT_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,ACTIVE_WAYPOINT,WAYPOINT,
     FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,GROUND,MOVE];
@@ -25,6 +34,8 @@ pub(crate) const RETURN_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,FOCUS,CLEAR_FOC
     COLLISION_REQUEST,COLLISION_READY,MOVE];
 pub(crate) const CANCEL_REQUIRED:&[u64]=&[CLEAR_FOCUS];
 pub(crate) const COORD_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,GROUND,MOVE];
+pub(crate) const COMPANION_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,SECONDARY,HEALTH,ON_FOOT,IN_AIR,IN_WATER,IS_PED,VISIBLE,
+    FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,GROUND,MOVE];
 pub(crate) const SLOT_COUNT:u8=4;
 pub(crate) const XY_LIMIT:i32=99_999;
 pub(crate) const STEPS:[i32;4]=[1,10,100,1000];
@@ -196,7 +207,9 @@ fn valid_xy(x:i32,y:i32)->bool{
     (-XY_LIMIT..=XY_LIMIT).contains(&x)&&(-XY_LIMIT..=XY_LIMIT).contains(&y)
 }
 #[derive(Clone,Copy)]
-struct Job { player:Player,entity:Guid,position:Vec3,heading:f32,ground:bool,
+struct CompanionAnchor {ped:Guid,position:Vec3}
+#[derive(Clone,Copy)]
+struct Job { player:Player,entity:Guid,position:Vec3,heading:f32,ground:bool,companion:Option<CompanionAnchor>,
     started:Instant,placed:Option<Instant>,samples:u8,next_poll:Instant }
 static JOB:Mutex<Option<Job>>=Mutex::new(None);
 static BUSY:AtomicBool=AtomicBool::new(false);
@@ -207,6 +220,45 @@ pub(crate) fn has_previous(player:Player)->bool {previous(player).is_some()}
 fn target(s:&Session<'_>,p:Player)->Result<Guid,&'static str>{
     let [a,b]=p.ped.0;
     Ok(s.optional_guid(VEHICLE,&[a,b,0])?.unwrap_or(p.ped))
+}
+fn ground_foot(s:&Session<'_>,ped:Guid)->Result<bool,&'static str>{
+    Ok((1..=1_000_000).contains(&s.scalar(HEALTH,&ped.0)?)
+        &&s.flag(ON_FOOT,&ped.0)?&&!s.flag(IN_AIR,&ped.0)?&&!s.flag(IN_WATER,&ped.0)?)
+}
+fn companion_position_valid(pos:Vec3)->bool{
+    pos.valid()&&pos.z.abs()<2000.0&&(pos.x!=0.0||pos.y!=0.0)
+}
+fn read_companion(s:&Session<'_>,p:Player)->Result<CompanionAnchor,&'static str>{
+    s.check_player(p)?;
+    if !ground_foot(s,p.ped)?||target(s,p)?!=p.ped{
+        return Err("Teleport to other protagonist requires the active player on foot on dry ground.");
+    }
+    let ped=s.guid(SECONDARY,&[]).map_err(|_|"Other protagonist unavailable.")?;
+    if ped==p.ped||!s.flag(IS_PED,&ped.0)?||!ground_foot(s,ped)?||!s.flag(VISIBLE,&ped.0)?{
+        return Err("Other protagonist is unavailable, hidden or not on foot on dry ground.");
+    }
+    let position=coords(s,ped)?;
+    if !companion_position_valid(position){return Err("Other protagonist may be parked outside the playable world.");}
+    s.check_player(p)?;
+    Ok(CompanionAnchor{ped,position})
+}
+fn companion_destination(anchor:CompanionAnchor)->Vec3{
+    // Do not place the player on the companion's collision capsule.
+    Vec3::new(anchor.position.x+3.0,anchor.position.y,anchor.position.z)
+}
+fn companion_ground_matches(anchor:CompanionAnchor,z:f32)->bool{
+    z.is_finite()&&(z-anchor.position.z).abs()<=2.0
+}
+fn validate_companion_placement(s:&Session<'_>,p:Player,anchor:CompanionAnchor,dest:Vec3)->Result<(),&'static str>{
+    let live=read_companion(s,p)?;
+    if live.ped!=anchor.ped||live.position.distance(anchor.position)>1.0{
+        return Err("Other protagonist moved or changed while loading; no move issued.");
+    }
+    let horizontal=Vec3::new(dest.x,dest.y,live.position.z).distance(live.position);
+    if horizontal<2.0||!companion_ground_matches(live,dest.z){
+        return Err("Destination no longer safely offset near the other protagonist.");
+    }
+    Ok(())
 }
 pub(crate) fn coords(s:&Session<'_>,e:Guid)->Result<Vec3,&'static str>{
     let [a,b]=e.0;
@@ -248,16 +300,24 @@ pub(crate) fn sample(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>
     Ok("Current coordinates sampled; adjust X/Y and choose ground teleport.")
 }
 #[derive(Clone,Copy)]
-pub(crate) enum Destination { Waypoint,Forward,Return(u8),Previous,Coordinates(i32,i32) }
+pub(crate) enum Destination { Waypoint,Companion,Forward,Return(u8),Previous,Coordinates(i32,i32) }
 pub(crate) fn begin(s:&Session<'_>,p:Player,d:Destination)->Result<&'static str,&'static str>{
     if busy() { return Err("Teleport or streaming cleanup already pending."); }
     let e=target(s,p)?;
+    let mut companion=None;
     let (position,heading,ground)=match d {
         Destination::Waypoint=>{
             if !s.flag(ACTIVE_WAYPOINT,&[])? { return Err("Set a map waypoint first."); }
             let w=Vec3::decode(s.call(WAYPOINT,&[],2)?)?;
             if w.x==0.0 && w.y==0.0 { return Err("Waypoint position unavailable."); }
             (w,heading(s,e)?,true)
+        },
+        Destination::Companion=>{
+            let anchor=read_companion(s,p)?;
+            if e!=p.ped{return Err("Exit the vehicle first.");}
+            let dest=companion_destination(anchor);
+            companion=Some(anchor);
+            (dest,heading(s,e)?,true)
         },
         Destination::Forward=>{
             let pos=coords(s,e)?;
@@ -294,7 +354,7 @@ pub(crate) fn begin(s:&Session<'_>,p:Player,d:Destination)->Result<&'static str,
     }
     let now=Instant::now();
     *JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(Job{
-        player:p,entity:e,position,heading,ground,started:now,placed:None,samples:0,next_poll:now
+        player:p,entity:e,position,heading,ground,companion,started:now,placed:None,samples:0,next_poll:now
     });
     BUSY.store(true,Ordering::Release);
     Ok("Loading teleport destination; cancel if necessary.")
@@ -329,7 +389,10 @@ fn step(s:&Session<'_>,j:&mut Job)->Result<Option<&'static str>,&'static str>{
     let [x,y]=j.position.slots();
     s.call(COLLISION_REQUEST,&[x,y],0)?;
     if j.ground {
-        let probe=Vec3::new(j.position.x,j.position.y,j.position.z.max(1000.0));
+        // For a known nearby elevation, probe locally instead of selecting
+        // the highest surface above the other character (e.g. a bridge).
+        let probe_z=j.companion.map_or(j.position.z.max(1000.0),|a|a.position.z+3.0);
+        let probe=Vec3::new(j.position.x,j.position.y,probe_z);
         let [a,b]=probe.slots();
         let mut z=f32::NAN;
         let mut normal=Vec3::new(f32::NAN,f32::NAN,f32::NAN);
@@ -339,6 +402,9 @@ fn step(s:&Session<'_>,j:&mut Job)->Result<Option<&'static str>,&'static str>{
         }
         let offset=if j.entity==j.player.ped {0.5} else {1.0};
         j.position.z=z+offset;
+        if j.companion.is_some_and(|a|!companion_ground_matches(a,j.position.z)){
+            j.samples=0;return Ok(None);
+        }
     }
     let [a,b]=j.position.slots();
     if !s.flag(COLLISION_READY,&[a,b])? { j.samples=0; return Ok(None); }
@@ -351,6 +417,9 @@ fn step(s:&Session<'_>,j:&mut Job)->Result<Option<&'static str>,&'static str>{
     let owner=owner(j.player.character).ok_or("Unknown protagonist.")?;
     s.check_player(j.player)?;
     if target(s,j.player)?!=j.entity{return Err("Vehicle changed before placement.");}
+    if let Some(anchor)=j.companion{
+        validate_companion_placement(s,j.player,anchor,j.position)?;
+    }
     let [lo,hi]=j.entity.0;
     s.call(MOVE,&[lo,hi,a,b,u64::from(j.heading.to_bits()),0,0,0],0)?;
     PREVIOUS.lock().unwrap_or_else(|e|e.into_inner())[owner]=Some(origin);
@@ -409,6 +478,18 @@ mod tests {
         atomic_write(&path,"second",2).unwrap();
         assert_eq!(read_location_file(&path).unwrap().as_deref(),Some("second"));
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test] fn companion_destination_uses_offset_and_local_elevation(){
+        let a=CompanionAnchor{ped:Guid([1,2]),position:Vec3::new(100.0,200.0,8.0)};
+        let d=companion_destination(a);
+        assert_eq!(d.distance(a.position),3.0);
+        assert!(companion_ground_matches(a,9.0));
+        assert!(!companion_ground_matches(a,11.0));
+        assert!(!companion_ground_matches(a,f32::NAN));
+        assert!(companion_position_valid(a.position));
+        assert!(!companion_position_valid(Vec3::new(100.0,200.0,2000.0)));
+        assert!(!companion_position_valid(Vec3::new(100.0,200.0,-2000.0)));
+        assert!(!companion_position_valid(Vec3::new(0.0,0.0,0.0)));
     }
     #[test] fn packed_vector_roundtrip() {
         let p=Vec3::new(-12.0,345.0,7.5); let [a,b]=p.slots();

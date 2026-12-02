@@ -98,7 +98,7 @@ pub(crate) enum Action {
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
     VehicleLock(bool),ToggleTyreProtection,InspectSeats,MoveSeat(Guid,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
-    Waypoint,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
+    Waypoint,ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
     InspectWeather,SetWeather(Weather),ClearWeather,
     StartFitnessTrace,ReplayFitness(u64),
@@ -177,6 +177,7 @@ impl Action {
             Self::GrantCash(1_000_000)=>"Add $1,000,000 (transaction)",
             Self::GrantCash(_)=>"Add selected cash (transaction)",
             Self::Waypoint=>"Teleport to map waypoint",
+            Self::ToCompanion=>"Teleport near other protagonist",
             Self::Forward=>"Forward 5 m (experimental)",
             Self::SavePosition(_)=>"Save current position in slot",
             Self::ReturnPosition(_)=>"Teleport to saved slot",
@@ -245,6 +246,7 @@ impl Action {
             Self::SetFitness(..)|Self::MaxFitness(..)=>stats::FITNESS_WRITE,
             Self::InspectCash|Self::GrantCash(_)=>&[], // pinned internal worker checks in cash.rs
             Self::Waypoint=>teleport::WAYPOINT_REQUIRED,
+            Self::ToCompanion=>teleport::COMPANION_REQUIRED,
             Self::Forward=>teleport::FORWARD_REQUIRED,
             Self::SavePosition(_)|Self::InspectPosition=>teleport::SAVE_REQUIRED,
             Self::ReturnPosition(_)|Self::PreviousPosition=>teleport::RETURN_REQUIRED,
@@ -900,6 +902,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::InspectCash=>cash::refresh(s,p),
         Action::GrantCash(amount)=>cash::grant(s,p,amount),
         Action::Waypoint=>teleport::begin(s,p,Destination::Waypoint),
+        Action::ToCompanion=>teleport::begin(s,p,Destination::Companion),
         Action::Forward=>teleport::begin(s,p,Destination::Forward),
         Action::SavePosition(slot)=>teleport::save(s,p,slot),
         Action::ReturnPosition(slot)=>teleport::begin(s,p,Destination::Return(slot)),
@@ -958,7 +961,7 @@ mod tests{
             assert!(action.experimental());
             assert!(!action.allowed(off));
         }
-        for action in [Action::Health,Action::Waypoint,Action::GrantCash(100),Action::RepairVehicle,
+        for action in [Action::Health,Action::Waypoint,Action::ToCompanion,Action::GrantCash(100),Action::RepairVehicle,
             Action::MaxOwnedAmmo,Action::InspectStats,Action::ToggleAssist(assist::Mode::Ammo)]{
             assert!(!action.experimental());
             assert!(action.allowed(off));
