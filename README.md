@@ -22,10 +22,11 @@ The original Cargo output remains in `target/x86_64-pc-windows-msvc/release/`.
 Copy the root `dxgi.dll` beside the actual
 DXGI-loading game/host executable. Back up any existing local DXGI proxy;
 do not overwrite another mod. No loader, assets or RVA JSON is required.
-The optional vc-menu-vi.ini controls experimental features; the standard menu works without it.
+Copy `vc-menu-vi.ini` beside `dxgi.dll` to customize startup, input and experiments.
+The standard menu works without it; a default INI is created if missing.
 The proxy forwards the 19 known DXGI exports to the system DLL. It does not
 chain other proxies. Delete the local DLL after closing the game to uninstall.
-Set environment variable `VC_MENU_VI=0` before launch to use forwarding only.
+Set `[menu]` / `enabled = false` in `vc-menu-vi.ini` before launch to use forwarding only.
 
 Insert opens/closes the menu; Up/Down navigates, Enter or a mouse click
 selects, Left/Right edits a capacity draft in steps of five, Enter applies it.
@@ -42,7 +43,7 @@ when the actual host window is foreground and the menu is open (Insert also open
 Unrelated keys, modifier shortcuts, injected input and other applications pass through.
 Captured presses and releases are paired; changing foreground windows drops capture.
 If hook installation fails, the previous polling mode remains available. To disable
-capture, set `VC_MENU_VI_CAPTURE_KEYS=0` before launching the host. This only filters
+capture, set `[menu]` / `capture_keys = false` in `vc-menu-vi.ini` before launching the host. This only filters
 normal Windows keyboard input; raw input, DirectInput, controller input and emulator
 specific paths may still require separate testing. Windows may silently remove a timed-out
 low-level hook; restart with capture disabled if keyboard navigation stops.
@@ -51,9 +52,13 @@ display, controller support and DPI scaling are not implemented.
 
 ## Optional configuration
 
-`vc-menu-vi.ini` is loaded once on the first opening of the menu, from the directory of the actual DXGI-loading host executable (the same directory as the local proxy DLL). If missing, an all-off template is created without overwriting an existing file. The build artifact also contains the template. The normal menu never needs the INI. All experimental pages and actions are disabled by default, including the Experiments root category. Edit the file with the host closed and restart to apply changes.
+`vc-menu-vi.ini` is loaded once after the first successful DXGI factory call, before the trainer UI or keyboard hook starts. It is located beside the actual loaded `dxgi.dll`, regardless of the working directory. If missing, a default template is created without overwriting an existing file. The build artifact also contains the template. The normal menu works without a pre-existing INI. All experimental pages and actions are disabled by default, including the Experiments root category. Edit the file with the host closed and restart to apply changes.
 
 ```ini
+[menu]
+enabled = true
+capture_keys = true
+
 [experiments]
 fitness_saved = false
 fitness_native = false
@@ -65,7 +70,9 @@ vehicle_spawn = false
 diagnostics = false
 ```
 
-Set only the needed flags to `true`. `fitness_saved` controls the saved level editor; `fitness_native` controls the native capture/replay page (including the saved-level readback used by that test). `focus`, `forward_teleport`, `infinite_clip` `weapon_acquisition` and `vehicle_spawn` each enable their own test. `diagnostics` exposes the export-only menu if no other tests are enabled; enabled test pages always retain diagnostic export. No setting starts an action automatically. Values must be `true` or `false`, missing keys are off, and unknown/duplicate keys, malformed or unreadable files disable all experiments. A warning is shown on the root menu; the original config is preserved. No reload while the game is running. The old inventory environment-variable opt-in is replaced by `weapon_acquisition = true`.
+`enabled = false` keeps System32 DXGI forwarding but skips trainer initialization, including the UI, keyboard hook and native discovery. `capture_keys = false` keeps the menu available through polling; navigation keys are not intercepted. Both settings default to `true` when absent, including in older INI files containing only `[experiments]`. All runtime switches are configured in the INI rather than environment variables.
+
+Set only the needed experiment flags to `true`. `fitness_saved` controls the saved level editor; `fitness_native` controls the native capture/replay page (including the saved-level readback used by that test). `focus`, `forward_teleport`, `infinite_clip` `weapon_acquisition` and `vehicle_spawn` each enable their own test. `diagnostics` exposes the export-only menu if no other tests are enabled; enabled test pages always retain diagnostic export. No setting starts an action automatically. Values must be `true` or `false`; missing keys use their defaults (menu and capture on, experiments off). Unknown/duplicate keys, malformed or unreadable files reject the entire configuration: the regular menu remains available in polling mode and all experiments are disabled. A warning is shown on the root menu; the original config is preserved. No reload while the game is running.
 
 ## Initial scope
 
@@ -130,7 +137,7 @@ src/trainer.rs    small typed action set
 src/assist.rs     opt-in, bounded native resource maintenance
 src/equipment.rs  checked, deduplicated ammo refill for owned catalog firearms
 src/acquisition.rs opt-in known-build single-firearm inventory transaction test
-src/config.rs      optional immutable experiment settings, default off
+src/config.rs      immutable INI startup/input settings and opt-in experiments
 src/stats.rs      active-character rank and save-stat readback
 src/cash.rs       isolated Scarlett reward transaction backend
 src/teleport.rs   bounded native streaming job, per-protagonist location slots
@@ -261,4 +268,4 @@ Player and Vehicle access / protection display ON/OFF for the corresponding samp
 
 ### Keyboard capture implementation
 
-The process-lifetime proxy starts a dedicated low-level hook message-pump thread, following the [Microsoft LowLevelKeyboardProc contract](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc). It filters only the seven fixed menu virtual keys for the exact eligible foreground host HWND, never records text or other key events, stores only bounded transient held/edge bits, and never invokes game natives, disk I/O or menu drawing from the callback. A press that began outside capture is not taken over while held; a captured release in the same foreground context remains paired even if the menu has since closed. Modifier combinations and injected events are passed through on initial down. The UI expires pending edges on foreground change and retains single-press confirmation. The hook is removed on normal message-thread shutdown. The default is capture enabled; `VC_MENU_VI_CAPTURE_KEYS=0` restores old polling. This is not a game-wide input lock and is not yet verified in VIctory or other emulator input backends. No new game natives, RVAs or dependencies.
+The process-lifetime proxy starts a dedicated low-level hook message-pump thread, following the [Microsoft LowLevelKeyboardProc contract](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc). It filters only the seven fixed menu virtual keys for the exact eligible foreground host HWND, never records text or other key events, stores only bounded transient held/edge bits, and never invokes game natives, disk I/O or menu drawing from the callback. A press that began outside capture is not taken over while held; a captured release in the same foreground context remains paired even if the menu has since closed. Modifier combinations and injected events are passed through on initial down. The UI expires pending edges on foreground change and retains single-press confirmation. The hook is removed on normal message-thread shutdown. The default is capture enabled; `[menu]` / `capture_keys = false` restores old polling. This is not a game-wide input lock and is not yet verified in VIctory or other emulator input backends. No new game natives, RVAs or dependencies.

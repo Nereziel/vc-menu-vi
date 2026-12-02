@@ -116,7 +116,7 @@ unsafe extern "system" fn keyboard_proc(code:i32,w:WPARAM,l:LPARAM)->LRESULT{
 pub(crate) struct KeyboardCapture{thread:u32}
 impl KeyboardCapture{
     pub(crate) fn start(module:usize)->Option<Self>{
-        if std::env::var("VC_MENU_VI_CAPTURE_KEYS").as_deref()==Ok("0"){return None;}
+        if !crate::config::get().capture_keys{return None;}
         let (tx,rx)=mpsc::sync_channel(1);
         std::thread::Builder::new().name("vc-menu-keyboard".into()).spawn(move||{
             let mut msg=MSG::default();

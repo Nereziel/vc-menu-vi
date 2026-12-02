@@ -105,7 +105,7 @@ pub extern "system" fn DllMain(module:*mut c_void,reason:u32,_reserved:*mut c_vo
 
 fn start_menu() {
     START.call_once(|| {
-        if std::env::var("VC_MENU_VI").ok().as_deref()==Some("0") { return; }
+        if !crate::config::init(MODULE.load(Ordering::Acquire)).enabled { return; }
         let mut module=std::ptr::null_mut();
         // Pin before spawning a long-lived UI thread or installing detours.
         if unsafe { GetModuleHandleExW(0x4|0x1,start_menu as *const () as *const u16,&mut module) }==0 {

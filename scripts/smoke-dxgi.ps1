@@ -1,7 +1,6 @@
 param([Parameter(Mandatory=$true)][string]$Dll)
 $ErrorActionPreference = 'Stop'
-$env:VC_MENU_VI = '0'
-$path = (Resolve-Path $Dll).Path
+$source = (Resolve-Path $Dll).Path
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -12,6 +11,8 @@ public static class DxgiSmoke {
     public static extern IntPtr GetProcAddress(IntPtr module, string name);
     [DllImport("kernel32.dll")]
     public static extern bool FreeLibrary(IntPtr module);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern IntPtr GetModuleHandleW(string path);
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     public delegate int Factory(ref Guid iid, out IntPtr factory);
     public static void CheckFactory(IntPtr address) {
@@ -25,26 +26,38 @@ public static class DxgiSmoke {
     }
 }
 '@
-$module = [DxgiSmoke]::LoadLibraryW($path)
-if ($module -eq [IntPtr]::Zero) {
-    throw "LoadLibraryW failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
-}
+$temp = Join-Path ([System.IO.Path]::GetTempPath()) ('vc-menu-vi-smoke-' + [Guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $temp)
 try {
-    $exports = @(
-        'CreateDXGIFactory', 'CreateDXGIFactory1', 'CreateDXGIFactory2',
-        'ApplyCompatResolutionQuirking', 'CompatString', 'CompatValue',
-        'DXGID3D10CreateDevice', 'DXGID3D10CreateLayeredDevice', 'DXGID3D10GetLayeredDeviceSize',
-        'DXGID3D10RegisterLayers', 'DXGIDeclareAdapterRemovalSupport', 'DXGIDumpJournal',
-        'DXGIGetDebugInterface1', 'DXGIReportAdapterConfiguration', 'PIXBeginCapture',
-        'PIXEndCapture', 'PIXGetCaptureState', 'SetAppCompatStringPointer', 'UpdateHMDEmulationStatus'
-    )
-    foreach ($symbol in $exports) {
-        if ([DxgiSmoke]::GetProcAddress($module, $symbol) -eq [IntPtr]::Zero) {
-            throw "Missing export: $symbol"
-        }
+    $path = Join-Path $temp 'dxgi.dll'
+    Copy-Item -LiteralPath $source -Destination $path
+    Set-Content -LiteralPath (Join-Path $temp 'vc-menu-vi.ini') -Encoding ascii -Value @('[menu]', 'enabled = false', 'capture_keys = false')
+    $module = [DxgiSmoke]::LoadLibraryW($path)
+    if ($module -eq [IntPtr]::Zero) {
+        throw "LoadLibraryW failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
     }
-    [DxgiSmoke]::CheckFactory([DxgiSmoke]::GetProcAddress($module, 'CreateDXGIFactory1'))
-    Write-Host "All 19 exports found; System32 factory forwarding succeeded."
+    try {
+        $exports = @(
+            'CreateDXGIFactory', 'CreateDXGIFactory1', 'CreateDXGIFactory2',
+            'ApplyCompatResolutionQuirking', 'CompatString', 'CompatValue',
+            'DXGID3D10CreateDevice', 'DXGID3D10CreateLayeredDevice', 'DXGID3D10GetLayeredDeviceSize',
+            'DXGID3D10RegisterLayers', 'DXGIDeclareAdapterRemovalSupport', 'DXGIDumpJournal',
+            'DXGIGetDebugInterface1', 'DXGIReportAdapterConfiguration', 'PIXBeginCapture',
+            'PIXEndCapture', 'PIXGetCaptureState', 'SetAppCompatStringPointer', 'UpdateHMDEmulationStatus'
+        )
+        foreach ($symbol in $exports) {
+            if ([DxgiSmoke]::GetProcAddress($module, $symbol) -eq [IntPtr]::Zero) {
+                throw "Missing export: $symbol"
+            }
+        }
+        [DxgiSmoke]::CheckFactory([DxgiSmoke]::GetProcAddress($module, 'CreateDXGIFactory1'))
+    } finally {
+        if (-not [DxgiSmoke]::FreeLibrary($module)) { throw 'FreeLibrary failed' }
+    }
+    if ([DxgiSmoke]::GetModuleHandleW($path) -ne [IntPtr]::Zero) {
+        throw 'Forwarding-only INI did not prevent the proxy from being pinned.'
+    }
+    Write-Host "All 19 exports found; System32 factory forwarding succeeded; trainer disabled via INI."
 } finally {
-    [void][DxgiSmoke]::FreeLibrary($module)
+    Remove-Item -LiteralPath $temp -Recurse -Force
 }

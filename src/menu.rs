@@ -127,7 +127,7 @@ fn items(p:Page)->&'static [Item] {
     if !page_allowed(p,cfg){return HIDDEN_PAGE;}
     match p {
         // Experiments is the last root item. With default settings even its
-        // category is absent. The settings cannot change after first open.
+        // category is absent. The settings cannot change after startup.
         Page::Home=>if cfg.any(){HOME}else{&HOME[..HOME.len()-1]},
         Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
         Page::Player=>PLAYER,Page::HealthEditor=>HEALTH_EDITOR,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
@@ -750,7 +750,7 @@ pub(crate) fn run(module:usize) {
             if edges[0] {
                 open=!open;
                 {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.replay_arm=None;n.acquire_arm=None;n.spawn_arm=None;}
-                if open { config::init(); native::request_init(); }
+                if open { native::request_init(); }
             }
             if open {
                 let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
@@ -866,7 +866,7 @@ mod config_menu_tests{
         assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,spawn)).count(),3);
         assert!(page_allowed(Page::SpawnTest,spawn));
         assert!(!page_allowed(Page::ClipTest,spawn));
-        let all=config::Settings{fitness_saved:true,fitness_native:true,focus:true,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,vehicle_spawn:true,diagnostics:true};
+        let all=config::Settings{fitness_saved:true,fitness_native:true,focus:true,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,vehicle_spawn:true,diagnostics:true,..off};
         assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,all)).count(),9);
     }
 }
