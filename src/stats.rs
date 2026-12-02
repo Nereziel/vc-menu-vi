@@ -23,11 +23,30 @@ pub(crate) const NAMES:[&str;4]=["Health capacity","Stamina capacity","Melee sta
 
 #[repr(C,align(16))]
 struct StatId { kind:u32,item:u32,scope:u32,index:i32 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct CapacityBaseline {
+    pub live:[u8;2],
+    pub saved:[u8;2],
+}
+impl CapacityBaseline {
+    pub(crate) fn highest(self)->u8{
+        self.live.into_iter().chain(self.saved).max().unwrap_or(0)
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct RankEdit {pub value:u8,pub expected:CapacityBaseline}
+pub(crate) type RankEdits=[Option<RankEdit>;4];
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct Snapshot {
     pub player:Player,
     pub ranks:[[u8;2];4],
+    pub saved_ranks:[Option<[u8;2]>;4],
     pub observed:Instant,
+}
+impl Snapshot {
+    pub(crate) fn baseline(self,i:usize)->Option<CapacityBaseline>{
+        Some(CapacityBaseline{live:*self.ranks.get(i)?,saved:self.saved_ranks.get(i).copied().flatten()?})
+    }
 }
 static SNAPSHOT:Mutex<Option<Snapshot>>=Mutex::new(None);
 
@@ -53,84 +72,123 @@ fn saved(s:&Session<'_>,id:&StatId)->Result<i32,&'static str> {
         && value!=i32::MIN { Ok(value) }
     else { Err("Save-stat value unavailable.") }
 }
+fn saved_pair(s:&Session<'_>,owner:u32,i:usize)->Result<[u8;2],&'static str>{
+    let mut values=[0;2];
+    for (j,kind) in KINDS.into_iter().enumerate(){
+        let id=StatId{kind,item:ITEMS[i],scope:owner,index:-1};
+        let v=saved(s,&id)?;
+        if !(0..=100).contains(&v){return Err("Saved capacity outside 0-100.");}
+        values[j]=v as u8;
+    }
+    Ok(values)
+}
+fn baseline(s:&Session<'_>,p:Player,owner:u32,i:usize)->Result<CapacityBaseline,&'static str>{
+    s.check_player(p)?;
+    let result=CapacityBaseline{live:pair(s,p,i)?,saved:saved_pair(s,owner,i)?};
+    s.check_player(p)?;
+    Ok(result)
+}
 fn collect(s:&Session<'_>,p:Player)->Result<Snapshot,&'static str> {
     s.preflight(READ)?;
+    let owner=scope(p)?;
     let mut ranks=[[0;2];4];
-    for (i,pair_out) in ranks.iter_mut().enumerate() { *pair_out=pair(s,p,i)?; }
+    let mut saved_ranks=[None;4];
+    for (i,pair_out) in ranks.iter_mut().enumerate(){
+        s.check_player(p)?;
+        *pair_out=pair(s,p,i)?;
+        // An unavailable saved pair must never become an editable zero.
+        saved_ranks[i]=saved_pair(s,owner,i).ok();
+    }
     s.check_player(p)?;
-    Ok(Snapshot {player:p,ranks,observed:Instant::now()})
+    Ok(Snapshot {player:p,ranks,saved_ranks,observed:Instant::now()})
+}
+fn invalidate(){
+    *SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner())=None;
 }
 pub(crate) fn refresh(s:&Session<'_>,p:Player)->Result<&'static str,&'static str> {
-    *SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner())=None;
+    invalidate();
     let data=collect(s,p)?;
     *SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner())=Some(data);
-    Ok("Capacity ranks read.")
+    if data.saved_ranks.iter().any(Option::is_none){
+        Ok("Live ranks read; unreadable saved pairs cannot be edited.")
+    }else{
+        Ok("Live and saved capacity pairs sampled.")
+    }
 }
-
-pub(crate) fn set_rank(s:&Session<'_>,p:Player,i:u8,value:u8,expected:[u8;2])
-    ->Result<&'static str,&'static str>
-{
-    let i=i as usize;
-    if i>=ITEMS.len() || value>100 {return Err("Invalid capacity edit.");}
-    let mut edits=[None;4];edits[i]=Some((value,expected));
-    apply_ranks(s,p,edits)
+pub(crate) const RANK_STEPS:[u8;3]=[1,5,10];
+pub(crate) fn adjust_rank(value:u8,step:u8,direction:i32)->u8{
+    (i32::from(value)+i32::from(step)*direction.signum()).clamp(0,100) as u8
 }
-fn boosted(pair:[u8;2],max:bool)->u8 {
-    if max{100}else{pair[0].max(pair[1]).saturating_add(10).min(100)}
+fn boosted(base:CapacityBaseline,max:bool)->u8 {
+    if max{100}else{base.highest().saturating_add(10).min(100)}
 }
 pub(crate) fn boost_all(s:&Session<'_>,p:Player,max:bool)->Result<&'static str,&'static str>{
     s.preflight(WRITE)?;
+    invalidate();
     let data=collect(s,p)?;
-    apply_ranks(s,p,std::array::from_fn(|i|Some((boosted(data.ranks[i],max),data.ranks[i]))))
+    let mut edits=[None;4];
+    for (i,edit) in edits.iter_mut().enumerate(){
+        let expected=data.baseline(i).ok_or("Bulk boost needs all four readable saved capacity pairs.")?;
+        *edit=Some(RankEdit{value:boosted(expected,max),expected});
+    }
+    apply_ranks(s,p,edits)
 }
-fn apply_ranks(s:&Session<'_>,p:Player,edits:[Option<(u8,[u8;2])>;4])
+pub(crate) fn apply_drafts(s:&Session<'_>,p:Player,edits:RankEdits)->Result<&'static str,&'static str>{
+    let data=snapshot(p).ok_or("Capacity sample expired; refresh statistics.")?;
+    if edits.iter().all(Option::is_none){return Err("No capacity drafts selected.");}
+    for (i,edit) in edits.iter().copied().enumerate(){
+        if let Some(edit)=edit{
+            if data.baseline(i)!=Some(edit.expected){return Err("Capacity sample changed; refresh statistics.");}
+        }
+    }
+    apply_ranks(s,p,edits)
+}
+fn apply_ranks(s:&Session<'_>,p:Player,edits:RankEdits)
     ->Result<&'static str,&'static str>
 {
     s.preflight(WRITE)?;
     s.check_player(p)?;
     let owner=scope(p)?;
     if edits.iter().all(Option::is_none){return Err("No capacity selected.");}
-    // Check ALL selected runtime pairs and both persistent fields before the
-    // first write, including the bulk actions. Never invent missing fields.
+    invalidate();
+    // Check ALL selected live and saved pairs before the first write.
     for (i,e) in edits.iter().copied().enumerate(){
-        let Some((value,expected))=e else{continue;};
-        if value>100 || expected.iter().any(|&v|v>100){return Err("Invalid capacity value.");}
-        if pair(s,p,i)?!=expected{return Err("Rank changed since selection; refresh statistics.");}
-        for kind in KINDS{
-            let id=StatId{kind,item:ITEMS[i],scope:owner,index:-1};
-            if !(0..=100).contains(&saved(s,&id)?){return Err("Save-stat capacity outside 0-100.");}
-        }
+        let Some(RankEdit{value,expected})=e else{continue;};
+        if value>100||expected.highest()>100{return Err("Invalid capacity value.");}
+        if baseline(s,p,owner,i)?!=expected{return Err("Live or saved capacity changed; refresh statistics.");}
     }
-    *SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner())=None;
     for (i,e) in edits.iter().copied().enumerate(){
-        let Some((value,expected))=e else{continue;};
-        s.check_player(p)?;
-        if pair(s,p,i)?!=expected{return Err("Capacity changed; earlier writes may have applied.");}
-        for slot in [i as u32,i as u32+30]{
+        let Some(RankEdit{value,expected})=e else{continue;};
+        if baseline(s,p,owner,i)?!=expected{return Err("Capacity changed; earlier writes may have applied.");}
+        for (j,slot) in [i as u32,i as u32+30].into_iter().enumerate(){
             s.check_player(p)?;
-            if rank(s,p,slot)?!=value {
+            let before=rank(s,p,slot)?;
+            // A preceding native may synchronize both members of the pair.
+            // Accept an already-applied desired value; reject a third value.
+            if before!=expected.live[j]&&before!=value{return Err("Live rank changed; earlier writes may have applied.");}
+            if before!=value{
                 s.call(RANK_SET,&[p.character as u64,slot as u64,u64::from(value)],0)?;
                 if rank(s,p,slot)?!=value{return Err("Rank readback mismatch; earlier writes may have applied.");}
             }
         }
-        for kind in KINDS{
+        for (j,kind) in KINDS.into_iter().enumerate(){
             s.check_player(p)?;
             let id=StatId{kind,item:ITEMS[i],scope:owner,index:-1};
             let before=saved(s,&id)?;
-            if !(0..=100).contains(&before){return Err("Save-stat changed; earlier writes may have applied.");}
-            if before!=i32::from(value) && (!s.flag(SAVE_SET,&[&id as *const StatId as u64,u64::from(value)])?
-                || saved(s,&id)?!=i32::from(value)){
+            if before!=i32::from(expected.saved[j])&&before!=i32::from(value){
+                return Err("Saved capacity changed; earlier writes may have applied.");
+            }
+            if before!=i32::from(value)&&(!s.flag(SAVE_SET,&[&id as *const StatId as u64,u64::from(value)])?
+                ||saved(s,&id)?!=i32::from(value)){
                 return Err("Save-stat write/readback failed; earlier writes may have applied.");
             }
         }
     }
     let data=collect(s,p)?;
     for (i,e) in edits.iter().copied().enumerate(){
-        if let Some((value,_))=e{
-            if data.ranks[i]!=[value,value]{return Err("Final capacity readback mismatch.");}
-            for kind in KINDS{
-                let id=StatId{kind,item:ITEMS[i],scope:owner,index:-1};
-                if saved(s,&id)?!=i32::from(value){return Err("Final saved capacity readback mismatch.");}
+        if let Some(RankEdit{value,..})=e{
+            if data.baseline(i)!=Some(CapacityBaseline{live:[value;2],saved:[value;2]}){
+                return Err("Final live/saved capacity readback mismatch.");
             }
         }
     }
@@ -244,11 +302,29 @@ fn apply_fitness(s:&Session<'_>,p:Player,edits:[Option<(u8,u8)>;3])
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn capacity_boost_never_reduces_the_higher_pair(){
-        assert_eq!(boosted([15,40],false),50);
-        assert_eq!(boosted([98,90],false),100);
-        assert_eq!(boosted([100,0],false),100);
-        assert_eq!(boosted([0,5],true),100);
+    #[test] fn capacity_boost_never_reduces_live_or_saved_values(){
+        let base=|live,saved|CapacityBaseline{live,saved};
+        assert_eq!(boosted(base([15,40],[5,30]),false),50);
+        assert_eq!(boosted(base([15,40],[70,60]),false),80);
+        assert_eq!(boosted(base([98,90],[20,10]),false),100);
+        assert_eq!(boosted(base([100,0],[0,0]),false),100);
+        assert_eq!(boosted(base([0,5],[0,0]),true),100);
+    }
+    #[test] fn capacity_editor_steps_and_bounds(){
+        assert_eq!(adjust_rank(40,1,1),41);
+        assert_eq!(adjust_rank(40,5,-1),35);
+        assert_eq!(adjust_rank(95,10,1),100);
+        assert_eq!(adjust_rank(2,5,-1),0);
+    }
+    #[test] fn unreadable_saved_pair_has_no_edit_baseline(){
+        let data=Snapshot{
+            player:Player{ped:crate::native::Guid([1,2]),index:0,character:0x2FE5AF54},
+            ranks:[[20,30];4],saved_ranks:[Some([40,50]),None,Some([0,0]),Some([100,100])],
+            observed:Instant::now(),
+        };
+        assert_eq!(data.baseline(0),Some(CapacityBaseline{live:[20,30],saved:[40,50]}));
+        assert_eq!(data.baseline(1),None);
+        assert_eq!(data.baseline(4),None);
     }
     #[test] fn fitness_ranges_are_independent(){
         assert_eq!(LEVEL_MAX,[4,3,3]);
