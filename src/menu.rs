@@ -1,4 +1,4 @@
-//! Compact, categorized, in-process Win32 UI. Insert opens and closes it.
+//! Compact, categorized, in-process Win32 UI. Insert is the default toggle key.
 use crate::{acquisition,assist,cash,config,equipment,experiments,input,native,spawn,stats,teleport,trainer::{self,Action,Weather},vehicle_catalog};
 use std::sync::{Mutex,OnceLock};
 use std::time::{Duration,Instant};
@@ -381,7 +381,7 @@ impl Nav {
                             self.spawn_arm=None;native::submit(Action::TestSpawnVehicle(i,distance));
                         }else{
                             self.spawn_arm=Some((i,distance,Instant::now()));
-                            native::status("Spawn selected road vehicle? Enter again within 5s. Risk of crash.");
+                            native::status("Spawn selected road vehicle? Confirm again within 5s. Risk of crash.");
                         }
                     }
                 }else{self.spawn_arm=None;}
@@ -395,7 +395,7 @@ impl Nav {
                             native::submit(Action::TestAcquireWeapon(i));
                         }else{
                             self.acquire_arm=Some((i,Instant::now()));
-                            native::status(format!("Acquire {}? Enter again within 5s. Risk of crash/save changes.",equipment::weapon_name(i)));
+                            native::status(format!("Acquire {}? Confirm again within 5s. Risk of crash/save changes.",equipment::weapon_name(i)));
                         }
                     }
                 }else{self.acquire_arm=None;self.spawn_arm=None;}
@@ -428,7 +428,7 @@ impl Nav {
                             native::submit(Action::ReplayFitness(id));
                         }else{
                             self.replay_arm=Some((id,Instant::now()));
-                            native::status(format!("Test {label}? Enter again within 5s. Effects unknown."));
+                            native::status(format!("Test {label}? Confirm again within 5s. Effects unknown."));
                         }
                     }
                 }
@@ -656,7 +656,9 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
                 let bottom=FIRST+ROW*items(n.page).len() as i32;
                 paint_rect(dc,RECT {left:8,top:bottom+6,right:WIDTH-8,bottom:bottom+7},rgb(75,85,98));
                 wrapped(dc,14,bottom+12,&native::message());
-                text(dc,14,HEIGHT-20,"Insert: close  |  Up/Down  |  Left/Right  |  Enter  |  Back",rgb(151,187,209));
+                let [toggle,up,down,left,right,confirm,back]=config::get().keys.map(config::key_label);
+                let help=format!("{toggle} Close | {up}/{down} | {left}/{right} | {confirm} OK | {back} Back");
+                text(dc,14,HEIGHT-20,&help,rgb(151,187,209));
                 if !previous.is_null() { unsafe { SelectObject(dc,previous); } }
             }
             unsafe { EndPaint(hwnd,&ps); }
@@ -675,25 +677,34 @@ fn foreground_game(menu:HWND)->Option<(HWND,RECT)> {
     if unsafe { GetWindowRect(hwnd,&mut r) }==0 || r.right-r.left<WIDTH || r.bottom-r.top<200 { return None; }
     Some((hwnd,r))
 }
-// Repeat navigation only, never confirmation, Backspace or Insert.
-const REPEAT_DELAY:Duration=Duration::from_millis(350);
-const REPEAT_INTERVAL:Duration=Duration::from_millis(75);
+// Repeat directional navigation only, never confirmation, back or toggle.
+#[derive(Clone,Copy)]
+struct RepeatSettings{enabled:bool,delay:Duration,interval:Duration}
+impl From<config::Settings> for RepeatSettings{
+    fn from(cfg:config::Settings)->Self{
+        Self{enabled:cfg.repeat_navigation,delay:Duration::from_millis(u64::from(cfg.repeat_delay_ms)),
+            interval:Duration::from_millis(u64::from(cfg.repeat_interval_ms))}
+    }
+}
 #[derive(Default)]
 struct KeyRepeat { next:Option<Instant> }
 impl KeyRepeat{
-    fn update(&mut self,now:Instant,held:bool,pressed:bool,enabled:bool)->bool{
-        if !enabled{self.next=None;return false;}
-        // The hook can deliver a complete quick tap between UI ticks.
-        if pressed{self.next=held.then_some(now+REPEAT_DELAY);return true;}
-        if !held{self.next=None;return false;}
+    fn update(&mut self,now:Instant,held:bool,pressed:bool,active:bool,settings:RepeatSettings)->bool{
+        if !active{self.next=None;return false;}
+        // A quick tap can arrive complete between ticks. Disabled repeat
+        // still permits one navigation step for each fresh press.
+        if pressed{self.next=(held&&settings.enabled).then_some(now+settings.delay);return true;}
+        if !held||!settings.enabled{self.next=None;return false;}
         if self.next.is_some_and(|next|now>=next){
-            self.next=Some(now+REPEAT_INTERVAL);
+            self.next=Some(now+settings.interval);
             return true;
         }
         false
     }
 }
 pub(crate) fn run(module:usize) {
+    let cfg=config::get();
+    let repeat_settings=RepeatSettings::from(cfg);
     let class=wide("VCMenuVI.Trainer");
     let title=wide("VC Menu VI");
     let wc=WNDCLASSW {
@@ -712,6 +723,7 @@ pub(crate) fn run(module:usize) {
     let mut down=[false;7];
     let mut repeat:[KeyRepeat;4]=std::array::from_fn(|_|KeyRepeat::default());
     let mut was_active=false;
+    let mut previous_host=None;
     let mut open=false;
     let mut shown=false;
     let mut location=None;
@@ -725,16 +737,20 @@ pub(crate) fn run(module:usize) {
         let foreground=foreground_game(hwnd);
         let host=foreground.map(|(window,_)|window);
         let mut edges=[false;7];
+        let same_host=host.is_some()&&host==previous_host;
+        let mut poll_modified=false;
         if let Some(capture)=capture.as_ref().filter(|c|c.available()){
             capture.context(host,open);
             (edges,down)=capture.take();
             using_capture=true;
         }else{
             // Preserve the old polling path if hook installation failed or
-            // capture was explicitly disabled before launch.
-            for (i,k) in input::KEYS.into_iter().enumerate(){
+            // capture was explicitly disabled before launch. Rebase the held
+            // states on focus changes or modifiers; no shortcut activation.
+            poll_modified=input::modified();
+            for (i,k) in cfg.keys.into_iter().enumerate(){
                 let held=(unsafe{GetAsyncKeyState(i32::from(k))} as u16&0x8000)!=0;
-                edges[i]=!using_capture&&held&&!down[i];
+                edges[i]=same_host&&!poll_modified&&!using_capture&&held&&!down[i];
                 down[i]=held;
             }
             using_capture=false;
@@ -744,7 +760,7 @@ pub(crate) fn run(module:usize) {
         // A held arrow from outside the menu must be released before it
         // can navigate. No accumulated repeats after a stalled UI tick.
         for (i,key) in repeat.iter_mut().enumerate(){
-            edges[i+1]=key.update(now,down[i+1],edges[i+1],active&&was_active&&!edges[0]&&!edges[5]&&!edges[6]);
+            edges[i+1]=key.update(now,down[i+1],edges[i+1],active&&was_active&&same_host&&!poll_modified&&!edges[0]&&!edges[5]&&!edges[6],repeat_settings);
         }
         if foreground.is_some() {
             if edges[0] {
@@ -758,7 +774,7 @@ pub(crate) fn run(module:usize) {
                 // Process one intent per tick: Back and confirm take priority.
                 if edges[0] {
                     // Opening the menu must not also execute a selected action.
-                } else if !was_active {
+                } else if !was_active||!same_host {
                     // Ignore an action edge arriving on the focus transition.
                 } else if edges[6] { if n.page==Page::Home {open=false;} else {n.back();} }
                 else if edges[5] { n.activate(); }
@@ -769,6 +785,7 @@ pub(crate) fn run(module:usize) {
             }
         }
         was_active=foreground.is_some()&&open;
+        previous_host=host;
         if let Some(capture)=capture.as_ref(){capture.context(host,open);}
         // Lease read-only native sampling only while the matching page is
         // visible. The script thread expires interest if the UI stalls.
@@ -801,18 +818,34 @@ mod config_menu_tests{
     #[test] fn arrow_repeat_is_delayed_bounded_and_requires_new_press(){
         let mut key=KeyRepeat::default();
         let start=Instant::now();
-        assert!(key.update(start,false,true,true));
-        assert!(!key.update(start,true,false,true));
-        assert!(key.update(start,true,true,true));
-        assert!(!key.update(start+Duration::from_millis(349),true,false,true));
-        assert!(key.update(start+REPEAT_DELAY,true,false,true));
-        assert!(!key.update(start+REPEAT_DELAY,true,false,true));
-        assert!(key.update(start+Duration::from_secs(2),true,false,true));
-        assert!(!key.update(start+Duration::from_secs(2),true,false,true));
-        assert!(!key.update(start+Duration::from_secs(3),true,false,false));
-        assert!(!key.update(start+Duration::from_secs(4),true,false,true));
-        assert!(!key.update(start+Duration::from_secs(5),false,false,true));
-        assert!(key.update(start+Duration::from_secs(6),true,true,true));
+        let settings=RepeatSettings::from(config::Settings::default());
+        assert!(key.update(start,false,true,true,settings));
+        assert!(!key.update(start,true,false,true,settings));
+        assert!(key.update(start,true,true,true,settings));
+        assert!(!key.update(start+Duration::from_millis(349),true,false,true,settings));
+        assert!(key.update(start+settings.delay,true,false,true,settings));
+        assert!(!key.update(start+settings.delay,true,false,true,settings));
+        assert!(key.update(start+Duration::from_secs(2),true,false,true,settings));
+        assert!(!key.update(start+Duration::from_secs(2),true,false,true,settings));
+        assert!(!key.update(start+Duration::from_secs(3),true,false,false,settings));
+        assert!(!key.update(start+Duration::from_secs(4),true,false,true,settings));
+        assert!(!key.update(start+Duration::from_secs(5),false,false,true,settings));
+        assert!(key.update(start+Duration::from_secs(6),true,true,true,settings));
+    }
+    #[test] fn custom_repeat_timing_and_single_step_mode(){
+        let mut key=KeyRepeat::default();
+        let start=Instant::now();
+        let ms=Duration::from_millis;
+        let settings=RepeatSettings::from(config::Settings{repeat_delay_ms:500,repeat_interval_ms:120,..config::Settings::default()});
+        assert!(key.update(start,true,true,true,settings));
+        assert!(!key.update(start+ms(499),true,false,true,settings));
+        assert!(key.update(start+ms(500),true,false,true,settings));
+        assert!(!key.update(start+ms(619),true,false,true,settings));
+        assert!(key.update(start+ms(620),true,false,true,settings));
+        let off=RepeatSettings{enabled:false,..settings};
+        assert!(key.update(start+ms(800),true,true,true,off));
+        assert!(!key.update(start+ms(2000),true,false,true,off));
+        assert!(key.update(start+ms(2100),false,true,true,off));
     }
     #[test] fn back_restores_submenu_entry_at_every_depth(){
         for (parent,rows) in [

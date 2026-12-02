@@ -1,15 +1,47 @@
 //! Immutable startup settings; experimental actions remain opt-in. No game addresses.
 use std::{ffi::OsString,fs,io::{self,Read,Write},os::windows::ffi::OsStringExt,path::{Path,PathBuf},sync::OnceLock};
-use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows_sys::Win32::{System::LibraryLoader::GetModuleFileNameW,UI::Input::KeyboardAndMouse::*};
 
 pub(crate) const FILE_NAME:&str="vc-menu-vi.ini";
 const DEFAULT_FILE:&str=include_str!("../vc-menu-vi.ini");
 const LIMIT:u64=8192;
+// Order is the UI intent order, shared by the hook and polling fallback.
+pub(crate) const DEFAULT_KEYS:[u16;7]=[VK_INSERT,VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,VK_RETURN,VK_BACK];
+const KEY_FIELDS:[&str;7]=["toggle","up","down","left","right","confirm","back"];
+// Only explicit non-text/navigation keys; no modifiers, mouse buttons or
+// arbitrary numeric virtual-key values. Display names fit the menu footer.
+const KEY_NAMES:&[(u16,&str,&str)]=&[
+    (VK_INSERT,"Insert","Ins"),(VK_DELETE,"Delete","Del"),
+    (VK_HOME,"Home","Home"),(VK_END,"End","End"),
+    (VK_PRIOR,"PageUp","PgUp"),(VK_NEXT,"PageDown","PgDn"),
+    (VK_UP,"Up","Up"),(VK_DOWN,"Down","Down"),
+    (VK_LEFT,"Left","Left"),(VK_RIGHT,"Right","Right"),
+    (VK_RETURN,"Enter","Enter"),(VK_BACK,"Backspace","Bksp"),(VK_ESCAPE,"Escape","Esc"),
+    (VK_F1,"F1","F1"),(VK_F2,"F2","F2"),(VK_F3,"F3","F3"),(VK_F4,"F4","F4"),
+    (VK_F5,"F5","F5"),(VK_F6,"F6","F6"),(VK_F7,"F7","F7"),(VK_F8,"F8","F8"),
+    (VK_F9,"F9","F9"),(VK_F10,"F10","F10"),(VK_F11,"F11","F11"),(VK_F12,"F12","F12"),
+    (VK_NUMPAD0,"Numpad0","Num0"),(VK_NUMPAD1,"Numpad1","Num1"),
+    (VK_NUMPAD2,"Numpad2","Num2"),(VK_NUMPAD3,"Numpad3","Num3"),
+    (VK_NUMPAD4,"Numpad4","Num4"),(VK_NUMPAD5,"Numpad5","Num5"),
+    (VK_NUMPAD6,"Numpad6","Num6"),(VK_NUMPAD7,"Numpad7","Num7"),
+    (VK_NUMPAD8,"Numpad8","Num8"),(VK_NUMPAD9,"Numpad9","Num9"),
+    (VK_ADD,"NumpadAdd","Num+"),(VK_SUBTRACT,"NumpadSubtract","Num-"),
+];
+fn key_code(name:&str)->Option<u16>{
+    KEY_NAMES.iter().find(|(_,n,_)|n.eq_ignore_ascii_case(name)).map(|(code,_,_)|*code)
+}
+pub(crate) fn key_label(code:u16)->&'static str{
+    KEY_NAMES.iter().find(|(k,_,_)|*k==code).map_or("?",|(_,_,label)|*label)
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct Settings {
     pub enabled:bool,
     pub capture_keys:bool,
+    pub repeat_navigation:bool,
+    pub repeat_delay_ms:u16,
+    pub repeat_interval_ms:u16,
+    pub keys:[u16;7],
     pub fitness_saved:bool,
     pub fitness_native:bool,
     pub focus:bool,
@@ -21,7 +53,8 @@ pub(crate) struct Settings {
 }
 impl Default for Settings {
     fn default()->Self{
-        Self{enabled:true,capture_keys:true,fitness_saved:false,fitness_native:false,
+        Self{enabled:true,capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
+            repeat_interval_ms:75,keys:DEFAULT_KEYS,fitness_saved:false,fitness_native:false,
             focus:false,forward_teleport:false,infinite_clip:false,weapon_acquisition:false,
             vehicle_spawn:false,diagnostics:false}
     }
@@ -46,34 +79,54 @@ fn parse(data:&str)->Result<Settings,String>{
     let mut settings=Settings::default();
     let mut section=0u8;
     let mut sections=0u8;
-    let mut seen=0u16;
+    let mut seen=0u32;
     for (i,line) in data.trim_start_matches('\u{feff}').lines().enumerate(){
         let line=line.trim();
         let err=|why:&str|format!("line {}: {why}",i+1);
         if line.is_empty()||line.starts_with(';')||line.starts_with('#'){continue;}
         if line.starts_with('['){
-            section=match line{"[experiments]"=>1,"[menu]"=>2,_=>return Err(err("unknown section"))};
+            section=match line{"[experiments]"=>1,"[menu]"=>2,"[keys]"=>4,_=>return Err(err("unknown section"))};
             if sections&section!=0{return Err(err("duplicate section"));}
             sections|=section;continue;
         }
-        if section==0{return Err(err("expected [menu] or [experiments]"));}
-        let (key,value)=line.split_once('=').ok_or_else(||err("expected key = true/false"))?;
-        let (bit,field)=match (section,key.trim()){
-            (1,"fitness_saved")=>(1,&mut settings.fitness_saved),
-            (1,"fitness_native")=>(2,&mut settings.fitness_native),
-            (1,"focus")=>(4,&mut settings.focus),
-            (1,"forward_teleport")=>(8,&mut settings.forward_teleport),
-            (1,"infinite_clip")=>(16,&mut settings.infinite_clip),
-            (1,"weapon_acquisition")=>(32,&mut settings.weapon_acquisition),
-            (1,"diagnostics")=>(64,&mut settings.diagnostics),
-            (1,"vehicle_spawn")=>(128,&mut settings.vehicle_spawn),
-            (2,"enabled")=>(256,&mut settings.enabled),
-            (2,"capture_keys")=>(512,&mut settings.capture_keys),
+        if section==0{return Err(err("expected [menu], [keys] or [experiments]"));}
+        let (key,value)=line.split_once('=').ok_or_else(||err("expected key = value"))?;
+        let key=key.trim();
+        let value=value.trim();
+        let slot=match (section,key){
+            (1,"fitness_saved")=>0,(1,"fitness_native")=>1,(1,"focus")=>2,
+            (1,"forward_teleport")=>3,(1,"infinite_clip")=>4,
+            (1,"weapon_acquisition")=>5,(1,"diagnostics")=>6,(1,"vehicle_spawn")=>7,
+            (2,"enabled")=>8,(2,"capture_keys")=>9,(2,"repeat_navigation")=>10,
+            (2,"repeat_delay_ms")=>11,(2,"repeat_interval_ms")=>12,
+            (4,name)=>13+KEY_FIELDS.iter().position(|&k|k==name).ok_or_else(||err("unknown key binding"))?,
             _=>return Err(err("unknown setting")),
         };
+        let bit=1u32<<slot;
         if seen&bit!=0{return Err(err("duplicate setting"));}
         seen|=bit;
-        *field=match value.trim(){"true"=>true,"false"=>false,_=>return Err(err("expected true or false"))};
+        let boolean=||match value{"true"=>Ok(true),"false"=>Ok(false),_=>Err(err("expected true or false"))};
+        match slot{
+            0=>settings.fitness_saved=boolean()?,
+            1=>settings.fitness_native=boolean()?,
+            2=>settings.focus=boolean()?,
+            3=>settings.forward_teleport=boolean()?,
+            4=>settings.infinite_clip=boolean()?,
+            5=>settings.weapon_acquisition=boolean()?,
+            6=>settings.diagnostics=boolean()?,
+            7=>settings.vehicle_spawn=boolean()?,
+            8=>settings.enabled=boolean()?,
+            9=>settings.capture_keys=boolean()?,
+            10=>settings.repeat_navigation=boolean()?,
+            11=>settings.repeat_delay_ms=value.parse::<u16>().ok().filter(|v|(100..=2000).contains(v))
+                .ok_or_else(||err("repeat_delay_ms must be 100..2000"))?,
+            12=>settings.repeat_interval_ms=value.parse::<u16>().ok().filter(|v|(40..=1000).contains(v))
+                .ok_or_else(||err("repeat_interval_ms must be 40..1000"))?,
+            _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
+        }
+    }
+    for (i,&key) in settings.keys.iter().enumerate(){
+        if settings.keys[..i].contains(&key){return Err("duplicate virtual-key binding".into());}
     }
     Ok(settings)
 }
@@ -154,6 +207,18 @@ mod tests{
         let reversed=parse("[menu]\nenabled=true\n[experiments]\nfocus=true\n").unwrap();
         assert!(reversed.enabled&&reversed.capture_keys&&reversed.focus);
     }
+    #[test] fn configurable_keys_and_repeat_settings(){
+        let s=parse("[keys]\ntoggle=f8\nup=Numpad8\ndown=Numpad2\nleft=Numpad4\nright=Numpad6\nconfirm=Numpad5\nback=Numpad0\n[menu]\nrepeat_navigation=false\nrepeat_delay_ms=600\nrepeat_interval_ms=120\n").unwrap();
+        assert_eq!(s.keys,[VK_F8,VK_NUMPAD8,VK_NUMPAD2,VK_NUMPAD4,VK_NUMPAD6,VK_NUMPAD5,VK_NUMPAD0]);
+        assert!(!s.repeat_navigation);
+        assert_eq!((s.repeat_delay_ms,s.repeat_interval_ms),(600,120));
+        let one=parse("[keys]\ntoggle=F10").unwrap();
+        assert_eq!(one.keys[0],VK_F10);
+        assert_eq!(&one.keys[1..],&DEFAULT_KEYS[1..]);
+        assert_eq!(key_label(VK_F10),"F10");
+        assert_eq!(key_label(VK_NUMPAD5),"Num5");
+        assert_eq!(parse("[keys]\nup=Down\ndown=Up").unwrap().keys[1..3],[VK_DOWN,VK_UP]);
+    }
     #[test] fn reject_entire_invalid_config(){
         for data in [
             "focus=true","[wrong]\nfocus=true",
@@ -167,6 +232,19 @@ mod tests{
             "[menu]\nfocus=true",
             "[experiments]\nenabled=false",
             "[menu]\ncapture_keys=false\n[experiments]\nunknown=true",
+            "[keys]\ntoggle=Up",
+            "[keys]\ntoggle=F8\nconfirm=f8",
+            "[keys]\ntoggle=F8\ntoggle=F9",
+            "[keys]\ntoggle=Shift",
+            "[keys]\ntoggle=A",
+            "[keys]\ntoggle=0x2D",
+            "[keys]\nunknown=F8",
+            "[keys]\n[keys]",
+            "[menu]\nrepeat_delay_ms=99",
+            "[menu]\nrepeat_delay_ms=2001",
+            "[menu]\nrepeat_interval_ms=39",
+            "[menu]\nrepeat_interval_ms=1001",
+            "[menu]\nrepeat_navigation=0",
         ]{assert!(parse(data).is_err(),"{data}");}
         assert!(parse(&" ".repeat(8193)).is_err());
     }

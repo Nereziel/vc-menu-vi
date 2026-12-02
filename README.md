@@ -28,7 +28,7 @@ The proxy forwards the 19 known DXGI exports to the system DLL. It does not
 chain other proxies. Delete the local DLL after closing the game to uninstall.
 Set `[menu]` / `enabled = false` in `vc-menu-vi.ini` before launch to use forwarding only.
 
-Insert opens/closes the menu; Up/Down navigates, Enter or a mouse click
+By default, Insert opens/closes the menu; Up/Down navigates, Enter or a mouse click
 selects, Left/Right edits a capacity draft in steps of five, Enter applies it.
 Backspace or the Back row returns to the parent menu with the submenu entry selected.
 Backspace at the root closes the menu. Insert preserves the current page and selection
@@ -36,10 +36,11 @@ when closing/reopening. Native discovery starts on the first opening. If the
 supported image is not yet mapped, restart and open the menu after loading
 the game. This first UI is a nonactivating Win32 tool window **inside the host
 process**, not an injected DX12-rendered overlay: use windowed/borderless mode.
-Holding an arrow repeats after 350 ms, then every 75 ms. Enter, Backspace and Insert
+Holding a directional key repeats after 350 ms, then every 75 ms by default. Confirm, back and toggle
 remain single-press actions; repeats stop on loss of focus or closing the menu.
-A dedicated Win32 keyboard hook consumes only Insert and the six navigation keys
-when the actual host window is foreground and the menu is open (Insert also opens it).
+The seven bindings and directional repeat behavior are configurable in the INI.
+A dedicated Win32 keyboard hook consumes only the configured seven keys
+when the actual host window is foreground and the menu is open (the toggle also opens it).
 Unrelated keys, modifier shortcuts, injected input and other applications pass through.
 Captured presses and releases are paired; changing foreground windows drops capture.
 If hook installation fails, the previous polling mode remains available. To disable
@@ -58,6 +59,18 @@ display, controller support and DPI scaling are not implemented.
 [menu]
 enabled = true
 capture_keys = true
+repeat_navigation = true
+repeat_delay_ms = 350
+repeat_interval_ms = 75
+
+[keys]
+toggle = Insert
+up = Up
+down = Down
+left = Left
+right = Right
+confirm = Enter
+back = Backspace
 
 [experiments]
 fitness_saved = false
@@ -72,7 +85,11 @@ diagnostics = false
 
 `enabled = false` keeps System32 DXGI forwarding but skips trainer initialization, including the UI, keyboard hook and native discovery. `capture_keys = false` keeps the menu available through polling; navigation keys are not intercepted. Both settings default to `true` when absent, including in older INI files containing only `[experiments]`. All runtime switches are configured in the INI rather than environment variables.
 
-Set only the needed experiment flags to `true`. `fitness_saved` controls the saved level editor; `fitness_native` controls the native capture/replay page (including the saved-level readback used by that test). `focus`, `forward_teleport`, `infinite_clip` `weapon_acquisition` and `vehicle_spawn` each enable their own test. `diagnostics` exposes the export-only menu if no other tests are enabled; enabled test pages always retain diagnostic export. No setting starts an action automatically. Values must be `true` or `false`; missing keys use their defaults (menu and capture on, experiments off). Unknown/duplicate keys, malformed or unreadable files reject the entire configuration: the regular menu remains available in polling mode and all experiments are disabled. A warning is shown on the root menu; the original config is preserved. No reload while the game is running.
+`repeat_navigation = false` makes directional navigation single-press. `repeat_delay_ms` (100–2000) sets the delay before repeat and `repeat_interval_ms` (40–1000) sets the interval. The defaults are 350/75 ms; actual timing is limited by UI polling and scheduling.
+
+`[keys]` remaps toggle, four directions, confirm and back in both keyboard-capture and polling modes. Missing bindings keep their defaults; each virtual key must be unique, including defaults for omitted entries. Key names are case-insensitive: Insert, Delete, Home, End, PageUp, PageDown, Up, Down, Left, Right, Enter, Backspace, Escape, F1–F12, Numpad0–Numpad9, NumpadAdd and NumpadSubtract. Numeric keycodes, modifier combinations, mouse buttons and letter/number-row keys are not accepted. Numpad digit bindings require Num Lock for their digit virtual-key codes. The menu footer shows the selected bindings; confirmation prompts refer to the Confirm action. The rest of the documentation uses default key names.
+
+Set only the needed experiment flags to `true`. `fitness_saved` controls the saved level editor; `fitness_native` controls the native capture/replay page (including the saved-level readback used by that test). `focus`, `forward_teleport`, `infinite_clip` `weapon_acquisition` and `vehicle_spawn` each enable their own test. `diagnostics` exposes the export-only menu if no other tests are enabled; enabled test pages always retain diagnostic export. No setting starts an action automatically. Boolean values must be `true` or `false`; missing settings use their defaults (menu and capture on, default keys/repeat, experiments off). Unknown/duplicate settings, conflicting bindings, out-of-range values, malformed or unreadable files reject the entire configuration: the regular menu remains available in polling mode using default keys and all experiments are disabled. A warning is shown on the root menu; the original config is preserved. No reload while the game is running.
 
 ## Initial scope
 
@@ -268,4 +285,4 @@ Player and Vehicle access / protection display ON/OFF for the corresponding samp
 
 ### Keyboard capture implementation
 
-The process-lifetime proxy starts a dedicated low-level hook message-pump thread, following the [Microsoft LowLevelKeyboardProc contract](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc). It filters only the seven fixed menu virtual keys for the exact eligible foreground host HWND, never records text or other key events, stores only bounded transient held/edge bits, and never invokes game natives, disk I/O or menu drawing from the callback. A press that began outside capture is not taken over while held; a captured release in the same foreground context remains paired even if the menu has since closed. Modifier combinations and injected events are passed through on initial down. The UI expires pending edges on foreground change and retains single-press confirmation. The hook is removed on normal message-thread shutdown. The default is capture enabled; `[menu]` / `capture_keys = false` restores old polling. This is not a game-wide input lock and is not yet verified in VIctory or other emulator input backends. No new game natives, RVAs or dependencies.
+The process-lifetime proxy starts a dedicated low-level hook message-pump thread, following the [Microsoft LowLevelKeyboardProc contract](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc). It filters only the seven configured menu virtual keys for the exact eligible foreground host HWND, never records text or other key events, stores only bounded transient held/edge bits, and never invokes game natives, disk I/O or menu drawing from the callback. A press that began outside capture is not taken over while held; a captured release in the same foreground context remains paired even if the menu has since closed. Modifier combinations and injected events are passed through on initial down. The UI expires pending edges on foreground change and retains single-press confirmation. The hook is removed on normal message-thread shutdown. The default is capture enabled; `[menu]` / `capture_keys = false` restores old polling. This is not a game-wide input lock and is not yet verified in VIctory or other emulator input backends. No new game natives, RVAs or dependencies.

@@ -1,16 +1,14 @@
-//! Restrict the trainer's seven navigation keys to its own foreground host.
+//! Restrict the trainer's seven configured keys to its own foreground host.
 //! The low-level keyboard hook runs on a dedicated message-pump thread.
 //! No text, other keys, external-window input history, or disk logs are kept.
 use std::{cell::Cell,sync::{mpsc,atomic::{AtomicBool,AtomicU32,AtomicUsize,Ordering}},time::Duration};
 use windows_sys::Win32::{
     Foundation::{HWND,LPARAM,LRESULT,WPARAM},
     System::Threading::{GetCurrentProcessId,GetCurrentThreadId},
-    UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,VK_INSERT,VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,
-        VK_RETURN,VK_BACK,VK_SHIFT,VK_CONTROL,VK_MENU,VK_LWIN,VK_RWIN},
+    UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,VK_SHIFT,VK_CONTROL,VK_MENU,VK_LWIN,VK_RWIN},
         WindowsAndMessaging::*},
 };
 
-pub(crate) const KEYS:[u16;7]=[VK_INSERT,VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,VK_RETURN,VK_BACK];
 static TARGET:AtomicUsize=AtomicUsize::new(0);
 static OPEN:AtomicBool=AtomicBool::new(false);
 static ALIVE:AtomicBool=AtomicBool::new(false);
@@ -71,9 +69,13 @@ fn host_window()->usize{
     if pid!=unsafe{GetCurrentProcessId()}||unsafe{IsIconic(hwnd)}!=0{return 0;}
     target
 }
-fn modified()->bool{
+pub(crate) fn modified()->bool{
     [VK_SHIFT,VK_CONTROL,VK_MENU,VK_LWIN,VK_RWIN].into_iter()
         .any(|k|unsafe{GetAsyncKeyState(i32::from(k))} as u16&0x8000!=0)
+}
+fn unmodified_down(msg:u32,flags:u32,modified:bool)->bool{
+    // F10 can arrive as WM_SYSKEYDOWN even without Alt.
+    matches!(msg,WM_KEYDOWN|WM_SYSKEYDOWN)&&flags&LLKHF_ALTDOWN==0&&!modified
 }
 fn update_events(generation:u32,index:usize,down:bool,first:bool)->bool{
     let bit=1u32<<index;
@@ -90,12 +92,12 @@ unsafe extern "system" fn keyboard_proc(code:i32,w:WPARAM,l:LPARAM)->LRESULT{
             let data=unsafe{&*(l as *const KBDLLHOOKSTRUCT)};
             // Do not consume injected/accessibility events.
             if data.flags&LLKHF_INJECTED==0{
-                if let Some(index)=KEYS.iter().position(|&k|u32::from(k)==data.vkCode){
+                if let Some(index)=crate::config::get().keys.iter().position(|&k|u32::from(k)==data.vkCode){
                     let down=matches!(msg,WM_KEYDOWN|WM_SYSKEYDOWN);
                     let window=host_window();
                     let generation=EVENTS.load(Ordering::Acquire)&GENERATION_MASK;
                     let eligible=window!=0&&(index==0||OPEN.load(Ordering::Acquire))
-                        &&msg==WM_KEYDOWN&&!modified();
+                        &&unmodified_down(msg,data.flags,modified());
                     let suppressed=GATE.with(|cell|{
                         let mut gate=cell.get();
                         gate.reconcile(window,generation);
@@ -116,7 +118,9 @@ unsafe extern "system" fn keyboard_proc(code:i32,w:WPARAM,l:LPARAM)->LRESULT{
 pub(crate) struct KeyboardCapture{thread:u32}
 impl KeyboardCapture{
     pub(crate) fn start(module:usize)->Option<Self>{
-        if !crate::config::get().capture_keys{return None;}
+        let cfg=crate::config::get();
+        if !cfg.capture_keys{return None;}
+        let keys=cfg.keys;
         let (tx,rx)=mpsc::sync_channel(1);
         std::thread::Builder::new().name("vc-menu-keyboard".into()).spawn(move||{
             let mut msg=MSG::default();
@@ -124,7 +128,7 @@ impl KeyboardCapture{
             unsafe{PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_NOREMOVE);}
             GATE.with(|cell|{
                 let mut gate=cell.get();
-                for (i,key) in KEYS.into_iter().enumerate(){
+                for (i,key) in keys.into_iter().enumerate(){
                     if unsafe{GetAsyncKeyState(i32::from(key))} as u16&0x8000!=0{gate.down|=1u8<<i;}
                 }
                 cell.set(gate);
@@ -164,6 +168,14 @@ impl Drop for KeyboardCapture{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn plain_system_key_is_allowed_but_alt_shortcuts_are_not(){
+        assert!(unmodified_down(WM_KEYDOWN,0,false));
+        assert!(unmodified_down(WM_SYSKEYDOWN,0,false));
+        assert!(!unmodified_down(WM_SYSKEYDOWN,LLKHF_ALTDOWN,false));
+        assert!(!unmodified_down(WM_KEYDOWN,0,true));
+        assert!(!unmodified_down(WM_KEYUP,0,false));
+        assert!(!unmodified_down(WM_SYSKEYUP,0,false));
+    }
     #[test] fn only_fresh_eligible_downs_are_owned(){
         let mut gate=KeyGate::default();
         gate.reconcile(10,0);
