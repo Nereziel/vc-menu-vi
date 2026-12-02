@@ -166,7 +166,7 @@ pub(crate) fn player_snapshot()->Option<Player> {
 }
 pub(crate) fn state()->String {
     match INIT.load(Ordering::Acquire) {
-        0=>"Press F7 to initialize.".into(),
+        0=>"Press Insert to initialize.".into(),
         1=>"Scanning native handlers...".into(),
         2=>format!("{} handlers | {}",RUNTIME.get().map_or(0,|r|r.handlers.len()),
             player_snapshot().map_or("Waiting for Story Mode",Player::name)),

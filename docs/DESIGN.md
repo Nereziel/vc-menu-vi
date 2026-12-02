@@ -1,0 +1,74 @@
+# Native-first trainer: architecture and scope
+
+## Source review (2026-12-02)
+
+| Project / revision | Relevant evidence | Decision |
+| --- | --- | --- |
+| [joeplenty/menyoo-dx12](https://github.com/joeplenty/menyoo-dx12/tree/e2a53fc91dcd564bc3cfa306a40e02a9911bfc34), MIT | Rust DXGI forwarding, factory/swapchain hooks and DX12 rendering | Keep the small proxy and later port only an isolated renderer if useful. No giant RVA table, PostFX or Spooner. |
+| [oakboat/gta6master](https://github.com/oakboat/gta6master/tree/fe12580e0ed285da5dd3802a731852c97c49ee38), MIT | `src/native_invoker.cpp` PE exception table scanning; `game_features.cpp`, `trainer_features.cpp`, `player_progress.cpp`, `vehicle_spawn.cpp` | Main reference for Scarlett handler discovery, script update dispatch and selected feature ABI. Do not copy direct-RVA transactions or external loader by default. |
+| [modpapi/scripthook-vi](https://github.com/modpapi/scripthook-vi/tree/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6), license not declared in repository metadata | `src/core/native_context.h` distinguishes Xbox's 24-byte call context from old RAGE; `sdk/include/shvi/natives_vi.hpp` documents two-cell GUID and vector representations; table parser verifies IDs | Consult ABI and research; no imported source without license review. No external ScriptHook dependency. |
+| [jamubc/NativeTrainerVI](https://github.com/jamubc/NativeTrainerVI/tree/f6bc4eb1854efd4f34def1863fdeeffc57b86add), MIT | Lua menu capability and section patterns; README explicitly says most game functions are placeholders | Menu inspiration only, not a working backend. |
+| [jamubc/ScriptHookVI](https://github.com/jamubc/ScriptHookVI/tree/1b7dff62b83d1d323c6012196385eb2d56ac02de), MIT | Rust host, Lua scripts, generic call bridge and overlay | No Lua/raw call bridge, arbitrary memory editor or injection loader in this trainer. |
+| [Keel62155/VIctoryTrainer](https://github.com/Keel62155/VIctoryTrainer/tree/2ac3bbc8286393259437d117617ec0fc9493f595), GPL-3.0 | ScriptHook VI host and vehicle trainer edits | Feature reference only; do not copy GPL code into MIT project. |
+| [fraustiz/fro-trainer](https://github.com/fraustiz/fro-trainer/tree/a487b669a4fae5b52deefb016285892a10bf2783), repository metadata MIT | ScriptHook fork, vehicle research and model catalog | Consult vehicle research; audit individual file licenses before reuse. |
+| [OnlyMoisties/gta6-native-invoker](https://github.com/OnlyMoisties/gta6-native-invoker/tree/38dcdea443f6e54bbaaa41aa53a7e64845c07489), no declared license | PS5 invoker and native table | PS5 is useful for hash/signature hypotheses only; never assume its handler RVAs or native ABI apply to Scarlett. |
+| [71s95/GTA6-TrainerBase](https://github.com/71s95/GTA6-TrainerBase), [IlDraco/GTA-VI-Trainer-Il_Draco](https://github.com/IlDraco/GTA-VI-Trainer-Il_Draco) | README-only repositories at review time | Not viable foundations. |
+
+No live verification of other trainers was performed. Individual handler names,
+guessed signatures and advertised features are not proof of working gameplay.
+
+## Architecture decision
+
+One Rust x64 DLL named `dxgi.dll` beside the DXGI-loading executable.
+The system DXGI module and its original ABI are preserved. No game code in
+DllMain, no launcher, no runtime dependency on ScriptHook, no mandatory config.
+Insert toggles the menu. Start with a compact nonactivating Win32 menu;
+move to an in-swapchain DX12 UI only after validating the native runtime.
+
+Native handler lookup: validate exact supported Scarlett PE build, enumerate
+.pdata runtime functions, extract hash from wrapper branch, reject ambiguous
+matches, cache by hash. Verify executable page and handler fingerprint before
+dispatch. This removes per-native address configuration, not build-specific
+reverse engineering. Native VM context is 24 bytes on Scarlett: arg pointer,
+result pointer, argument cell count, return cell count. GUID and packed vector
+values occupy two 64-bit cells; bool and float one. Keep signatures in typed
+feature modules. No unrestricted user-supplied native calls.
+
+Only the validated script UpdateAll callback may invoke natives. Actions
+capture the current Story Mode player, have bounded lifetime and revalidate
+identity. A streaming job advances on later ticks, never blocks the script
+thread or reinterprets an engine pointer as a GUID. Distinguish handler
+available, request issued, verified by readback and experimental.
+
+## Prioritized small menu
+
+1. Player — replenish health/stamina/focus, equipped armor; wanted level;
+   god mode, never wanted, unlimited stamina after original-state restoration
+   and character-switch behavior are validated.
+2. Statistics — active protagonist; current/paired capacity ranks, incremental
+   or maximum values with save-stat readback, read-only fitness levels.
+   Strength/cardio/focus levels, buffs and cash after ABI/transaction validation.
+   Do not conflate capacity ranks (0–100) and actual fitness level.
+3. Vehicle — repair, clean, engine, fuel, protection, upright; curated spawn
+   list only after model streaming and spawn completion are verified.
+4. Teleport — waypoint, forward, save/return position. Prefer native
+   collision request + verified ground, timeout, same current vehicle/ped,
+   cleanup on completion/cancellation; never move to guessed ground.
+5. Equipment / Weapons — refill ammo and equipped armor, inventory-based
+   weapon/equipment acquisition and equip only when confirmed; no raw writes
+   to inventory. Unknown async acquisition signatures remain unavailable.
+6. World — optional time shortcuts only.
+
+Avoid model editor, free camera, NPC spawner, graphical effects, arbitrary
+memory tools, broad world manipulation and large generated menus. Only expose
+a small actionable subset; show unavailable if prerequisites fail.
+
+## Validation
+
+Windows CI compiles tests, builds the single release DLL, checks 19 DXGI
+exports and verifies system factory forwarding with menu disabled. This is
+not a live gameplay test. No build is considered usable until compile/tests
+succeed. Test in offline free roam on a backup save; verify one action at a
+time, including switching protagonists, entering/exiting a vehicle, expiry
+while paused, and unsupported builds. Preserve process-lifetime hooks and
+original trampolines. No online-mode or anti-cheat bypass support.

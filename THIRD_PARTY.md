@@ -6,6 +6,7 @@ This project is distributed under MIT. The small Rust implementation draws on:
   PE exception-directory hash extraction, Scarlett image identity,
   script UpdateAll signature and individual action/native ABI research.
   See [license](licenses/gta6master-MIT.txt).
+- Original [joeplenty/menyoo-dx12](https://github.com/joeplenty/menyoo-dx12/tree/e2a53fc91dcd564bc3cfa306a40e02a9911bfc34) (MIT): DXGI forwarding and drop-in DX12 trainer architecture; copyright (c) 2026 joeplenty. The fork used below preserves the original license.
 - [Nereziel/menyoo-dx12](https://github.com/Nereziel/menyoo-dx12/tree/fc847b043d058524bc13d91156007bf759f44518):
   System32 DXGI forwarding design, native context return counts, story
   protagonist checks and meter readback logic. Menyoo source repository

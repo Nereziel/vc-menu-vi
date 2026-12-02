@@ -19,7 +19,7 @@ The proxy forwards the 19 known DXGI exports to the system DLL. It does not
 chain other proxies. Delete the local DLL after closing the game to uninstall.
 Set environment variable `VC_MENU_VI=0` before launch to use forwarding only.
 
-F7 opens/closes the menu; Up/Down + Enter or a mouse click selects an action;
+Insert opens/closes the menu; Up/Down + Enter or a mouse click selects an action;
 Backspace closes it. Native discovery starts on the first opening. If the
 supported image is not yet mapped, restart and open the menu after loading
 the game. This first UI is a nonactivating Win32 tool window **inside the host

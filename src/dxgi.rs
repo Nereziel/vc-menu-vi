@@ -1,4 +1,6 @@
 //! Process-lifetime System32 DXGI forwarding. No work is started in DllMain.
+//! Based on joeplenty/menyoo-dx12 (MIT), via Nereziel/menyoo-dx12.
+//! See LICENSE and THIRD_PARTY.md.
 use std::ffi::c_void;
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};

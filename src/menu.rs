@@ -8,7 +8,7 @@ use windows_sys::Win32::{
         SelectObject,SetBkMode,SetTextColor,TextOutW,DEFAULT_GUI_FONT,PAINTSTRUCT,TRANSPARENT,
         HDC,InvalidateRect},
     System::Threading::GetCurrentProcessId,
-    UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,VK_F7,VK_UP,VK_DOWN,VK_RETURN,VK_BACK},
+    UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,VK_INSERT,VK_UP,VK_DOWN,VK_RETURN,VK_BACK},
         WindowsAndMessaging::*},
 };
 
@@ -79,10 +79,10 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
                     } else { rgb(125,132,147) };
                     text(dc,14,y+6,action.label(),color);
                 }
-                let bottom=FIRST+ROW*ACTIONS.len();
+                let bottom=FIRST+ROW*ACTIONS.len() as i32;
                 paint_rect(dc,RECT {left:8,top:bottom+6,right:WIDTH-8,bottom:bottom+7},rgb(75,85,98));
                 wrapped(dc,14,bottom+12,&native::message());
-                text(dc,14,HEIGHT-20,"F7 / Back: close    Up / Down    Enter",rgb(151,187,209));
+                text(dc,14,HEIGHT-20,"Insert / Back: close    Up / Down    Enter",rgb(151,187,209));
                 if !previous.is_null() { unsafe { SelectObject(dc,previous); } }
             }
             unsafe { EndPaint(hwnd,&ps); }
@@ -120,7 +120,7 @@ pub(crate) fn run(module:usize) {
         class.as_ptr(),title.as_ptr(),WS_POPUP,30,30,WIDTH,HEIGHT,
         std::ptr::null_mut(),std::ptr::null_mut(),module as _,std::ptr::null()) };
     if hwnd.is_null() { return; }
-    let keys=[VK_F7,VK_UP,VK_DOWN,VK_RETURN,VK_BACK];
+    let keys=[VK_INSERT,VK_UP,VK_DOWN,VK_RETURN,VK_BACK];
     let mut down=[false;5];
     let mut open=false;
     let mut shown=false;
