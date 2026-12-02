@@ -17,16 +17,16 @@ const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,Assists,Statistics,Fitness,Cash,Vehicle,VehicleProtection,Teleport,Locations,Coordinates,Equipment,FirearmCatalog,World,Weather,Experiments,FitnessTest,FocusTest,WeaponTest,SpawnTest,ClipTest }
+enum Page { Home,Player,HealthEditor,Assists,Statistics,Fitness,Cash,Vehicle,VehicleProtection,Teleport,Locations,Coordinates,Equipment,FirearmCatalog,World,Weather,Experiments,FitnessTest,FocusTest,WeaponTest,SpawnTest,ClipTest }
 impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",
-            Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",Self::FocusTest=>"Special ability test",Self::WeaponTest=>"Weapon acquisition test",Self::SpawnTest=>"Vehicle spawn test",Self::ClipTest=>"No reload test",
+            Self::HealthEditor=>"Health / appearance",Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",Self::FocusTest=>"Special ability test",Self::WeaponTest=>"Weapon acquisition test",Self::SpawnTest=>"Vehicle spawn test",Self::ClipTest=>"No reload test",
             Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleProtection=>"Vehicle access / protection",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::FirearmCatalog=>"Owned firearms",Self::World=>"World",Self::Weather=>"Weather"}
     }
 }
 #[derive(Clone,Copy)]
-enum Item { Page(Page),Action(Action),Rank(u8),Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,
+enum Item { Page(Page),Action(Action),Rank(u8),Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,HealthInfo,HealthTarget,ApplyHealth,
     Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,
     FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,MaxSelectedAmmo,AcquireWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
     TraceToggle,TraceState,TraceLast,Replay,SampleBefore,SampleAfter,ExportLog,Back }
@@ -34,7 +34,9 @@ const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item:
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
 const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),Item::Action(Action::Health),Item::Action(Action::Stamina),
     Item::Action(Action::Vitals),Item::Action(Action::TogglePlayerInvincible),Item::Action(Action::ClearWanted),
-    Item::Page(Page::Assists),Item::Back];
+    Item::Page(Page::HealthEditor),Item::Page(Page::Assists),Item::Back];
+const HEALTH_EDITOR:&[Item]=&[Item::Action(Action::InspectHealth),Item::HealthInfo,Item::HealthTarget,
+    Item::ApplyHealth,Item::Action(Action::CleanPlayer),Item::Back];
 const ASSISTS:&[Item]=&[Item::Action(Action::EnableSurvivalAssists),Item::Action(Action::ToggleAssist(assist::Mode::Health)),
     Item::Action(Action::ToggleAssist(assist::Mode::Stamina)),Item::Action(Action::ToggleAssist(assist::Mode::Wanted)),
     Item::Action(Action::ToggleAssist(assist::Mode::Vitals)),Item::Action(Action::StopAssists),Item::Back];
@@ -58,7 +60,8 @@ const VEHICLE:&[Item]=&[Item::Action(Action::ServiceVehicle),Item::Action(Action
     Item::Action(Action::ToggleAssist(assist::Mode::VehicleRepair)),Item::Page(Page::VehicleProtection),Item::Back];
 const VEHICLE_PROTECTION:&[Item]=&[Item::Action(Action::ToggleVehicleInvincible),Item::Action(Action::ToggleTyreProtection),
     Item::Action(Action::VehicleLock(false)),Item::Action(Action::VehicleLock(true)),
-    Item::Action(Action::MoveSeat(false)),Item::Action(Action::MoveSeat(true)),Item::Back];
+    Item::Action(Action::MoveSeat(false)),Item::Action(Action::MoveSeat(true)),
+    Item::Action(Action::StopEngine),Item::Action(Action::CloseVehicleDoors),Item::Back];
 const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Page(Page::Locations),Item::Page(Page::Coordinates),
     Item::Action(Action::PreviousPosition),Item::Action(Action::CancelTeleport),Item::Back];
 const LOCATIONS:&[Item]=&[Item::Slot,Item::SlotInfo,Item::StorageInfo,Item::SaveSlot,Item::LoadSlot,Item::ClearSlot,Item::Back];
@@ -101,22 +104,25 @@ fn items(p:Page)->&'static [Item] {
         // category is absent. The settings cannot change after first open.
         Page::Home=>if cfg.any(){HOME}else{&HOME[..HOME.len()-1]},
         Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
-        Page::Player=>PLAYER,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,Page::VehicleProtection=>VEHICLE_PROTECTION,
+        Page::Player=>PLAYER,Page::HealthEditor=>HEALTH_EDITOR,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,Page::VehicleProtection=>VEHICLE_PROTECTION,
         Page::FitnessTest=>FITNESS_TEST,Page::FocusTest=>FOCUS_TEST,Page::WeaponTest=>WEAPON_TEST,Page::SpawnTest=>SPAWN_TEST,Page::ClipTest=>CLIP_TEST,
         Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::FirearmCatalog=>FIREARM_CATALOG,Page::World=>WORLD,Page::Weather=>WEATHER
     }
 }
-struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,replay_arm:Option<(u64,Instant)>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,acquire_arm:Option<(u8,Instant)>,vehicle_category:u8,vehicle_ordinal:usize,spawn_distance:usize,spawn_arm:Option<(u16,u8,Instant)>,cash_amount:u32,cash_step:usize,clock_draft:Option<[u8;2]> }
-static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],fitness_draft:[None;3],player:None,replay_arm:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,acquire_arm:None,vehicle_category:0,vehicle_ordinal:0,spawn_distance:1,spawn_arm:None,cash_amount:1000,cash_step:1,clock_draft:None});
+struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,replay_arm:Option<(u64,Instant)>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,acquire_arm:Option<(u8,Instant)>,vehicle_category:u8,vehicle_ordinal:usize,spawn_distance:usize,spawn_arm:Option<(u16,u8,Instant)>,cash_amount:u32,cash_step:usize,clock_draft:Option<[u8;2]>,health_draft:Option<(u32,u32)> }
+static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],fitness_draft:[None;3],player:None,replay_arm:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,acquire_arm:None,vehicle_category:0,vehicle_ordinal:0,spawn_distance:1,spawn_arm:None,cash_amount:1000,cash_step:1,clock_draft:None,health_draft:None});
 impl Nav {
     fn sync(&mut self) {
         if !page_allowed(self.page,config::get()){self.page=Page::Home;self.selected=0;self.replay_arm=None;self.acquire_arm=None;self.spawn_arm=None;}
         self.selected=self.selected.min(items(self.page).len()-1);
         let p=native::player_snapshot();
-        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.acquire_arm=None;self.spawn_arm=None; self.coord_draft=None; self.slot=0; self.clock_draft=None; }
+        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.acquire_arm=None;self.spawn_arm=None; self.coord_draft=None; self.slot=0; self.clock_draft=None; self.health_draft=None; }
         if self.replay_arm.is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(5)){self.replay_arm=None;}
         if self.acquire_arm.is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(5)){self.acquire_arm=None;}
         if self.spawn_arm.is_some_and(|(_,_,at)|at.elapsed()>Duration::from_secs(5)){self.spawn_arm=None;}
+        if self.health_draft.is_some_and(|(_,expected)|trainer::sampled_health(self.player).map(|v|v[1])!=Some(expected)){
+            self.health_draft=None;
+        }
         let levels=self.fitness().map_or([None;3],|v|v.levels);
         for (i,draft) in self.fitness_draft.iter_mut().enumerate() {
             if draft.is_some_and(|(_,expected)|levels[i]!=Some(expected)){*draft=None;}
@@ -135,6 +141,10 @@ impl Nav {
     fn rank(&self,i:u8)->Option<(u8,[u8;2])> {
         let pair=self.stats()?.ranks[i as usize];
         Some((self.draft[i as usize].unwrap_or(pair[0].max(pair[1])),pair))
+    }
+    fn selected_health(&self)->Option<(u32,u32)>{
+        let expected=trainer::sampled_health(self.player)?[1];
+        Some(self.health_draft.filter(|&(_,old)|old==expected).unwrap_or((expected,expected)))
     }
     fn selected_clock(&self)->[u8;2]{self.clock_draft.or_else(||trainer::sampled_clock(self.player)).unwrap_or([12,0])}
     fn selected_vehicle(&self)->Option<u16>{vehicle_catalog::index(self.vehicle_category,self.vehicle_ordinal)}
@@ -159,6 +169,11 @@ impl Nav {
                         let value=(i32::from(current)+d).clamp(0,i32::from(stats::LEVEL_MAX[i as usize])) as u8;
                         self.fitness_draft[i as usize]=Some((value,expected));
                     }
+                }
+            },
+            Item::HealthTarget=>{
+                if let Some((value,expected))=self.selected_health(){
+                    self.health_draft=Some((trainer::adjust_health_target(value,d),expected));
                 }
             },
             Item::CashStep=>self.cash_step=(self.cash_step as i32+d).rem_euclid(cash::GRANT_STEPS.len() as i32) as usize,
@@ -190,8 +205,8 @@ impl Nav {
         }
     }
     fn back(&mut self) {
-        self.page=match self.page {Page::Assists=>Page::Player,Page::Cash=>Page::Statistics,Page::VehicleProtection=>Page::Vehicle,Page::Locations|Page::Coordinates=>Page::Teleport,Page::Fitness|Page::FitnessTest|Page::FocusTest|Page::WeaponTest|Page::SpawnTest|Page::ClipTest=>Page::Experiments,Page::FirearmCatalog=>Page::Equipment,Page::Weather=>Page::World,_=>Page::Home};
-        self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.acquire_arm=None;self.spawn_arm=None; self.coord_draft=None; self.clock_draft=None;
+        self.page=match self.page {Page::Assists|Page::HealthEditor=>Page::Player,Page::Cash=>Page::Statistics,Page::VehicleProtection=>Page::Vehicle,Page::Locations|Page::Coordinates=>Page::Teleport,Page::Fitness|Page::FitnessTest|Page::FocusTest|Page::WeaponTest|Page::SpawnTest|Page::ClipTest=>Page::Experiments,Page::FirearmCatalog=>Page::Equipment,Page::Weather=>Page::World,_=>Page::Home};
+        self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.acquire_arm=None;self.spawn_arm=None; self.coord_draft=None; self.clock_draft=None; self.health_draft=None;
     }
     fn activate(&mut self) {
         self.sync();
@@ -200,6 +215,7 @@ impl Nav {
         if !matches!(items(self.page)[self.selected],Item::SpawnVehicle){self.spawn_arm=None;}
         match items(self.page)[self.selected] {
             Item::Page(p)=>{ if !page_allowed(p,config::get()){return;} self.page=p; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
+                if p==Page::HealthEditor {self.health_draft=None;if self.row(Item::Action(Action::InspectHealth)).1{native::submit(Action::InspectHealth);}}
                 if p==Page::Fitness && self.fitness().is_none() {native::submit(Action::InspectFitness);}
                 if p==Page::Coordinates {self.coord_draft=None;native::submit(Action::InspectPosition);}
                 if p==Page::World {self.clock_draft=None;if self.row(Item::Action(Action::InspectClock)).1{native::submit(Action::InspectClock);}}
@@ -209,6 +225,7 @@ impl Nav {
             Item::Action(a)=>{
                 if a==Action::InspectStats || matches!(a,Action::BoostCapacities(_)) { self.draft=[None;4]; }
                 if a==Action::InspectFitness { self.fitness_draft=[None;3]; }
+                if a==Action::InspectHealth {self.health_draft=None;}
                 if a==Action::InspectPosition {self.coord_draft=None;}
                 if matches!(a,Action::InspectClock|Action::Noon|Action::Midnight){self.clock_draft=None;}
                 native::submit(a);
@@ -253,8 +270,13 @@ impl Nav {
                 }
             },
             Item::GrantCashDraft=>{if self.row(Item::GrantCashDraft).1{native::submit(Action::GrantCash(self.cash_amount));}},
+            Item::ApplyHealth=>{
+                if self.row(Item::ApplyHealth).1{
+                    if let Some((value,expected))=self.selected_health(){native::submit(Action::SetMaxHealth(value,expected));self.health_draft=None;}
+                }
+            },
             Item::ApplyClock=>{if self.row(Item::ApplyClock).1{let [h,min]=self.selected_clock();native::submit(Action::SetClock(h,min));self.clock_draft=None;}},
-            Item::CashStep|Item::CashAmount|Item::ClockInfo|Item::ClockHour|Item::ClockMinute|Item::WeatherInfo=>{},
+            Item::CashStep|Item::CashAmount|Item::ClockInfo|Item::ClockHour|Item::ClockMinute|Item::WeatherInfo|Item::HealthInfo|Item::HealthTarget=>{},
             Item::SpawnVehicle=>{
                 if self.row(Item::SpawnVehicle).1{
                     if let Some(i)=self.selected_vehicle(){
@@ -386,6 +408,9 @@ impl Nav {
             Item::CashStep=>(format!("Amount step: {}  < >",cash::amount_label(cash::GRANT_STEPS[self.cash_step])),true),
             Item::CashAmount=>(format!("Selected amount: {}  < >",cash::amount_label(self.cash_amount)),true),
             Item::GrantCashDraft=>self.row(Item::Action(Action::GrantCash(self.cash_amount))),
+            Item::HealthInfo=>(trainer::sampled_health(self.player).map_or("Runtime health: refresh first".into(),|[current,max]|format!("Sampled health: {current} / {max}")),false),
+            Item::HealthTarget=>(self.selected_health().map_or("Maximum health: refresh first".into(),|(value,_)|format!("Maximum health: {value}  < >")),self.selected_health().is_some()&&native::has_all(Action::SetMaxHealth(200,100).required())),
+            Item::ApplyHealth=>(self.selected_health().map_or("Apply max health and refill".into(),|(value,_)|format!("Apply max health {value} and refill")),self.selected_health().is_some_and(|(value,expected)|trainer::valid_health_target(value)&&self.row(Item::Action(Action::SetMaxHealth(value,expected))).1)),
             Item::WeatherInfo=>(trainer::weather_label(self.player),false),
             Item::ClockInfo=>(trainer::sampled_clock(self.player).map_or("Game clock: refresh first".into(),|[h,min]|format!("Sampled game time: {h:02}:{min:02}")),false),
             Item::ClockHour=>(format!("Selected hour: {:02}  < >",self.selected_clock()[0]),true),
@@ -574,6 +599,12 @@ pub(crate) fn run(module:usize) {
 #[cfg(test)]
 mod config_menu_tests{
     use super::*;
+    #[test] fn basic_pages_fit_fixed_window(){
+        for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_PROTECTION,WORLD,WEATHER]{
+            assert!(page.len()<=9);
+        }
+        assert!(page_allowed(Page::HealthEditor,config::Settings::default()));
+    }
     #[test] fn hidden_by_default_and_independent_menu_groups(){
         let off=config::Settings::default();
         assert_eq!(HOME.iter().filter(|&&i|visible(i,off)).count(),6);

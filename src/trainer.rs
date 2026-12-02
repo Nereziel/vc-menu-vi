@@ -4,6 +4,12 @@ use crate::{acquisition,assist,cash,config,equipment,experiments,spawn,native::{
 const HEALTH_GET:u64=0x158C3F087DC97878;
 const HEALTH_MAX:u64=0x17CDB10CB8FF5BE9;
 const HEALTH_SET:u64=0x742054EA53D89812;
+// The entity maximum getter and ped maximum setter were tested together upstream.
+const ENTITY_HEALTH_MAX:u64=0x92E8F3C3EA28A89F;
+const PED_HEALTH_MAX_SET:u64=0xB0CBE62C0A09C873;
+const PED_CLEAR_BLOOD:u64=0x5A5BA7E8701DD98A;
+const PED_CLEAR_DIRT:u64=0x597BAD5A9A7A26AA;
+const PED_CLEAR_WETNESS:u64=0x255BC181638DF889;
 const STAMINA_GET:u64=0x76C5574A88A5E358;
 const STAMINA_MAX:u64=0x49EC11AA34BD501D;
 const STAMINA_SET:u64=0x76405DE098A97F2F;
@@ -35,6 +41,8 @@ const TYRES_BURST_SET:u64=0xCAEF901A142F5B16;
 const REPAIR_REQUIRED:&[u64]=&[VEHICLE_GET,VEHICLE_REPAIR,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,ENGINE_HEALTH_SET,BODY_HEALTH_SET,TANK_HEALTH_SET];
 const VEHICLE_DIRT:u64=0x116EA2F58A73CB9F;
 const VEHICLE_ENGINE:u64=0x3465D18749B305EB;
+const VEHICLE_DOORS_SHUT:u64=0xA4EE0DA55B00329B;
+const VEHICLE_STOPPED:u64=0x8CECADBE873CCEE5;
 const VEHICLE_FUEL:u64=0x27AF2B2CB362AC7B;
 const ROTATION_GET:u64=0x3CD34B701F635079;
 const ROTATION_SET:u64=0x0121BBE16337CEB2;
@@ -79,6 +87,7 @@ impl Weather {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
     Health,Stamina,Vitals,Focus,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
+    InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,MaxSelectedAmmo(u8),TestAcquireWeapon(u8),TestSpawnVehicle(u16,u8),CancelSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
     VehicleLock(bool),ToggleTyreProtection,MoveSeat(bool),
@@ -107,6 +116,11 @@ impl Action {
     pub(crate) fn label(self)->&'static str {
         match self {
             Self::Health=>"Refill health",
+            Self::InspectHealth=>"Refresh runtime health",
+            Self::SetMaxHealth(..)=>"Apply maximum health and refill",
+            Self::CleanPlayer=>"Clean and dry current player",
+            Self::StopEngine=>"Stop engine (parked driver)",
+            Self::CloseVehicleDoors=>"Close doors (stopped vehicle)",
             Self::Stamina=>"Refill stamina",
             Self::Vitals=>"Refill body vitals",
             Self::RefillAllVitals=>"Refill health, stamina & vitals",
@@ -177,6 +191,11 @@ impl Action {
     pub(crate) fn required(self)->&'static [u64] {
         match self {
             Self::Health=>&[HEALTH_GET,HEALTH_MAX,HEALTH_SET],
+            Self::InspectHealth=>&[HEALTH_GET,ENTITY_HEALTH_MAX],
+            Self::SetMaxHealth(..)=>&[HEALTH_GET,ENTITY_HEALTH_MAX,PED_HEALTH_MAX_SET,HEALTH_SET],
+            Self::CleanPlayer=>&[HEALTH_GET,PED_CLEAR_BLOOD,PED_CLEAR_DIRT,PED_CLEAR_WETNESS],
+            Self::StopEngine=>&[HEALTH_GET,VEHICLE_GET,VEHICLE_ENGINE,VEHICLE_STOPPED,IN_AIR,SPEED,SEAT_PED],
+            Self::CloseVehicleDoors=>&[HEALTH_GET,VEHICLE_GET,VEHICLE_DOORS_SHUT,VEHICLE_STOPPED,IN_AIR,SPEED],
             Self::Stamina=>&[STAMINA_GET,STAMINA_MAX,STAMINA_SET],
             Self::Vitals=>&[HEALTH_GET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::Focus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET,FOCUS_CHARGE],
@@ -302,6 +321,94 @@ fn move_seat(s:&Session<'_>,p:Player,passenger:bool)->Result<&'static str,&'stat
     check_vehicle(s,p,v)?;
     if s.optional_guid(SEAT_PED,&args)?==Some(p.ped){Ok("Selected seat occupancy verified.")}
     else{Err("Seat change not confirmed by occupant readback.")}
+}
+// A fresh, protagonist-bound sample is a draft baseline, not a save-stat.
+type HealthSample=[u32;2];
+type HealthView=Option<(Player,HealthSample,std::time::Instant)>;
+static HEALTH_VIEW:std::sync::Mutex<HealthView>=std::sync::Mutex::new(None);
+pub(crate) const MIN_HEALTH:u32=100;
+pub(crate) const MAX_HEALTH:u32=1000;
+pub(crate) fn valid_health_target(value:u32)->bool{
+    (MIN_HEALTH..=MAX_HEALTH).contains(&value)
+}
+pub(crate) fn adjust_health_target(value:u32,direction:i32)->u32{
+    (i64::from(value)+i64::from(direction.signum())*25).clamp(i64::from(MIN_HEALTH),i64::from(MAX_HEALTH)) as u32
+}
+fn invalidate_health(){
+    *HEALTH_VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
+}
+fn read_health(s:&Session<'_>,p:Player)->Result<HealthSample,&'static str>{
+    s.check_player(p)?;
+    let [a,b]=p.ped.0;
+    let current=s.scalar(HEALTH_GET,&p.ped.0)?;
+    let maximum=s.scalar(ENTITY_HEALTH_MAX,&[a,b,0])?;
+    s.check_player(p)?;
+    if current==0||current>1_000_000||!(1..=1_000_000).contains(&maximum){
+        return Err("Player dead or runtime health unavailable.");
+    }
+    let sample=[current,maximum];
+    *HEALTH_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some((p,sample,std::time::Instant::now()));
+    Ok(sample)
+}
+pub(crate) fn sampled_health(player:Option<Player>)->Option<HealthSample>{
+    (*HEALTH_VIEW.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|(p,_,at)|Some(*p)==player&&at.elapsed()<std::time::Duration::from_secs(30))
+        .map(|(_,sample,_)|sample)
+}
+fn set_max_health(s:&Session<'_>,p:Player,value:u32,expected:u32)->Result<&'static str,&'static str>{
+    if !valid_health_target(value){return Err("Maximum health outside editor range.");}
+    if sampled_health(Some(p)).map(|v|v[1])!=Some(expected){
+        return Err("Health draft expired; refresh runtime health.");
+    }
+    invalidate_health();
+    let before=read_health(s,p)?;
+    if before[1]!=expected{return Err("Maximum health changed; review the new sample.");}
+    s.check_player(p)?;
+    let [a,b]=p.ped.0;
+    if value!=expected{
+        invalidate_health();
+        s.call(PED_HEALTH_MAX_SET,&[a,b,u64::from(value)],0)?;
+        if read_health(s,p).map_err(|_|"Maximum health requested; readback unavailable.")?[1]!=value{
+            return Err("Maximum health request not confirmed; no refill attempted.");
+        }
+    }
+    s.check_player(p)?;
+    invalidate_health();
+    s.call(HEALTH_SET,&[a,b,u64::from(value),0,0,0,0],0)
+        .map_err(|_|"Maximum health verified; refill request failed.")?;
+    let after=read_health(s,p).map_err(|_|"Maximum health/refill requested; readback unavailable.")?;
+    if after==[value,value]{Ok("Runtime maximum health and refill verified.")}
+    else{Err("Maximum health/refill readback differs; earlier changes may have applied.")}
+}
+fn clean_player(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    let health=s.scalar(HEALTH_GET,&p.ped.0)?;
+    if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
+    for hash in [PED_CLEAR_BLOOD,PED_CLEAR_DIRT,PED_CLEAR_WETNESS]{
+        s.check_player(p).map_err(|_|"Player changed; earlier cleaning may have applied.")?;
+        s.call(hash,&p.ped.0,0).map_err(|_|"Cleaning incomplete; earlier requests may have applied.")?;
+    }
+    Ok("Blood, dirt and wetness clear requested (visual check).")
+}
+fn stopped_vehicle_action(s:&Session<'_>,p:Player,stop_engine:bool)->Result<&'static str,&'static str>{
+    let health=s.scalar(HEALTH_GET,&p.ped.0)?;
+    if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
+    let v=vehicle(s,p)?;
+    check_vehicle(s,p,v)?;
+    if !s.flag(VEHICLE_STOPPED,&v.0)?||s.flag(IN_AIR,&v.0)?||!(0.0..=0.5).contains(&s.float(SPEED,&v.0)?){
+        return Err("Stop the vehicle on the ground first.");
+    }
+    let [a,b]=v.0;
+    if stop_engine&&s.optional_guid(SEAT_PED,&[a,b,u64::MAX])?!=Some(p.ped){
+        return Err("Engine stop requires the current driver.");
+    }
+    check_vehicle(s,p,v)?;
+    if stop_engine{
+        s.call(VEHICLE_ENGINE,&[a,b,0,1,0],0)?;
+        Ok("Engine stop requested; normal auto-start remains enabled.")
+    }else{
+        s.call(VEHICLE_DOORS_SHUT,&[a,b,1],0)?;
+        Ok("Close vehicle doors requested (not verified).")
+    }
 }
 type Clock=[u8;2];
 static CLOCK_VIEW:std::sync::Mutex<Option<(Player,Clock)>>=std::sync::Mutex::new(None);
@@ -479,6 +586,15 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
     s.check_player(p)?;
     let [lo,hi]=p.ped.0;
     match action {
+        Action::InspectHealth=>{
+            invalidate_health();
+            read_health(s,p)?;
+            Ok("Runtime health sampled.")
+        },
+        Action::SetMaxHealth(value,expected)=>set_max_health(s,p,value,expected),
+        Action::CleanPlayer=>clean_player(s,p),
+        Action::StopEngine=>stopped_vehicle_action(s,p,true),
+        Action::CloseVehicleDoors=>stopped_vehicle_action(s,p,false),
         Action::Health=>{
             let max=s.scalar(HEALTH_MAX,&p.ped.0)? as i32;
             let current=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
@@ -709,6 +825,20 @@ mod tests{
         let diag=config::Settings{diagnostics:true,..off};
         assert!(!Action::TestAcquireWeapon(0).allowed(diag));
         assert!(!Action::Focus.allowed(diag));
+    }
+    #[test] fn health_editor_bounds(){
+        assert!(!valid_health_target(99));
+        assert!(valid_health_target(100));
+        assert!(valid_health_target(1000));
+        assert!(!valid_health_target(1001));
+        assert_eq!(adjust_health_target(200,1),225);
+        assert_eq!(adjust_health_target(200,-1),175);
+        assert_eq!(adjust_health_target(100,-1),100);
+        assert_eq!(adjust_health_target(1000,1),1000);
+        assert_eq!(adjust_health_target(u32::MAX,1),1000);
+        for action in [Action::InspectHealth,Action::SetMaxHealth(200,100),Action::CleanPlayer,Action::StopEngine,Action::CloseVehicleDoors]{
+            assert!(!action.experimental());
+        }
     }
     #[test] fn clock_bounds(){
         assert!(valid_clock(0,0));assert!(valid_clock(23,59));
