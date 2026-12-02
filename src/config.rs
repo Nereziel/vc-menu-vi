@@ -62,10 +62,10 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    pub(crate) fn experiments_off()->Self{Self{fitness_saved:false,focus:false,infinite_clip:false,weapon_acquisition:false,buffs:false,diagnostics:false,..Self::default()}}
+    pub(crate) fn experiments_off()->Self{Self{fitness_saved:false,focus:false,infinite_clip:false,buffs:false,diagnostics:false,..Self::default()}}
     pub(crate) fn any(self)->bool{
         self.fitness_saved||self.focus||
-        self.infinite_clip||self.weapon_acquisition||self.buffs||self.diagnostics
+        self.infinite_clip||self.buffs||self.diagnostics
     }
 }
 struct Loaded {settings:Settings,warning:Option<String>}
@@ -75,7 +75,7 @@ pub(crate) fn warning()->Option<&'static str>{LOADED.get().and_then(|c|c.warning
 // Keep the regular polling menu available for recovery, but never install
 // keyboard capture or expose optional features/experiments when the config cannot be trusted.
 fn fail(message:impl Into<String>)->Loaded{
-    Loaded{settings:Settings{capture_keys:false,forward_teleport:false,vehicle_spawn:false,nearby_vehicle_lock:false,..Settings::experiments_off()},warning:Some(message.into())}
+    Loaded{settings:Settings{capture_keys:false,forward_teleport:false,vehicle_spawn:false,nearby_vehicle_lock:false,weapon_acquisition:false,..Settings::experiments_off()},warning:Some(message.into())}
 }
 fn parse(data:&str)->Result<Settings,String>{
     if data.len()>LIMIT as usize{return Err("file too large".into());}
@@ -101,7 +101,7 @@ fn parse(data:&str)->Result<Settings,String>{
             // Legacy experiment keys alias the new feature settings. The same
             // slots reject duplicates across the two sections.
             (1|8,"forward_teleport")=>3,(1,"infinite_clip")=>4,
-            (1,"weapon_acquisition")=>5,(1,"diagnostics")=>6,(1|8,"vehicle_spawn")=>7,
+            (1|8,"weapon_acquisition")=>5,(1,"diagnostics")=>6,(1|8,"vehicle_spawn")=>7,
             (2,"enabled")=>8,(2,"capture_keys")=>9,(2,"repeat_navigation")=>10,
             (2,"repeat_delay_ms")=>11,(2,"repeat_interval_ms")=>12,
             (4,name)=>13+KEY_FIELDS.iter().position(|&k|k==name).ok_or_else(||err("unknown key binding"))?,
@@ -206,7 +206,7 @@ mod tests{
     #[test] fn retired_capture_flag_is_accepted_but_has_no_effect(){
         assert_eq!(parse("[experiments]\nfitness_native=true").unwrap(),Settings::default());
         assert_eq!(parse("[experiments]\nfitness_native=false").unwrap(),Settings::default());
-        let off="[experiments]\nfitness_saved=false\nfocus=false\ninfinite_clip=false\nweapon_acquisition=false\nbuffs=false\ndiagnostics=false\nfitness_native=true";
+        let off="[experiments]\nfitness_saved=false\nfocus=false\ninfinite_clip=false\nbuffs=false\ndiagnostics=false\nfitness_native=true";
         assert_eq!(parse(off).unwrap(),Settings::experiments_off());
         assert!(!parse(off).unwrap().any());
         assert!(parse("[experiments]\nfitness_native=true\nfitness_native=false").is_err());
@@ -240,6 +240,13 @@ mod tests{
         assert_eq!(key_label(VK_F10),"F10");
         assert_eq!(key_label(VK_NUMPAD5),"Num5");
         assert_eq!(parse("[keys]\nup=Down\ndown=Up").unwrap().keys[1..3],[VK_DOWN,VK_UP]);
+    }
+    #[test] fn acquisition_is_a_regular_feature_with_legacy_alias(){
+        let off=Settings::experiments_off();
+        assert!(off.weapon_acquisition&&!off.any());
+        assert!(!parse("[features]\nweapon_acquisition=false").unwrap().weapon_acquisition);
+        assert!(!parse("[experiments]\nweapon_acquisition=false").unwrap().weapon_acquisition);
+        assert!(parse("[features]\nweapon_acquisition=true\n[experiments]\nweapon_acquisition=false").is_err());
     }
     #[test] fn regular_features_and_legacy_aliases(){
         let off=parse("[features]\nvehicle_spawn=false\nforward_teleport=false\n").unwrap();
@@ -306,7 +313,7 @@ mod tests{
         let invalid=load_file(&path);
         assert!(!invalid.settings.any());
         assert!(invalid.settings.enabled&&!invalid.settings.capture_keys);
-        assert!(!invalid.settings.vehicle_spawn&&!invalid.settings.forward_teleport&&!invalid.settings.nearby_vehicle_lock&&!invalid.settings.buffs);
+        assert!(!invalid.settings.vehicle_spawn&&!invalid.settings.forward_teleport&&!invalid.settings.nearby_vehicle_lock&&!invalid.settings.buffs&&!invalid.settings.weapon_acquisition);
         assert!(invalid.warning.is_some());
         assert_eq!(fs::read_to_string(&path).unwrap(),bad);
         fs::remove_dir_all(dir).unwrap();

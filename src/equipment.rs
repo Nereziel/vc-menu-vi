@@ -1,10 +1,12 @@
 //! Raise shared ammunition reserves for the active protagonist's owned conventional firearms.
 //! Hashes: gta6master weapon_catalog.inc (MIT); NativeDB Scarlett 1.0.2.1.
-//! No weapon grants, inventory-memory changes, auto-equipping or reload calls.
+//! Separate explicit equip action; no weapon grants, inventory-memory changes or auto-equip.
 use crate::native::{Player,Session};
+use std::{sync::Mutex,time::{Duration,Instant}};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
 const CURRENT_WEAPON:u64=0x465FE2ABC5781BB4;
+const SET_CURRENT_WEAPON:u64=0xAB6883F352096D4D;
 const VALID:u64=0xA30CCB4C6C838EE9;
 const OWNED:u64=0x770BD74372134FD0;
 const GUN:u64=0x114246A28FA41D68;
@@ -14,6 +16,7 @@ const AMMO_GET:u64=0xAA86B93EC62DDFCE;
 const AMMO_SET:u64=0xEE189281A02E1E0F;
 pub(crate) const REQUIRED:&[u64]=&[HEALTH_GET,VALID,OWNED,GUN,AMMO_TYPE,AMMO_MAX,AMMO_GET,AMMO_SET];
 pub(crate) const INSPECT_REQUIRED:&[u64]=&[HEALTH_GET,VALID,OWNED,GUN,AMMO_TYPE,AMMO_MAX,AMMO_GET];
+pub(crate) const EQUIP_REQUIRED:&[u64]=&[HEALTH_GET,VALID,OWNED,GUN,CURRENT_WEAPON,SET_CURRENT_WEAPON];
 pub(crate) const CURRENT_REQUIRED:&[u64]=&[HEALTH_GET,CURRENT_WEAPON,VALID,OWNED,GUN,AMMO_TYPE,AMMO_MAX,AMMO_GET,AMMO_SET];
 pub(crate) const CATEGORIES:[&str;8]=["Pistols","Revolvers","SMGs","Shotguns","Rifles","Marksman rifles","Sniper rifles","Machine guns"];
 
@@ -89,6 +92,9 @@ fn target(s:&Session<'_>,p:Player,w:u32)->Result<Option<Target>,&'static str>{
     if !s.flag(VALID,&[u64::from(w)])? || !owned(s,p,w)? || !s.flag(GUN,&[u64::from(w)])?{
         return Ok(None);
     }
+    owned_target(s,p,w)
+}
+fn owned_target(s:&Session<'_>,p:Player,w:u32)->Result<Option<Target>,&'static str>{
     let [a,b]=p.ped.0;
     let ammo=s.scalar(AMMO_TYPE,&[a,b,u64::from(w)])?;
     if ammo==0||ammo==u32::MAX{return Ok(None);}
@@ -128,6 +134,27 @@ fn current_weapon(s:&Session<'_>,p:Player)->Result<Option<u32>,&'static str>{
     if s.flag(CURRENT_WEAPON,&[a,b,&mut weapon as *mut u32 as u64,0,1])?
         && weapon!=0 && weapon!=u32::MAX{Ok(Some(weapon))}else{Ok(None)}
 }
+// NativeDB corroborates the eight-cell ABI. The upstream Scarlett trainer
+// uses equipNow=true, attachPoint=0, flags=false,false, final mode=4.
+fn equip_args(p:Player,weapon:u32)->[u64;8]{
+    let [a,b]=p.ped.0;
+    [a,b,u64::from(weapon),1,0,0,0,4]
+}
+pub(crate) fn equip(s:&Session<'_>,p:Player,index:u8)->Result<&'static str,&'static str>{
+    s.preflight(EQUIP_REQUIRED)?;
+    alive(s,p)?;
+    let w=weapon_hash(index).ok_or("Unknown catalog firearm.")?;
+    if !s.flag(VALID,&[u64::from(w)])?||!s.flag(GUN,&[u64::from(w)])?||!owned(s,p,w)?{
+        return Err("Selected firearm unavailable or not owned.");
+    }
+    if current_weapon(s,p)?==Some(w){return Ok("Selected firearm already equipped.");}
+    s.check_player(p)?;
+    if !owned(s,p,w)?{return Err("Selected firearm no longer owned.");}
+    s.call(SET_CURRENT_WEAPON,&equip_args(p,w),0)?;
+    s.check_player(p)?;
+    if current_weapon(s,p)?==Some(w){Ok("Selected firearm equipped and verified.")}
+    else{Err("Equip requested; current weapon not confirmed.")}
+}
 // Shared write path for all, selected, and currently equipped owned firearms.
 // The setter raises reserve ammo and caps it in the game's own inventory path.
 fn raise_target(s:&Session<'_>,p:Player,t:Target,minimum:i32,require_current:bool)->Result<bool,&'static str>{
@@ -140,10 +167,12 @@ fn raise_target(s:&Session<'_>,p:Player,t:Target,minimum:i32,require_current:boo
         s.check_player(p)?;
         let [a,b]=p.ped.0;
         // The fourth logical argument (reason) is zero in the upstream in-game test.
-        invalidate();
-        s.call(AMMO_SET,&[a,b,u64::from(t.ammo),minimum as u64,0],0)?;
-        s.check_player(p)?;
-        if current(s,p,t.ammo)?<minimum{return Err("Requested reserve not confirmed; earlier writes may have applied.");}
+        let result=s.call(AMMO_SET,&[a,b,u64::from(t.ammo),minimum as u64,0],0)
+            .and_then(|_|{s.check_player(p)?;current(s,p,t.ammo)});
+        match result{
+            Ok(after)=>{update_amount(p,t.ammo,after);if after<minimum{return Err("Requested reserve not confirmed; earlier writes may have applied.");}},
+            Err(reason)=>{invalidate();return Err(reason);}
+        }
     }
     Ok(true)
 }
@@ -168,8 +197,62 @@ pub(crate) fn refill_current(s:&Session<'_>,p:Player)->Result<bool,&'static str>
 #[derive(Clone,Copy,Debug)]
 enum State {Unknown,Unavailable,NotOwned,Owned,Reserve(i32,i32,u32)}
 #[derive(Clone,Copy)]
-struct View {player:Player,states:[State;GUNS.len()],at:std::time::Instant}
-static VIEW:std::sync::Mutex<Option<View>>=std::sync::Mutex::new(None);
+struct View {player:Player,states:[State;GUNS.len()],at:Instant,amounts_at:Instant}
+static VIEW:Mutex<Option<View>>=Mutex::new(None);
+const AMMO_LEASE:Duration=Duration::from_secs(1);
+const SCAN_INTERVAL:Duration=Duration::from_millis(100);
+const SCAN_BATCH:usize=4;
+const TOPOLOGY_INTERVAL:Duration=Duration::from_secs(15);
+const AMOUNT_INTERVAL:Duration=Duration::from_secs(1);
+const TOPOLOGY_TTL:Duration=Duration::from_secs(30);
+const AMOUNT_TTL:Duration=Duration::from_secs(5);
+
+struct Scan{cursor:usize,states:[State;GUNS.len()]}
+impl Scan{
+    fn new()->Self{Self{cursor:0,states:[State::Unknown;GUNS.len()]}}
+    fn end(&self)->usize{(self.cursor+SCAN_BATCH).min(GUNS.len())}
+}
+struct AmmoBrowser{
+    interest:Option<(Player,Instant)>,generation:u64,scan:Option<Scan>,next:Option<Instant>,
+}
+impl AmmoBrowser{
+    const fn new()->Self{Self{interest:None,generation:0,scan:None,next:None}}
+    fn current(&self,now:Instant)->Option<Player>{
+        self.interest.filter(|(_,at)|now.saturating_duration_since(*at)<AMMO_LEASE).map(|(p,_)|p)
+    }
+    fn reset_scan(&mut self){self.generation=self.generation.wrapping_add(1);self.scan=None;}
+    fn publish(&mut self,player:Option<Player>,now:Instant){
+        if self.current(now)!=player||(player.is_none()&&self.interest.is_some()){self.reset_scan();}
+        self.interest=player.map(|p|(p,now));
+    }
+    fn due(&mut self,now:Instant)->Option<(Player,u64,Option<Scan>)>{
+        let player=self.current(now)?;
+        if self.next.is_some_and(|at|now<at){return None;}
+        self.next=Some(now+SCAN_INTERVAL);
+        Some((player,self.generation,self.scan.take()))
+    }
+    fn matching(&self,p:Player,g:u64,now:Instant)->bool{
+        self.generation==g&&self.current(now)==Some(p)
+    }
+}
+static AMMO_BROWSER:Mutex<AmmoBrowser>=Mutex::new(AmmoBrowser::new());
+pub(crate) fn ammo_interest(player:Option<Player>){
+    AMMO_BROWSER.lock().unwrap_or_else(|e|e.into_inner()).publish(player,Instant::now());
+}
+fn set_amount(states:&mut [State],ammo:u32,amount:i32){
+    for state in states{
+        if let State::Reserve(n,_,key)=state{if *key==ammo{*n=amount;}}
+    }
+}
+fn update_amount(p:Player,ammo:u32,amount:i32){
+    if let Some(view)=VIEW.lock().unwrap_or_else(|e|e.into_inner()).as_mut().filter(|v|v.player==p){
+        set_amount(&mut view.states,ammo,amount);
+    }
+}
+fn readable_view(v:View,p:Option<Player>,now:Instant)->bool{
+    Some(v.player)==p&&now.saturating_duration_since(v.at)<TOPOLOGY_TTL
+        &&now.saturating_duration_since(v.amounts_at)<AMOUNT_TTL
+}
 fn alive(s:&Session<'_>,p:Player)->Result<(),&'static str>{
     s.check_player(p)?;
     let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
@@ -180,23 +263,83 @@ pub(crate) fn catalog_index(category:u8,ordinal:usize)->Option<u8>{
     GUNS.iter().enumerate().filter(|(_,w)|w.category==category).nth(ordinal).map(|(i,_)|i as u8)
 }
 pub(crate) fn weapon_hash(index:u8)->Option<u32>{GUNS.get(usize::from(index)).map(|w|w.hash)}
-pub(crate) fn invalidate(){*VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;}
+pub(crate) fn invalidate(){
+    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
+    AMMO_BROWSER.lock().unwrap_or_else(|e|e.into_inner()).reset_scan();
+}
 pub(crate) fn weapon_name(index:u8)->&'static str{GUNS.get(usize::from(index)).map_or("Unknown",|w|w.name)}
-pub(crate) fn inspect(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+fn read_state(s:&Session<'_>,p:Player,w:Firearm)->Result<State,&'static str>{
+    s.check_player(p)?;
+    Ok(if !s.flag(VALID,&[u64::from(w.hash)])?||!s.flag(GUN,&[u64::from(w.hash)])?{State::Unavailable}
+    else if !owned(s,p,w.hash)?{State::NotOwned}
+    else if let Some(t)=owned_target(s,p,w.hash)?{State::Reserve(0,t.max,t.ammo)}
+    else{State::Owned})
+}
+fn read_amounts(s:&Session<'_>,p:Player,states:&mut [State;GUNS.len()])->Result<(),&'static str>{
+    s.preflight(&[HEALTH_GET,AMMO_GET])?;
+    alive(s,p)?;
+    // Exactly one reserve read per actual shared ammo type.
+    for pool in pool_samples(states){set_amount(states,pool.ammo,current(s,p,pool.ammo)?);}
+    s.check_player(p)
+}
+fn scan_range(s:&Session<'_>,p:Player,scan:&mut Scan,end:usize)->Result<(),&'static str>{
     s.preflight(INSPECT_REQUIRED)?;
     alive(s,p)?;
-    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
-    let mut states=[State::Unknown;GUNS.len()];
-    for (i,w) in GUNS.iter().enumerate(){
-        s.check_player(p)?;
-        states[i]=if !s.flag(VALID,&[u64::from(w.hash)])? || !s.flag(GUN,&[u64::from(w.hash)])?{State::Unavailable}
-        else if !owned(s,p,w.hash)?{State::NotOwned}
-        else if let Some(t)=target(s,p,w.hash)?{State::Reserve(current(s,p,t.ammo)?,t.max,t.ammo)}
-        else{State::Owned};
+    for (i,w) in GUNS.iter().enumerate().take(end).skip(scan.cursor){
+        scan.states[i]=read_state(s,p,*w)?;
     }
     s.check_player(p)?;
-    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(View{player:p,states,at:std::time::Instant::now()});
+    scan.cursor=end;
+    Ok(())
+}
+pub(crate) fn inspect(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    invalidate();
+    let mut scan=Scan::new();
+    scan_range(s,p,&mut scan,GUNS.len())?;
+    read_amounts(s,p,&mut scan.states)?;
+    let now=Instant::now();
+    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(View{player:p,states:scan.states,at:now,amounts_at:now});
     Ok("Owned firearms and shared ammo pools sampled.")
+}
+pub(crate) fn tick_ammo(s:&Session<'_>,paused:bool){
+    if paused{return;}
+    let now=Instant::now();
+    let job=AMMO_BROWSER.lock().unwrap_or_else(|e|e.into_inner()).due(now);
+    let Some((p,generation,scan))=job else{return;};
+    let old=(*VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|v.player==p);
+    // Refresh amounts independently while a new topology is being scanned.
+    let mut next_view=old.filter(|v|now.saturating_duration_since(v.amounts_at)>=AMOUNT_INTERVAL);
+    let mut old_invalid=false;
+    if let Some(v)=next_view.as_mut(){
+        if read_amounts(s,p,&mut v.states).is_ok(){v.amounts_at=Instant::now();}
+        else{next_view=None;old_invalid=true;}
+    }
+    let needs_scan=old_invalid||scan.is_some()||old.is_none_or(|v|now.saturating_duration_since(v.at)>=TOPOLOGY_INTERVAL);
+    let mut remaining=None;
+    let mut failure=false;
+    if needs_scan{
+        let mut scan=scan.unwrap_or_else(Scan::new);
+        let end=scan.end();
+        if scan_range(s,p,&mut scan,end).is_err(){failure=true;}
+        else if scan.cursor==GUNS.len(){
+            if read_amounts(s,p,&mut scan.states).is_ok(){
+                let at=Instant::now();
+                next_view=Some(View{player:p,states:scan.states,at,amounts_at:at});
+            }else{failure=true;}
+        }else{remaining=Some(scan);}
+    }
+    let now=Instant::now();
+    let mut browser=AMMO_BROWSER.lock().unwrap_or_else(|e|e.into_inner());
+    if !browser.matching(p,generation,now){return;}
+    browser.scan=remaining;
+    if failure{browser.scan=None;browser.next=Some(now+AMOUNT_INTERVAL);}
+    if let Some(view)=next_view{
+        *VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(view);
+    }else if old_invalid{
+        // A removed ammo type must not poison future scans: discard only
+        // the failed view, retain the bounded partial topology job.
+        *VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
+    }
 }
 // Group by the game's actual ammo-type hash, never by weapon class.
 // The readable max for a shared pool is the highest capacity of its owned
@@ -237,10 +380,13 @@ fn ammo_name(ammo:u32)->Option<&'static str>{
 pub(crate) fn ammo_label(ammo:u32)->String{
     ammo_name(ammo).map_or_else(||format!("0x{ammo:08X}"),str::to_owned)
 }
+fn view_for(player:Option<Player>)->Option<View>{
+    let now=Instant::now();
+    (*VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|readable_view(*v,player,now))
+}
+pub(crate) fn ammo_sample_ready(player:Option<Player>)->bool{view_for(player).is_some()}
 pub(crate) fn sampled_pools(player:Option<Player>)->Vec<AmmoPool>{
-    let view=(*VIEW.lock().unwrap_or_else(|e|e.into_inner()))
-        .filter(|v|Some(v.player)==player&&v.at.elapsed()<std::time::Duration::from_secs(30));
-    view.map_or_else(Vec::new,|v|pool_samples(&v.states))
+    view_for(player).map_or_else(Vec::new,|v|pool_samples(&v.states))
 }
 pub(crate) fn adjust_reserve(value:i32,max:i32,direction:i32)->i32{
     (i64::from(value)+50*i64::from(direction.signum())).clamp(0,i64::from(max.max(0))) as i32
@@ -267,6 +413,35 @@ pub(crate) fn raise_pool(s:&Session<'_>,p:Player,ammo:u32,minimum:i32,expected_m
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn equip_uses_reviewed_cells(){
+        let p=Player{ped:crate::native::Guid([12,34]),index:0,character:1};
+        assert_eq!(equip_args(p,0x63701876),[12,34,0x63701876,1,0,0,0,4]);
+    }
+    #[test] fn ammo_amount_changes_preserve_topology_and_update_shared_pool(){
+        let mut states=[State::Reserve(1,50,5),State::Reserve(2,100,5),State::Reserve(3,10,7)];
+        set_amount(&mut states,5,80);
+        let pools=pool_samples(&states);
+        assert!(pools.contains(&AmmoPool{ammo:5,amount:80,max:100,weapons:2}));
+        assert!(pools.contains(&AmmoPool{ammo:7,amount:3,max:10,weapons:1}));
+    }
+    #[test] fn ammo_scan_is_bounded_and_abandons_old_lease(){
+        let now=Instant::now();
+        let p=Player{ped:crate::native::Guid([12,34]),index:0,character:1};
+        let other=Player{character:2,..p};
+        let mut b=AmmoBrowser::new();
+        b.publish(Some(p),now);
+        let (_,g,scan)=b.due(now).unwrap();
+        assert!(scan.is_none());
+        let mut scan=Scan::new();
+        assert_eq!(scan.end(),4);
+        scan.cursor=GUNS.len()-1;
+        assert_eq!(scan.end(),GUNS.len());
+        b.publish(Some(other),now+Duration::from_millis(20));
+        assert!(!b.matching(p,g,now+Duration::from_millis(20)));
+        assert!(b.due(now+Duration::from_millis(20)).is_none());
+        assert_eq!(b.due(now+SCAN_INTERVAL).unwrap().0,other);
+        assert!(b.due(now+Duration::from_secs(2)).is_none());
+    }
     #[test] fn pools_group_by_actual_hash_not_weapon_category(){
         let pools=pool_samples(&[
             State::Reserve(12,50,0x743D4F54),

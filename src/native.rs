@@ -402,8 +402,8 @@ fn submit_inner(action:Action,expected_player:Option<Player>) {
         return;
     }
     let Some(target)=player_snapshot() else { status("Waiting for a valid Story Mode player."); return; };
-    if expected_player.is_some_and(|p|p!=target){status("Player changed; confirm the selected weapon again.");return;}
-    if let Action::TestAcquireWeapon(index)=action{
+    if expected_player.is_some_and(|p|p!=target){status("Player changed; confirm the selected action again.");return;}
+    if let Action::AcquireWeapon(index)=action{
         if !crate::acquisition::can_acquire(Some(target),index){
             status(crate::acquisition::unavailable_reason(Some(target),index));return;
         }
@@ -483,4 +483,5 @@ extern "system" fn update_detour(collection:*mut c_void) {
     if let Some(message)=crate::assist::tick(&session,foreground){status(message);}
     trainer::tick_protection(&session,foreground);
     crate::acquisition::tick_browser(&session,foreground);
+    crate::equipment::tick_ammo(&session,foreground);
 }

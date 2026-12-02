@@ -107,7 +107,7 @@ impl Weather {
 pub(crate) enum Action {
     Health,Stamina,Vitals,Focus,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
-    InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),TestAcquireWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,
+    InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
     VehicleLock(bool),ToggleTyreProtection,InspectSeats,MoveSeat(Guid,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
@@ -125,7 +125,7 @@ impl Action {
             Self::TestAllBuffs(_)=>cfg.buffs,
             Self::Forward=>cfg.forward_teleport,
             Self::TestInfiniteClip(_)=>cfg.infinite_clip,
-            Self::TestAcquireWeapon(_)=>cfg.weapon_acquisition,
+            Self::AcquireWeapon(_)=>cfg.weapon_acquisition,
             Self::SpawnVehicle(..)|Self::CancelSpawn=>cfg.vehicle_spawn,
             _=>true,
         }
@@ -156,9 +156,10 @@ impl Action {
             Self::Focus=>"Refill Focus (test)",
             Self::InspectFocus=>"Read special ability state",
             Self::InspectWeapons=>"Refresh full catalog (optional)",
-            Self::InspectAmmoPools=>"Refresh owned ammo types",
+            Self::InspectAmmoPools=>"Refresh ammo types (optional)",
             Self::RaiseAmmoPool(..)=>"Raise shared ammo reserve",
-            Self::TestAcquireWeapon(_)=>"Acquire selected firearm (test)",
+            Self::AcquireWeapon(_)=>"Acquire selected firearm",
+            Self::EquipWeapon(_)=>"Equip selected firearm",
             Self::SpawnVehicle(..)=>"Spawn selected vehicle",
             Self::CancelSpawn=>"Stop spawn / observation",
             Self::ClearWanted=>"Clear wanted level",
@@ -224,7 +225,8 @@ impl Action {
             Self::InspectFocus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET],
             Self::InspectWeapons|Self::InspectAmmoPools=>equipment::INSPECT_REQUIRED,
             Self::RaiseAmmoPool(..)=>equipment::REQUIRED,
-            Self::TestAcquireWeapon(_)=>acquisition::REQUIRED,
+            Self::AcquireWeapon(_)=>acquisition::REQUIRED,
+            Self::EquipWeapon(_)=>equipment::EQUIP_REQUIRED,
             Self::SpawnVehicle(..)=>spawn::REQUIRED,
             Self::CancelSpawn=>&[],
             Self::ClearWanted=>&[WANTED_GET,WANTED_CLEAR],
@@ -1114,7 +1116,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::InspectWeapons=>acquisition::refresh(s,p),
         Action::InspectAmmoPools=>equipment::inspect(s,p),
         Action::RaiseAmmoPool(ammo,amount,max)=>equipment::raise_pool(s,p,ammo,amount,max),
-        Action::TestAcquireWeapon(i)=>acquisition::acquire(s,p,i),
+        Action::AcquireWeapon(i)=>acquisition::acquire(s,p,i),
+        Action::EquipWeapon(i)=>equipment::equip(s,p,i),
         Action::SpawnVehicle(i,distance)=>spawn::begin(s,p,i,distance),
         Action::CancelSpawn=>spawn::cancel(s),
         Action::RepairVehicle=>{
@@ -1211,21 +1214,22 @@ mod tests{
         let off=config::Settings::experiments_off();
         for action in [Action::InspectFitness,Action::SetFitness(0,1,0),Action::MaxFitness([0;3]),
             Action::Focus,Action::InspectFocus,
-            Action::TestInfiniteClip(true),Action::TestInfiniteClip(false),Action::TestAcquireWeapon(0),Action::TestAllBuffs(true),Action::TestAllBuffs(false)]{
+            Action::TestInfiniteClip(true),Action::TestInfiniteClip(false),Action::TestAllBuffs(true),Action::TestAllBuffs(false)]{
             assert!(action.experimental());
             assert!(!action.allowed(off));
         }
         for action in [Action::Health,Action::Waypoint,Action::ToCompanion,Action::GrantCash(100),Action::RepairVehicle,
-            Action::MaxOwnedAmmo,Action::InspectStats,Action::ToggleAssist(assist::Mode::Ammo),Action::Forward,Action::SpawnVehicle(0,10),Action::CancelSpawn]{
+            Action::MaxOwnedAmmo,Action::InspectStats,Action::ToggleAssist(assist::Mode::Ammo),Action::Forward,Action::SpawnVehicle(0,10),Action::CancelSpawn,Action::AcquireWeapon(0),Action::EquipWeapon(0)]{
             assert!(!action.experimental());
             assert!(action.allowed(off));
         }
         let saved=config::Settings{fitness_saved:true,..off};
         assert!(Action::SetFitness(0,1,0).allowed(saved));
         assert!(Action::InspectFitness.allowed(saved));
-        let weapon=config::Settings{weapon_acquisition:true,..off};
-        assert!(Action::TestAcquireWeapon(0).allowed(weapon));
-        assert!(!Action::TestInfiniteClip(true).allowed(weapon));
+        let no_acquire=config::Settings{weapon_acquisition:false,..off};
+        assert!(!Action::AcquireWeapon(0).allowed(no_acquire));
+        assert!(Action::EquipWeapon(0).allowed(no_acquire));
+        assert!(!Action::TestInfiniteClip(true).allowed(off));
         let no_spawn=config::Settings{vehicle_spawn:false,..off};
         assert!(!Action::SpawnVehicle(0,10).allowed(no_spawn));
         assert!(!Action::CancelSpawn.allowed(no_spawn));
@@ -1233,9 +1237,9 @@ mod tests{
         let no_forward=config::Settings{forward_teleport:false,..off};
         assert!(!Action::Forward.allowed(no_forward));
         assert!(Action::SpawnVehicle(0,10).allowed(no_forward));
-        assert!(!Action::TestAcquireWeapon(0).allowed(off));
+        assert!(Action::AcquireWeapon(0).allowed(off));
         let diag=config::Settings{diagnostics:true,..off};
-        assert!(!Action::TestAcquireWeapon(0).allowed(diag));
+        assert!(Action::AcquireWeapon(0).allowed(diag));
         assert!(!Action::Focus.allowed(diag));
     }
     #[test] fn focus_result_reports_observed_change_not_full_meter(){

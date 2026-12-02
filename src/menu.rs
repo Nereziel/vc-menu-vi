@@ -17,7 +17,7 @@ const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,HealthEditor,Assists,Statistics,CapacityTools,Fitness,Cash,Vehicle,VehicleMaintenance,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,Equipment,AmmoPools,World,Weather,Experiments,FocusTest,WeaponTest,VehicleSpawn,ClipTest }
+enum Page { Home,Player,HealthEditor,Assists,Statistics,CapacityTools,Fitness,Cash,Vehicle,VehicleMaintenance,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,Equipment,AmmoPools,World,Weather,Experiments,FocusTest,WeaponCatalog,VehicleSpawn,ClipTest }
 impl Page {
     fn protection_scope(self)->Option<trainer::ProtectionScope>{
         match self{
@@ -36,21 +36,21 @@ impl Page {
             Self::VehicleSeats|Self::VehicleStatus=>Self::VehicleProtection,
             Self::Locations|Self::Coordinates=>Self::Teleport,
             Self::Fitness|Self::FocusTest=>Self::Experiments,
-            Self::WeaponTest|Self::ClipTest=>Self::Equipment,
+            Self::WeaponCatalog|Self::ClipTest=>Self::Equipment,
             Self::AmmoPools=>Self::Equipment,
             Self::Weather=>Self::World,
         })
     }
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",Self::CapacityTools=>"Capacity shortcuts",
-            Self::HealthEditor=>"Health / appearance",Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FocusTest=>"Special ability test",Self::WeaponTest=>"Weapon acquisition test",Self::VehicleSpawn=>"Spawn vehicle",Self::ClipTest=>"No reload test",
+            Self::HealthEditor=>"Health / appearance",Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FocusTest=>"Special ability test",Self::WeaponCatalog=>"Weapon catalog",Self::VehicleSpawn=>"Spawn vehicle",Self::ClipTest=>"No reload test",
             Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance",Self::VehicleProtection=>"Vehicle access / protection",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather"}
     }
 }
 #[derive(Clone,Copy)]
 enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,HealthInfo,HealthTarget,ApplyHealth,SeatCurrent,SeatChoice,SeatInfo,ApplySeat,VehicleModelInfo,VehicleHealthInfo(u8),VehicleSpeedInfo,VehicleLockInfo,VehicleDamageInfo,
     Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,
-    FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,AmmoPoolChoice,AmmoPoolInfo,ReserveTarget,ApplyReserve,MaxSelectedPool,AcquireWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
+    FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,AmmoPoolChoice,AmmoPoolInfo,ReserveTarget,ApplyReserve,MaxSelectedPool,AcquireWeapon,EquipWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
     ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
@@ -70,8 +70,8 @@ const EXPERIMENTS:&[Item]=&[Item::Page(Page::Fitness),Item::Page(Page::FocusTest
     Item::ExportLog,Item::Back];
 const CLIP_TEST:&[Item]=&[Item::Action(Action::TestInfiniteClip(true)),Item::Action(Action::TestInfiniteClip(false)),Item::ExportLog,Item::Back];
 const VEHICLE_SPAWN:&[Item]=&[Item::SpawnState,Item::VehicleCategory,Item::VehicleChoice,Item::SpawnDistance,Item::SpawnVehicle,Item::Action(Action::CancelSpawn),Item::ExportLog,Item::Back];
-const WEAPON_TEST:&[Item]=&[Item::InventoryState,Item::Action(Action::InspectWeapons),Item::FirearmCategory,Item::FirearmChoice,Item::FirearmInfo,
-    Item::AcquireWeapon,Item::ExportLog,Item::Back];
+const WEAPON_CATALOG:&[Item]=&[Item::InventoryState,Item::Action(Action::InspectWeapons),Item::FirearmCategory,Item::FirearmChoice,Item::FirearmInfo,
+    Item::AcquireWeapon,Item::EquipWeapon,Item::ExportLog,Item::Back];
 const FOCUS_TEST:&[Item]=&[Item::Action(Action::InspectFocus),Item::FocusInfo(0),Item::FocusInfo(1),Item::ExportLog,Item::Back];
 const FITNESS:&[Item]=&[Item::Action(Action::InspectFitness),Item::Level(0),Item::Level(1),Item::Level(2),
     Item::MaxFitness,Item::FitnessWarning,Item::Back];
@@ -96,7 +96,7 @@ const LOCATIONS:&[Item]=&[Item::Slot,Item::SlotInfo,Item::StorageInfo,Item::Save
 const COORDINATES:&[Item]=&[Item::Action(Action::InspectPosition),Item::PositionInfo,Item::CoordStep,
     Item::CoordAxis(0),Item::CoordAxis(1),Item::GoCoordinates,Item::Action(Action::CancelTeleport),Item::Back];
 const EQUIPMENT:&[Item]=&[Item::Action(Action::RefillAmmo),Item::Action(Action::MaxOwnedAmmo),
-    Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Page(Page::AmmoPools),Item::Page(Page::WeaponTest),Item::Page(Page::ClipTest),Item::Back];
+    Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Page(Page::AmmoPools),Item::Page(Page::WeaponCatalog),Item::Page(Page::ClipTest),Item::Back];
 const AMMO_POOLS:&[Item]=&[Item::Action(Action::InspectAmmoPools),Item::AmmoPoolChoice,Item::AmmoPoolInfo,
     Item::ReserveTarget,Item::ApplyReserve,Item::MaxSelectedPool,Item::Back];
 const WORLD:&[Item]=&[Item::Action(Action::InspectClock),Item::ClockInfo,Item::ClockHour,Item::ClockMinute,
@@ -109,7 +109,6 @@ fn page_allowed(page:Page,cfg:config::Settings)->bool{
         Page::Experiments=>cfg.any(),
         Page::Fitness=>cfg.fitness_saved,
         Page::FocusTest=>cfg.focus,
-        Page::WeaponTest=>cfg.weapon_acquisition,
         Page::VehicleSpawn=>cfg.vehicle_spawn,
         Page::ClipTest=>cfg.infinite_clip,
         _=>true,
@@ -119,6 +118,7 @@ fn visible(item:Item,cfg:config::Settings)->bool{
     match item {
         Item::Page(p)=>page_allowed(p,cfg),
         Item::Action(a)=>a.allowed(cfg),
+        Item::AcquireWeapon=>cfg.weapon_acquisition,
         _=>true,
     }
 }
@@ -127,6 +127,7 @@ static VEHICLE_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static PLAYER_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static HEALTH_EDITOR_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static EQUIPMENT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
+static WEAPON_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static TELEPORT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 const HIDDEN_PAGE:&[Item]=&[Item::Back];
 fn items(p:Page)->&'static [Item] {
@@ -138,7 +139,7 @@ fn items(p:Page)->&'static [Item] {
         Page::Home=>if cfg.any(){HOME}else{&HOME[..HOME.len()-1]},
         Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
         Page::Player=>PLAYER_ROWS.get_or_init(||PLAYER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::HealthEditor=>HEALTH_EDITOR_ROWS.get_or_init(||HEALTH_EDITOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>VEHICLE_MAINTENANCE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
-        Page::FocusTest=>FOCUS_TEST,Page::WeaponTest=>WEAPON_TEST,Page::VehicleSpawn=>VEHICLE_SPAWN,Page::ClipTest=>CLIP_TEST,
+        Page::FocusTest=>FOCUS_TEST,Page::WeaponCatalog=>WEAPON_ROWS.get_or_init(||WEAPON_CATALOG.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleSpawn=>VEHICLE_SPAWN,Page::ClipTest=>CLIP_TEST,
         Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT_ROWS.get_or_init(||TELEPORT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT_ROWS.get_or_init(||EQUIPMENT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER
     }
 }
@@ -300,7 +301,7 @@ impl Nav {
                 if p==Page::VehicleStatus && self.row(Item::Action(Action::InspectVehicleStatus)).1{native::submit(Action::InspectVehicleStatus);}
                 if p==Page::VehicleSeats {self.seat_slot=0;if self.row(Item::Action(Action::InspectSeats)).1{native::submit(Action::InspectSeats);}}
                 if p==Page::Statistics && self.row(Item::Action(Action::InspectStats)).1{native::submit(Action::InspectStats);}
-                if p==Page::AmmoPools {self.reserve_draft=None;if self.row(Item::Action(Action::InspectAmmoPools)).1{native::submit(Action::InspectAmmoPools);}}
+                if p==Page::AmmoPools {self.reserve_draft=None;}
                 if p==Page::HealthEditor {self.health_draft=None;if self.row(Item::Action(Action::InspectHealth)).1{native::submit(Action::InspectHealth);}}
                 if p==Page::Fitness && self.fitness().is_none() {native::submit(Action::InspectFitness);}
                 if p==Page::Coordinates {self.coord_draft=None;native::submit(Action::InspectPosition);}
@@ -397,13 +398,20 @@ impl Nav {
                     if let Some(i)=self.selected_weapon(){
                         if self.acquire_arm.is_some_and(|(armed,at)|armed==i && at.elapsed()<=Duration::from_secs(5)){
                             self.acquire_arm=None;self.spawn_arm=None;
-                            if let Some(p)=self.player{native::submit_for_player(Action::TestAcquireWeapon(i),p);}
+                            if let Some(p)=self.player{native::submit_for_player(Action::AcquireWeapon(i),p);}
                         }else{
                             self.acquire_arm=Some((i,Instant::now()));
                             native::status(format!("Acquire {}? Confirm again within 5s. Risk of crash/save changes.",equipment::weapon_name(i)));
                         }
                     }
                 }else{self.acquire_arm=None;self.spawn_arm=None;}
+            },
+            Item::EquipWeapon=>{
+                if self.row(Item::EquipWeapon).1{
+                    if let Some((p,i))=self.player.zip(self.selected_weapon()){
+                        native::submit_for_player(Action::EquipWeapon(i),p);
+                    }
+                }
             },
             Item::InventoryState=>{},
             Item::ReserveTarget|Item::AmmoPoolChoice|Item::AmmoPoolInfo=>{},
@@ -412,7 +420,7 @@ impl Nav {
                 if self.row(item).1{
                     if let Some((ammo,value,max))=self.selected_reserve(){
                         let amount=if matches!(item,Item::MaxSelectedPool){max}else{value};
-                        native::submit(Action::RaiseAmmoPool(ammo,amount,max));
+                        if let Some(p)=self.player{native::submit_for_player(Action::RaiseAmmoPool(ammo,amount,max),p);}
                         self.reserve_draft=None;
                     }
                 }
@@ -438,7 +446,7 @@ impl Nav {
                     self.player.is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy()
                         && (a!=Action::PreviousPosition || self.player.is_some_and(teleport::has_previous))
                         && match a {Action::InspectCash=>cash::available(),Action::GrantCash(amount)=>cash::valid_amount(amount)&&cash::can_grant(),
-                            Action::TestAcquireWeapon(index)=>acquisition::can_acquire(self.player,index),
+                            Action::AcquireWeapon(index)=>acquisition::can_acquire(self.player,index),
                             Action::SpawnVehicle(..)=>spawn::available(),
                             Action::StopAssists=>assist::any(),_=>true}
                 };
@@ -522,16 +530,17 @@ impl Nav {
                 let armed=self.selected_weapon().is_some_and(|i|self.acquire_arm.is_some_and(|(j,at)|j==i&&at.elapsed()<=Duration::from_secs(5)));
                 (if self.selected_weapon().is_some_and(|i|acquisition::unresolved(self.player,i)){
                     "Acquire blocked: previous request unconfirmed".into()
-                }else if armed{"CONFIRM acquire selected firearm".into()}else{"Acquire selected firearm (test)".into()},
-                self.selected_weapon().is_some_and(|i|acquisition::sampled_acquirable(self.player,i)&&self.row(Item::Action(Action::TestAcquireWeapon(i))).1))
+                }else if armed{"CONFIRM acquire selected firearm".into()}else{"Acquire selected firearm".into()},
+                self.selected_weapon().is_some_and(|i|acquisition::sampled_acquirable(self.player,i)&&self.row(Item::Action(Action::AcquireWeapon(i))).1))
             },
+            Item::EquipWeapon=>("Equip selected firearm".into(),self.selected_weapon().is_some_and(|i|acquisition::sampled_owned(self.player,i)&&self.row(Item::Action(Action::EquipWeapon(i))).1)),
             Item::AmmoPoolChoice=>{
                 let pools=equipment::sampled_pools(self.player);
                 let i=pools.iter().position(|p|Some(p.ammo)==self.pool_choice).unwrap_or(0);
-                (pools.get(i).map_or("Ammo type: refresh first".into(),|pool|format!("{} / {}: {}  < >",i+1,pools.len(),equipment::ammo_label(pool.ammo))),!pools.is_empty())
+                (pools.get(i).map_or_else(||if equipment::ammo_sample_ready(self.player){"No readable owned ammo types".into()}else{"Checking owned ammo types...".into()},|pool|format!("{} / {}: {}  < >",i+1,pools.len(),equipment::ammo_label(pool.ammo))),!pools.is_empty())
             },
             Item::AmmoPoolInfo=>(self.selected_pool().map_or("No readable owned ammo pool".into(),|p|format!("Sample reserve: {} / {} ({} owned)",p.amount,p.max,p.weapons)),false),
-            Item::ReserveTarget=>(self.selected_reserve().map_or("Reserve amount: refresh ammo types".into(),|(_,value,max)|format!("Reserve floor: {value} / {max}  < >")),self.selected_reserve().is_some()&&native::has_all(equipment::REQUIRED)),
+            Item::ReserveTarget=>(self.selected_reserve().map_or("Reserve amount: checking ammo types".into(),|(_,value,max)|format!("Reserve floor: {value} / {max}  < >")),self.selected_reserve().is_some()&&native::has_all(equipment::REQUIRED)),
             Item::ApplyReserve=>(self.selected_reserve().map_or("Apply selected reserve".into(),|(_,value,_)|format!("Raise reserve to at least {value}")),
                 self.selected_reserve().is_some_and(|(ammo,value,max)|value>0&&self.selected_pool().is_some_and(|p|value>p.amount)
                     &&self.row(Item::Action(Action::RaiseAmmoPool(ammo,value,max))).1)),
@@ -713,7 +722,7 @@ pub(crate) fn run(module:usize) {
     loop {
         let mut msg=MSG::default();
         while unsafe { PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE) }!=0 {
-            if msg.message==WM_QUIT { trainer::protection_interest(None);acquisition::browser_interest(None);if let Some(file)=location_file.as_mut(){file.flush();} return; }
+            if msg.message==WM_QUIT { trainer::protection_interest(None);acquisition::browser_interest(None);equipment::ammo_interest(None);if let Some(file)=location_file.as_mut(){file.flush();} return; }
             unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
         let foreground=foreground_game(hwnd);
@@ -771,13 +780,15 @@ pub(crate) fn run(module:usize) {
         if let Some(capture)=capture.as_ref(){capture.context(host,open);}
         // Lease read-only native sampling only while the matching page is
         // visible. The script thread expires interest if the UI stalls.
-        let (scope,weapon)=if foreground.is_some()&&open{
+        let (scope,weapon,ammo)=if foreground.is_some()&&open{
             let n=NAV.lock().unwrap_or_else(|e|e.into_inner());
-            let weapon=if n.page==Page::WeaponTest{n.player.zip(n.selected_weapon())}else{None};
-            (n.page.protection_scope(),weapon)
-        }else{(None,None)};
+            let weapon=if n.page==Page::WeaponCatalog{n.player.zip(n.selected_weapon())}else{None};
+            let ammo=if n.page==Page::AmmoPools{n.player}else{None};
+            (n.page.protection_scope(),weapon,ammo)
+        }else{(None,None,None)};
         trainer::protection_interest(scope);
         acquisition::browser_interest(weapon);
+        equipment::ammo_interest(ammo);
         if let Some((_,r))=foreground.filter(|_|open) {
             let pos=(r.left+24,r.top+48);
             if !shown || location!=Some(pos) {
@@ -856,11 +867,11 @@ mod config_menu_tests{
         let cfg=config::Settings{focus:true,weapon_acquisition:true,..config::Settings::experiments_off()};
         let rows:Vec<_>=EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect();
         assert_eq!(return_selection(&rows,Page::FocusTest),0);
-        assert_eq!(return_selection(EQUIPMENT,Page::WeaponTest),4);
+        assert_eq!(return_selection(EQUIPMENT,Page::WeaponCatalog),4);
         assert_eq!(return_selection(&rows,Page::Fitness),0);
     }
     #[test] fn basic_pages_fit_fixed_window(){
-        for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WORLD,WEATHER]{
+        for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WORLD,WEATHER]{
             assert!(page.len()<=9);
         }
         assert!(page_allowed(Page::HealthEditor,config::Settings::default()));
@@ -869,7 +880,7 @@ mod config_menu_tests{
         let off=config::Settings::experiments_off();
         assert_eq!(HOME.iter().filter(|&&i|visible(i,off)).count(),6);
         assert!(!page_allowed(Page::Experiments,off));
-        for p in [Page::Fitness,Page::FocusTest,Page::WeaponTest,Page::ClipTest]{
+        for p in [Page::Fitness,Page::FocusTest,Page::ClipTest]{
             assert!(!page_allowed(p,off));
         }
         let focus=config::Settings{focus:true,..off};
@@ -883,6 +894,14 @@ mod config_menu_tests{
         assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,diag)).count(),2);
         let all=config::Settings{fitness_saved:true,focus:true,infinite_clip:true,weapon_acquisition:true,diagnostics:true,..off};
         assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,all)).count(),4);
+    }
+    #[test] fn regular_weapon_catalog_retains_equip_when_acquisition_disabled(){
+        let on=config::Settings::experiments_off();
+        let off=config::Settings{weapon_acquisition:false,..on};
+        assert!(page_allowed(Page::WeaponCatalog,on)&&page_allowed(Page::WeaponCatalog,off));
+        assert!(visible(Item::AcquireWeapon,on)&&!visible(Item::AcquireWeapon,off));
+        assert!(visible(Item::EquipWeapon,on)&&visible(Item::EquipWeapon,off));
+        assert!(visible(Item::Page(Page::WeaponCatalog),off));
     }
     #[test] fn focus_refill_has_one_player_entry_and_respects_ini(){
         let off=config::Settings::experiments_off();

@@ -1,4 +1,4 @@
-//! Experimental single-weapon inventory transaction for the pinned Scarlett build.
+//! User-tested single-weapon inventory transaction for the pinned Scarlett build.
 //! Based on oakboat/gta6master's MIT acquisition worker research (fe12580e).
 //! Explicit action only. Do not use the asynchronous VM wrapper from a synthetic context.
 //! An internal worker can still crash the game: no Rust SEH recovery is claimed.
@@ -113,6 +113,9 @@ fn sampled_ownership(player:Option<Player>,index:u8)->Option<Ownership>{
 pub(crate) fn sampled_acquirable(player:Option<Player>,index:u8)->bool{
     sampled_ownership(player,index)==Some(Ownership::NotOwned)
 }
+pub(crate) fn sampled_owned(player:Option<Player>,index:u8)->bool{
+    sampled_ownership(player,index)==Some(Ownership::Owned)
+}
 pub(crate) fn weapon_state_label(player:Option<Player>,index:u8)->&'static str{
     if player.is_none(){return "Waiting for Story Mode player";}
     if !crate::native::has_all(REQUIRED){return "Ownership handlers unavailable";}
@@ -198,12 +201,13 @@ pub(crate) fn unresolved(player:Option<Player>,index:u8)->bool{
         RECOVERY.lock().unwrap_or_else(|e|e.into_inner()).unresolved(p.character,weapon))
 }
 pub(crate) fn state_label()->&'static str{
-    if busy(){"Inventory test: pending ownership readback"}
+    if !crate::config::get().weapon_acquisition{"Acquisition disabled; equip owned weapons"}
+    else if busy(){"Inventory: pending ownership readback"}
     else if let Err(e)=workers(){e}
     else{
         let r=RECOVERY.lock().unwrap_or_else(|e|e.into_inner());
         r.global_denial(Instant::now()).unwrap_or(if r.pending.is_empty(){
-            "Inventory test: enabled; back up save first"
+            "Inventory ready; explicit acquisition only"
         }else{"Inventory: other firearms available"})
     }
 }
@@ -239,7 +243,7 @@ fn reconcile_selected(p:Player,index:u8,state:Ownership,now:Instant){
     if late{experiments::note(format!("Late ownership confirmed for {:08X}; previous request reconciled.",weapon));}
 }
 pub(crate) fn tick_browser(s:&Session<'_>,paused:bool){
-    if paused||!crate::config::get().weapon_acquisition||busy(){return;}
+    if paused||busy(){return;}
     let job=BROWSER.lock().unwrap_or_else(|e|e.into_inner()).due(Instant::now());
     let Some(((player,index),generation))=job else{return;};
     // Do not call natives while holding the browser mutex. Sample only the
