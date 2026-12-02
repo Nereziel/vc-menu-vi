@@ -34,6 +34,8 @@ display, controller support and DPI scaling are not implemented.
   verified wanted clear; one-shot invincibility toggle with damage-flag readback.
 - Player / Automatic assists: auto refill health, stamina and body vitals,
   auto clear wanted; default OFF, scoped to one current protagonist.
+  Enable all survival assists enables health, stamina and body vitals together
+  after preflight and immediate readback; existing wanted/ammo choices are preserved.
   The ammo assist is in Equipment only; Disable all auto assists stops every mode.
 - Statistics: refresh current/paired capacity ranks, draft and apply a 0–100
   value to one capacity, Boost all capacities +10 and Max all capacities.
@@ -45,10 +47,11 @@ display, controller support and DPI scaling are not implemented.
   transaction worker (not a direct cash write).
 - Vehicle: service (repair, clean and refuel in one action), repair, clean,
   start engine, refill fuel, upright stopped road vehicle, one-shot invincibility.
-- Teleport: waypoint, save/return one position
+- Teleport: waypoint, four session-only saved positions per protagonist, return
+  to the last teleport departure, and manual X/Y ground teleport
   for the active character (process lifetime), cancel. Collision streaming,
   bounded ground query, identity checks and post-move position readback.
-- Equipment / Weapons: refill current weapon and optional automatic reserve
+- Equipment / Weapons: readback-checked refill of the current weapon reserve and optional automatic reserve
   ammo refill. Normal reload is deliberately omitted.
 - Optional World: 12:00 / 00:00.
 - Experiments / Diagnostics: native Fitness observation and one-shot test, saved Fitness editor,
@@ -79,7 +82,7 @@ src/trainer.rs    small typed action set
 src/assist.rs     opt-in, bounded native resource maintenance
 src/stats.rs      active-character rank and save-stat readback
 src/cash.rs       isolated Scarlett reward transaction backend
-src/teleport.rs   bounded native streaming job, saved position
+src/teleport.rs   bounded native streaming job, per-protagonist location slots
 src/experiments.rs opt-in Fitness native observer, bounded replay and diagnostic export
 ```
 
@@ -122,6 +125,9 @@ Fitness uses the native integer save-stat getter and setter for the active prota
 2. Close the menu, do a normal workout or other Fitness activity, open the test page and stop capture. The opt-in observer forwards the original native unchanged and retains at most 64 recent calls; it records raw cells and the last observed protagonist, not a proven native target. Export diagnostics if no suitable call appears.
 3. A replay choice is enabled only for a recent (30 s) observed call inside UpdateAll with the same protagonist snapshot, recognized Fitness attribute (not weight), canonical cells and bounded i0=0..16/i2=1..16. These are conservative test limits, not decoded semantics. Press Enter twice within five seconds to replay the exact selected tuple once. No automatic replay, repeated boost, or arbitrary native caller. A tested observation cannot be replayed again; capture a fresh call before the next test. Character changes, stale records, missing readback and changed hook fingerprints refuse the test. Even replaying a genuine call can be unsafe outside its original script context. The observer remains process-lifetime pass-through when stopped; restart to remove its detour.
 4. The menu displays saved levels before and after the replay; readbacks at ~1 and ~5 seconds are logged. Other trainer actions are held during the delayed readback. These samples do not prove a live Fitness change; check the Fitness phone app and reload separately. Export diagnostics creates a timestamped `vc-menu-vi-diagnostics-*.log` beside the actual host executable, with raw arguments, observation context, and recent experiment results. No mandatory log file or per-native RVA configuration is added. Native hook install and replay remain experimental and must be live-tested.
+
+### Teleport locations and coordinates
+Saved locations has four independent slots for each protagonist. Left/Right selects the slot; Save replaces that slot, Teleport loads it, Clear erases it. Locations are in memory until game exit. Return to previous teleport origin records the actual position immediately before an issued move, including vehicle position when occupied; it can be used after a failed move readback too. Returning also records the departure so it can alternate between two places. Coordinates samples the current XYZ from the script dispatcher, then Left/Right adjusts X/Y with 1/10/100/1000 m steps. The teleport finds ground using the same bounded streaming/readback routine as waypoint; exact Z is deliberately not user-editable. Numeric bounds are not proof that a location is inside the playable map. Use free roam, not missions, interiors, boats or aircraft. All paths require live testing.
 
 ### No reload test (optional)
 The Experiments menu exposes explicit ON/OFF requests for the active protagonist using [WEAPON::_SET_PED_INFINITE_AMMO_CLIP](https://gta6.gg/natives/0x494358BE0455E1F9/) (`0x494358BE0455E1F9`, two GUID cells and a boolean, void return). No getter or live gameplay verification is available, so the trainer does not display a claimed actual ON/OFF state, repeat the write, or apply it to another protagonist. Turn it OFF before switching characters or restart the game to clear the process state. This is separate from auto reserve ammo; disabling all auto assists does not undo the test flag.

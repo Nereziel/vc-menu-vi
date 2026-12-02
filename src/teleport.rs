@@ -24,6 +24,10 @@ pub(crate) const SAVE_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING];
 pub(crate) const RETURN_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,FOCUS,CLEAR_FOCUS,
     COLLISION_REQUEST,COLLISION_READY,MOVE];
 pub(crate) const CANCEL_REQUIRED:&[u64]=&[CLEAR_FOCUS];
+pub(crate) const COORD_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,GROUND,MOVE];
+pub(crate) const SLOT_COUNT:u8=4;
+pub(crate) const XY_LIMIT:i32=99_999;
+pub(crate) const STEPS:[i32;4]=[1,10,100,1000];
 
 #[repr(C,align(16))]
 #[derive(Clone,Copy,Debug)]
@@ -43,8 +47,40 @@ impl Vec3 {
     }
 }
 #[derive(Clone,Copy)]
-struct Saved { character:u32,position:Vec3,heading:f32 }
-static SAVED:Mutex<Option<Saved>>=Mutex::new(None);
+struct Saved { position:Vec3,heading:f32 }
+static SAVED:Mutex<[[Option<Saved>;SLOT_COUNT as usize];2]>=Mutex::new([[None;SLOT_COUNT as usize];2]);
+static PREVIOUS:Mutex<[Option<Saved>;2]>=Mutex::new([None;2]);
+#[derive(Clone,Copy)]
+struct PositionSample {player:Player,position:Vec3}
+static SAMPLE:Mutex<Option<PositionSample>>=Mutex::new(None);
+fn owner(character:u32)->Option<usize>{
+    match character {0x2FE5AF54=>Some(0),0x257E5BAC=>Some(1),_=>None}
+}
+fn slot_index(slot:u8)->Option<usize>{(slot<SLOT_COUNT).then_some(usize::from(slot))}
+fn saved(player:Player,slot:u8)->Option<Saved>{
+    let i=owner(player.character)?;
+    let j=slot_index(slot)?;
+    SAVED.lock().unwrap_or_else(|e|e.into_inner())[i][j]
+}
+fn previous(player:Player)->Option<Saved>{
+    let i=owner(player.character)?;
+    PREVIOUS.lock().unwrap_or_else(|e|e.into_inner())[i]
+}
+pub(crate) fn saved_label(player:Option<Player>,slot:u8)->String{
+    player.and_then(|p|saved(p,slot)).map_or("Empty slot".into(),|s|
+        format!("Saved: {:.0}, {:.0}, {:.0}",s.position.x,s.position.y,s.position.z))
+}
+pub(crate) fn sampled_xy(player:Player)->Option<[i32;2]>{
+    (*SAMPLE.lock().unwrap_or_else(|e|e.into_inner())).filter(|s|s.player==player)
+        .map(|s|[s.position.x.round() as i32,s.position.y.round() as i32].map(|v|v.clamp(-XY_LIMIT,XY_LIMIT)))
+}
+pub(crate) fn sample_label(player:Option<Player>)->String{
+    (*SAMPLE.lock().unwrap_or_else(|e|e.into_inner())).filter(|s|Some(s.player)==player)
+        .map_or("Refresh current position first".into(),|s|format!("Sample XYZ: {:.1}, {:.1}, {:.1}",s.position.x,s.position.y,s.position.z))
+}
+fn valid_xy(x:i32,y:i32)->bool{
+    (-XY_LIMIT..=XY_LIMIT).contains(&x)&&(-XY_LIMIT..=XY_LIMIT).contains(&y)
+}
 #[derive(Clone,Copy)]
 struct Job { player:Player,entity:Guid,position:Vec3,heading:f32,ground:bool,
     started:Instant,placed:Option<Instant>,samples:u8,next_poll:Instant }
@@ -52,9 +88,8 @@ static JOB:Mutex<Option<Job>>=Mutex::new(None);
 static BUSY:AtomicBool=AtomicBool::new(false);
 static CLEANUP:AtomicBool=AtomicBool::new(false);
 pub(crate) fn busy()->bool { BUSY.load(Ordering::Acquire)||CLEANUP.load(Ordering::Acquire) }
-pub(crate) fn has_saved(player:Player)->bool {
-    SAVED.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|s|s.character==player.character)
-}
+pub(crate) fn has_saved(player:Player,slot:u8)->bool {saved(player,slot).is_some()}
+pub(crate) fn has_previous(player:Player)->bool {previous(player).is_some()}
 fn target(s:&Session<'_>,p:Player)->Result<Guid,&'static str>{
     let [a,b]=p.ped.0;
     Ok(s.optional_guid(VEHICLE,&[a,b,0])?.unwrap_or(p.ped))
@@ -67,17 +102,34 @@ fn heading(s:&Session<'_>,e:Guid)->Result<f32,&'static str>{
     let h=s.float(HEADING,&e.0)?;
     if h.abs()<=360.0 { Ok(h) } else { Err("Invalid entity heading.") }
 }
-pub(crate) fn save(s:&Session<'_>,p:Player)->Result<&'static str,&'static str> {
+pub(crate) fn save(s:&Session<'_>,p:Player,slot:u8)->Result<&'static str,&'static str> {
+    let i=owner(p.character).ok_or("Unknown protagonist.")?;
+    let j=slot_index(slot).ok_or("Invalid location slot.")?;
     let e=target(s,p)?;
     let position=coords(s,e)?;
     let heading=heading(s,e)?;
     s.check_player(p)?;
     if target(s,p)?!=e { return Err("Vehicle changed while saving."); }
-    *SAVED.lock().unwrap_or_else(|e|e.into_inner())=Some(Saved{character:p.character,position,heading});
-    Ok("Saved this position for the current character until game exit.")
+    SAVED.lock().unwrap_or_else(|e|e.into_inner())[i][j]=Some(Saved{position,heading});
+    Ok("Position saved in selected character slot until game exit.")
+}
+pub(crate) fn clear(p:Player,slot:u8)->Result<&'static str,&'static str>{
+    let i=owner(p.character).ok_or("Unknown protagonist.")?;
+    let j=slot_index(slot).ok_or("Invalid location slot.")?;
+    SAVED.lock().unwrap_or_else(|e|e.into_inner())[i][j]=None;
+    Ok("Selected location cleared.")
+}
+pub(crate) fn sample(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    *SAMPLE.lock().unwrap_or_else(|e|e.into_inner())=None;
+    let e=target(s,p)?;
+    let position=coords(s,e)?;
+    s.check_player(p)?;
+    if target(s,p)?!=e{return Err("Vehicle changed while reading coordinates.");}
+    *SAMPLE.lock().unwrap_or_else(|e|e.into_inner())=Some(PositionSample{player:p,position});
+    Ok("Current coordinates sampled; adjust X/Y and choose ground teleport.")
 }
 #[derive(Clone,Copy)]
-pub(crate) enum Destination { Waypoint,Forward,Return }
+pub(crate) enum Destination { Waypoint,Forward,Return(u8),Previous,Coordinates(i32,i32) }
 pub(crate) fn begin(s:&Session<'_>,p:Player,d:Destination)->Result<&'static str,&'static str>{
     if busy() { return Err("Teleport or streaming cleanup already pending."); }
     let e=target(s,p)?;
@@ -96,10 +148,17 @@ pub(crate) fn begin(s:&Session<'_>,p:Player,d:Destination)->Result<&'static str,
             (Vec3::new(pos.x+5.0*forward.x,pos.y+5.0*forward.y,pos.z+5.0*forward.z),
                 heading(s,e)?,false)
         },
-        Destination::Return=>{
-            let saved=(*SAVED.lock().unwrap_or_else(|e|e.into_inner()))
-                .filter(|v|v.character==p.character).ok_or("Save a position for this character first.")?;
+        Destination::Return(slot)=>{
+            let saved=saved(p,slot).ok_or("Save a position in this slot first.")?;
             (saved.position,saved.heading,false)
+        },
+        Destination::Previous=>{
+            let saved=previous(p).ok_or("No previous teleport origin for this character.")?;
+            (saved.position,saved.heading,false)
+        },
+        Destination::Coordinates(x,y)=>{
+            if !valid_xy(x,y){return Err("Coordinates outside supported numeric bounds.");}
+            (Vec3::new(x as f32,y as f32,1000.0),heading(s,e)?,true)
         },
     };
     if !position.valid() { return Err("Invalid teleport coordinates."); }
@@ -168,8 +227,14 @@ fn step(s:&Session<'_>,j:&mut Job)->Result<Option<&'static str>,&'static str>{
     if j.samples<3 || j.started.elapsed()<Duration::from_millis(200) { return Ok(None); }
     s.check_player(j.player)?;
     if target(s,j.player)?!=j.entity { return Err("Vehicle changed before placement."); }
+    // Capture the actual departure just before placement, not when streaming began.
+    let origin=Saved{position:coords(s,j.entity)?,heading:heading(s,j.entity)?};
+    let owner=owner(j.player.character).ok_or("Unknown protagonist.")?;
+    s.check_player(j.player)?;
+    if target(s,j.player)?!=j.entity{return Err("Vehicle changed before placement.");}
     let [lo,hi]=j.entity.0;
     s.call(MOVE,&[lo,hi,a,b,u64::from(j.heading.to_bits()),0,0,0],0)?;
+    PREVIOUS.lock().unwrap_or_else(|e|e.into_inner())[owner]=Some(origin);
     j.placed=Some(Instant::now());
     Ok(None)
 }
@@ -187,6 +252,16 @@ pub(crate) fn tick(s:&Session<'_>)->Option<String>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn slot_and_coordinate_limits(){
+        assert_eq!(owner(0x2FE5AF54),Some(0));
+        assert_eq!(owner(0x257E5BAC),Some(1));
+        assert_eq!(owner(0),None);
+        assert_eq!(slot_index(3),Some(3));
+        assert_eq!(slot_index(4),None);
+        assert!(valid_xy(-99_999,99_999));
+        assert!(!valid_xy(i32::MIN,0));
+        assert!(!valid_xy(0,100_000));
+    }
     #[test] fn packed_vector_roundtrip() {
         let p=Vec3::new(-12.0,345.0,7.5); let [a,b]=p.slots();
         assert_eq!(Vec3::decode([a,b,0,0]).unwrap().distance(p),0.0);

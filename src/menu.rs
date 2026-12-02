@@ -17,23 +17,24 @@ const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,Assists,Statistics,Fitness,Cash,Vehicle,Teleport,Equipment,World,Experiments,FitnessTest }
+enum Page { Home,Player,Assists,Statistics,Fitness,Cash,Vehicle,Teleport,Locations,Coordinates,Equipment,World,Experiments,FitnessTest }
 impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",
             Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",
-            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::Teleport=>"Teleport",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
+            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
     }
 }
 #[derive(Clone,Copy)]
 enum Item { Page(Page),Action(Action),Rank(u8),Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,
+    Slot,SlotInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,
     TraceToggle,TraceState,TraceLast,Replay,SampleBefore,SampleAfter,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
 const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),Item::Action(Action::Health),Item::Action(Action::Stamina),
     Item::Action(Action::Vitals),Item::Action(Action::TogglePlayerInvincible),Item::Action(Action::ClearWanted),
     Item::Page(Page::Assists),Item::Back];
-const ASSISTS:&[Item]=&[Item::Action(Action::ToggleAssist(assist::Mode::Health)),
+const ASSISTS:&[Item]=&[Item::Action(Action::EnableSurvivalAssists),Item::Action(Action::ToggleAssist(assist::Mode::Health)),
     Item::Action(Action::ToggleAssist(assist::Mode::Stamina)),Item::Action(Action::ToggleAssist(assist::Mode::Wanted)),
     Item::Action(Action::ToggleAssist(assist::Mode::Vitals)),Item::Action(Action::StopAssists),Item::Back];
 const STATS:&[Item]=&[Item::Action(Action::InspectStats),Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
@@ -51,22 +52,25 @@ const CASH:&[Item]=&[Item::CashBalance,Item::CashState,Item::Action(Action::Insp
     Item::Action(Action::GrantCash(cash::AMOUNTS[4])),Item::Back];
 const VEHICLE:&[Item]=&[Item::Action(Action::ServiceVehicle),Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
     Item::Action(Action::StartEngine),Item::Action(Action::RefillFuel),Item::Action(Action::UprightVehicle),Item::Action(Action::ToggleVehicleInvincible),Item::Back];
-const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Action(Action::SavePosition),
-    Item::Action(Action::ReturnPosition),Item::Action(Action::CancelTeleport),Item::Back];
+const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Page(Page::Locations),Item::Page(Page::Coordinates),
+    Item::Action(Action::PreviousPosition),Item::Action(Action::CancelTeleport),Item::Back];
+const LOCATIONS:&[Item]=&[Item::Slot,Item::SlotInfo,Item::SaveSlot,Item::LoadSlot,Item::ClearSlot,Item::Back];
+const COORDINATES:&[Item]=&[Item::Action(Action::InspectPosition),Item::PositionInfo,Item::CoordStep,
+    Item::CoordAxis(0),Item::CoordAxis(1),Item::GoCoordinates,Item::Action(Action::CancelTeleport),Item::Back];
 const EQUIPMENT:&[Item]=&[Item::Action(Action::RefillAmmo),
     Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Back];
 const WORLD:&[Item]=&[Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Back];
 fn items(p:Page)->&'static [Item] {
     match p { Page::Home=>HOME,Page::Player=>PLAYER,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,
         Page::Experiments=>EXPERIMENTS,Page::FitnessTest=>FITNESS_TEST,
-        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Equipment=>EQUIPMENT,Page::World=>WORLD }
+        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::World=>WORLD }
 }
-struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,replay_arm:Option<(u64,Instant)> }
-static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],fitness_draft:[None;3],player:None,replay_arm:None});
+struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,replay_arm:Option<(u64,Instant)>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]> }
+static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],fitness_draft:[None;3],player:None,replay_arm:None,slot:0,coord_step:2,coord_draft:None});
 impl Nav {
     fn sync(&mut self) {
         let p=native::player_snapshot();
-        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; }
+        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.coord_draft=None; self.slot=0; }
         if self.replay_arm.is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(5)){self.replay_arm=None;}
         let levels=self.fitness().map_or([None;3],|v|v.levels);
         for (i,draft) in self.fitness_draft.iter_mut().enumerate() {
@@ -87,6 +91,7 @@ impl Nav {
         let pair=self.stats()?.ranks[i as usize];
         Some((self.draft[i as usize].unwrap_or(pair[0].max(pair[1])),pair))
     }
+    fn xy(&self)->Option<[i32;2]> {self.coord_draft.or_else(||teleport::sampled_xy(self.player?))}
     fn move_by(&mut self,d:i32) {
         self.replay_arm=None;
         let n=items(self.page).len();
@@ -108,12 +113,23 @@ impl Nav {
                     }
                 }
             },
+            Item::Slot=>self.slot=(i32::from(self.slot)+d).rem_euclid(i32::from(teleport::SLOT_COUNT)) as u8,
+            Item::CoordStep=>self.coord_step=(self.coord_step as i32+d).rem_euclid(teleport::STEPS.len() as i32) as usize,
+            Item::CoordAxis(i)=>{
+                if !teleport::busy() && !cash::busy() && !experiments::busy(){
+                    if let Some(mut xy)=self.xy(){
+                        let i=usize::from(i);
+                        xy[i]=(xy[i]+d*teleport::STEPS[self.coord_step]).clamp(-teleport::XY_LIMIT,teleport::XY_LIMIT);
+                        self.coord_draft=Some(xy);
+                    }
+                }
+            },
             _=>{},
         }
     }
     fn back(&mut self) {
-        self.page=match self.page {Page::Assists=>Page::Player,Page::Cash=>Page::Statistics,Page::Fitness|Page::FitnessTest=>Page::Experiments,_=>Page::Home};
-        self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None;
+        self.page=match self.page {Page::Assists=>Page::Player,Page::Cash=>Page::Statistics,Page::Locations|Page::Coordinates=>Page::Teleport,Page::Fitness|Page::FitnessTest=>Page::Experiments,_=>Page::Home};
+        self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.coord_draft=None;
     }
     fn activate(&mut self) {
         self.sync();
@@ -121,11 +137,13 @@ impl Nav {
         match items(self.page)[self.selected] {
             Item::Page(p)=>{ self.page=p; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
                 if p==Page::Fitness && self.fitness().is_none() {native::submit(Action::InspectFitness);}
+                if p==Page::Coordinates {self.coord_draft=None;native::submit(Action::InspectPosition);}
             },
             Item::Back=>self.back(),
             Item::Action(a)=>{
                 if a==Action::InspectStats || matches!(a,Action::BoostCapacities(_)) { self.draft=[None;4]; }
                 if a==Action::InspectFitness { self.fitness_draft=[None;3]; }
+                if a==Action::InspectPosition {self.coord_draft=None;}
                 native::submit(a);
             },
             Item::Rank(i)=>{
@@ -154,6 +172,20 @@ impl Nav {
                     }
                 }
             },
+            Item::SaveSlot|Item::LoadSlot|Item::ClearSlot|Item::GoCoordinates=>{
+                let item=items(self.page)[self.selected];
+                if self.row(item).1 {
+                    let action=match item {
+                        Item::SaveSlot=>Action::SavePosition(self.slot),
+                        Item::LoadSlot=>Action::ReturnPosition(self.slot),
+                        Item::ClearSlot=>Action::ClearPosition(self.slot),
+                        Item::GoCoordinates=>{let Some([x,y])=self.xy() else{return;};Action::Coordinates(x,y)},
+                        _=>unreachable!(),
+                    };
+                    native::submit(action);
+                }
+            },
+            Item::Slot|Item::SlotInfo|Item::CoordStep|Item::CoordAxis(_)|Item::PositionInfo=>{},
             Item::TraceToggle=>{
                 if experiments::capturing(){
                     experiments::stop();
@@ -189,9 +221,10 @@ impl Nav {
                     teleport::busy()
                 } else {
                     self.player.is_some() && !teleport::busy() && !cash::busy() && !experiments::busy()
-                        && (a!=Action::ReturnPosition || self.player.is_some_and(teleport::has_saved))
+                        && (a!=Action::PreviousPosition || self.player.is_some_and(teleport::has_previous))
                         && match a {Action::InspectCash=>cash::available(),Action::GrantCash(_)=>cash::can_grant(),
                             Action::ToggleAssist(mode)=>assist::enabled(self.player,mode)||!experiments::capturing(),
+                            Action::EnableSurvivalAssists=>!experiments::capturing(),
                             Action::StopAssists=>assist::any(),_=>true}
                 };
                 let label=match a {
@@ -208,6 +241,21 @@ impl Nav {
                 (format!("{}: {}",stats::NAMES[i as usize],value),
                     native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy() && !cash::busy() && !experiments::busy())
             },
+            Item::Slot=>(format!("Location slot: {} / {}  < >",self.slot+1,teleport::SLOT_COUNT),true),
+            Item::SlotInfo=>(teleport::saved_label(self.player,self.slot),false),
+            Item::SaveSlot|Item::LoadSlot|Item::ClearSlot=>{
+                let (action,label)=match item {
+                    Item::SaveSlot=>(Action::SavePosition(self.slot),"Save current position"),
+                    Item::LoadSlot=>(Action::ReturnPosition(self.slot),"Teleport to selected location"),
+                    _=>(Action::ClearPosition(self.slot),"Clear selected location"),
+                };
+                (label.into(),self.row(Item::Action(action)).1 && (matches!(item,Item::SaveSlot)||self.player.is_some_and(|p|teleport::has_saved(p,self.slot))))
+            },
+            Item::PositionInfo=>(teleport::sample_label(self.player),false),
+            Item::CoordStep=>(format!("Coordinate step: {} m  < >",teleport::STEPS[self.coord_step]),true),
+            Item::CoordAxis(i)=>(format!("{}: {}  < >",if i==0{"X"}else{"Y"},self.xy().map_or("refresh first".into(),|xy|xy[usize::from(i)].to_string())),
+                self.xy().is_some() && !teleport::busy() && !cash::busy() && !experiments::busy()),
+            Item::GoCoordinates=>("Teleport to X/Y (find ground)".into(),self.xy().is_some_and(|[x,y]|self.row(Item::Action(Action::Coordinates(x,y))).1)),
             Item::CashBalance=>(cash::balance_label(self.player),false),
             Item::CashState=>(cash::transaction_label(self.player),false),
             Item::Level(i)=>{

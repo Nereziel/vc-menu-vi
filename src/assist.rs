@@ -57,28 +57,31 @@ fn alive(s:&Session<'_>,p:Player)->Result<(),&'static str>{
 
 // A reserve-ammo maintenance mode, not a no-reload or infinite-clip patch.
 // Unarmed, melee and weapons with no reported ammo capacity are skipped.
-fn ammo(s:&Session<'_>,p:Player)->Result<(),&'static str>{
+#[derive(Clone,Copy)]
+enum AmmoOutcome {Unavailable,Full,Increased}
+fn ammo(s:&Session<'_>,p:Player)->Result<AmmoOutcome,&'static str>{
     s.preflight(AMMO_REQUIRED)?;
+    alive(s,p)?;
     let [a,b]=p.ped.0;
     let mut weapon=0u32;
     if !s.flag(CURRENT_WEAPON,&[a,b,&mut weapon as *mut u32 as u64,0,1])? || weapon==0 {
-        return Ok(());
+        return Ok(AmmoOutcome::Unavailable);
     }
-    if !s.flag(WEAPON_VALID,&[u64::from(weapon)])? {return Ok(());}
+    if !s.flag(WEAPON_VALID,&[u64::from(weapon)])? {return Ok(AmmoOutcome::Unavailable);}
     let typ=s.scalar(AMMO_TYPE,&[a,b,u64::from(weapon)])?;
-    if typ==0{return Ok(());}
+    if typ==0{return Ok(AmmoOutcome::Unavailable);}
     let mut max=-1i32;
     if !s.flag(AMMO_MAX,&[a,b,&mut max as *mut i32 as u64,u64::from(weapon)])? || max==0 {
-        return Ok(());
+        return Ok(AmmoOutcome::Unavailable);
     }
     if !(1..=100_000).contains(&max){return Err("Ammo capacity out of range.");}
     let current=s.scalar(AMMO_GET,&[a,b,u64::from(typ)])? as i32;
     if !(0..=1_000_000).contains(&current){return Err("Ammo readback out of range.");}
-    if current>=max{return Ok(());}
+    if current>=max{return Ok(AmmoOutcome::Full);}
     s.check_player(p)?;
     let mut now=0u32;
     if !s.flag(CURRENT_WEAPON,&[a,b,&mut now as *mut u32 as u64,0,1])? || now!=weapon {
-        return Ok(());
+        return Ok(AmmoOutcome::Unavailable);
     }
     let accepted=s.flag(AMMO_REFILL,&p.ped.0)?;
     let after=s.scalar(AMMO_GET,&[a,b,u64::from(typ)])? as i32;
@@ -86,14 +89,21 @@ fn ammo(s:&Session<'_>,p:Player)->Result<(),&'static str>{
         return Err(if accepted{"Ammo refill returned success but reserve did not increase."}
                    else{"Ammo refill rejected; automatic mode stopped."});
     }
-    Ok(())
+    Ok(if after>=max {AmmoOutcome::Full}else{AmmoOutcome::Increased})
+}
+pub(crate) fn refill_ammo(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    match ammo(s,p)? {
+        AmmoOutcome::Unavailable=>Err("Equip a weapon with readable ammo capacity first."),
+        AmmoOutcome::Full=>Ok("Current reserve ammo at reported capacity."),
+        AmmoOutcome::Increased=>Ok("Reserve ammo increased; reported capacity not yet reached."),
+    }
 }
 fn maintain(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     match mode {
         Mode::Health=>trainer::execute(s,p,Action::Health).map(|_|()),
         Mode::Stamina=>trainer::execute(s,p,Action::Stamina).map(|_|()),
         Mode::Wanted=>trainer::execute(s,p,Action::ClearWanted).map(|_|()),
-        Mode::Ammo=>ammo(s,p),
+        Mode::Ammo=>ammo(s,p).map(|_|()),
         Mode::Vitals=>trainer::execute(s,p,Action::Vitals).map(|_|()),
     }
 }
@@ -119,6 +129,23 @@ pub(crate) fn toggle(s:&Session<'_>,p:Player,mode:Mode)->Result<&'static str,&'s
     a.last_tick=now;
     a.next=now+Duration::from_millis(250);
     Ok("Automatic assist enabled for this player.")
+}
+pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    if crate::experiments::capturing(){return Err("Stop native capture before enabling automatic assists.");}
+    s.preflight(Action::RefillAllVitals.required())?;
+    alive(s,p)?;
+    maintain(s,p,Mode::Health)?;
+    maintain(s,p,Mode::Stamina).map_err(|_|"Health restored; survival assists not enabled.")?;
+    maintain(s,p,Mode::Vitals).map_err(|_|"Health/stamina restored; body vitals unavailable; no new assists enabled.")?;
+    s.check_player(p)?;
+    let now=Instant::now();
+    let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    let active=state.get_or_insert(Active{player:p,mask:0,cursor:0,next:now,last_tick:now});
+    if active.player!=p{*active=Active{player:p,mask:0,cursor:0,next:now,last_tick:now};}
+    active.mask|=Mode::Health.bit()|Mode::Stamina.bit()|Mode::Vitals.bit();
+    active.last_tick=now;
+    active.next=now+Duration::from_millis(250);
+    Ok("Health, stamina and body vital assists enabled.")
 }
 fn choose(mask:u8,cursor:usize)->Option<(Mode,usize)>{
     for d in 0..MODES.len(){

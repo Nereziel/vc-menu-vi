@@ -15,7 +15,6 @@ const FOCUS_GET:u64=0xCB46515410D66217;
 const FOCUS_SET:u64=0x74C5D2DAF356C98E;
 const WANTED_GET:u64=0xF6740262543ACD06;
 const WANTED_CLEAR:u64=0x6D738559B1B46693;
-const AMMO_REFILL:u64=0x543FAA0BF5D54848;
 const VEHICLE_GET:u64=0xE5D157829F6B52FE;
 const VEHICLE_REPAIR:u64=0x562E51A9867EED7D;
 const VEHICLE_DIRT:u64=0x116EA2F58A73CB9F;
@@ -43,9 +42,10 @@ pub(crate) enum Action {
     Health,Stamina,Vitals,Focus,ClearWanted,RefillAmmo,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
     InspectStats,SetRank(u8,u8,[u8;2]),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
-    Waypoint,Forward,SavePosition,ReturnPosition,CancelTeleport,Noon,Midnight,
+    Waypoint,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
+    InspectPosition,Coordinates(i32,i32),CancelTeleport,Noon,Midnight,
     StartFitnessTrace,ReplayFitness(u64),
-    RefillAllVitals,BoostCapacities(bool),ToggleAssist(assist::Mode),StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
+    RefillAllVitals,BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
 }
 impl Action {
     pub(crate) fn experimental(self)->bool{
@@ -61,6 +61,7 @@ impl Action {
             Self::BoostCapacities(false)=>"Boost all capacities +10",
             Self::BoostCapacities(true)=>"Max all capacities",
             Self::ToggleAssist(mode)=>mode.label(),
+            Self::EnableSurvivalAssists=>"Enable all survival assists",
             Self::StopAssists=>"Disable all auto assists",
             Self::UprightVehicle=>"Upright stopped vehicle",
             Self::ServiceVehicle=>"Service vehicle (repair, clean, fuel)",
@@ -91,8 +92,12 @@ impl Action {
             Self::GrantCash(_)=>"Invalid cash amount",
             Self::Waypoint=>"Teleport to map waypoint",
             Self::Forward=>"Forward 5 m (experimental)",
-            Self::SavePosition=>"Save current position",
-            Self::ReturnPosition=>"Return to saved position",
+            Self::SavePosition(_)=>"Save current position in slot",
+            Self::ReturnPosition(_)=>"Teleport to saved slot",
+            Self::ClearPosition(_)=>"Clear selected slot",
+            Self::PreviousPosition=>"Return to previous teleport origin",
+            Self::InspectPosition=>"Refresh current position",
+            Self::Coordinates(..)=>"Teleport to X/Y (ground)",
             Self::CancelTeleport=>"Cancel teleport / clear focus",
             Self::Noon=>"Set time to 12:00",
             Self::Midnight=>"Set time to 00:00",
@@ -108,11 +113,12 @@ impl Action {
             Self::RefillAllVitals=>&[HEALTH_GET,HEALTH_MAX,HEALTH_SET,STAMINA_GET,STAMINA_MAX,STAMINA_SET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::BoostCapacities(_)=>stats::WRITE,
             Self::ToggleAssist(mode)=>mode.required(),
+            Self::EnableSurvivalAssists=>Self::RefillAllVitals.required(),
             Self::StopAssists=>&[],
             Self::UprightVehicle=>&[VEHICLE_GET,ROTATION_GET,ROTATION_SET,UPRIGHT,SPEED,IN_AIR,MODEL_GET,MODEL_BOAT,MODEL_TRAIN],
             Self::ServiceVehicle=>&[VEHICLE_GET,VEHICLE_REPAIR,VEHICLE_DIRT,VEHICLE_FUEL],
             Self::TestInfiniteClip(_)=>&[HEALTH_GET,INFINITE_CLIP],
-            Self::RefillAmmo=>&[AMMO_REFILL],
+            Self::RefillAmmo=>assist::Mode::Ammo.required(),
             Self::RepairVehicle=>&[VEHICLE_GET,VEHICLE_REPAIR],
             Self::CleanVehicle=>&[VEHICLE_GET,VEHICLE_DIRT],
             Self::StartEngine=>&[VEHICLE_GET,VEHICLE_ENGINE],
@@ -129,8 +135,10 @@ impl Action {
             Self::InspectCash|Self::GrantCash(_)=>&[], // pinned internal worker checks in cash.rs
             Self::Waypoint=>teleport::WAYPOINT_REQUIRED,
             Self::Forward=>teleport::FORWARD_REQUIRED,
-            Self::SavePosition=>teleport::SAVE_REQUIRED,
-            Self::ReturnPosition=>teleport::RETURN_REQUIRED,
+            Self::SavePosition(_)|Self::InspectPosition=>teleport::SAVE_REQUIRED,
+            Self::ReturnPosition(_)|Self::PreviousPosition=>teleport::RETURN_REQUIRED,
+            Self::ClearPosition(_)=>&[],
+            Self::Coordinates(..)=>teleport::COORD_REQUIRED,
             Self::CancelTeleport=>teleport::CANCEL_REQUIRED,
             Self::Noon|Self::Midnight=>&[CLOCK_HOUR,CLOCK_MINUTE,CLOCK_SET],
         }
@@ -237,6 +245,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         },
         Action::BoostCapacities(max)=>stats::boost_all(s,p,max),
         Action::ToggleAssist(mode)=>assist::toggle(s,p,mode),
+        Action::EnableSurvivalAssists=>assist::enable_survival(s,p),
         Action::StopAssists=>assist::stop_all(),
         Action::UprightVehicle=>upright(s,p),
         Action::ServiceVehicle=>{
@@ -295,10 +304,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             }
             Ok("Wanted level 0 verified.")
         },
-        Action::RefillAmmo=>{
-            if s.flag(AMMO_REFILL,&p.ped.0)? { Ok("Ammo refill returned success.") }
-            else { Err("Ammo refill rejected; check equipped weapon.") }
-        },
+        Action::RefillAmmo=>assist::refill_ammo(s,p),
         Action::RepairVehicle|Action::CleanVehicle|Action::StartEngine=>{
             let v=vehicle(s,p)?;
             s.check_player(p)?;
@@ -323,8 +329,12 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::GrantCash(amount)=>cash::grant(s,p,amount),
         Action::Waypoint=>teleport::begin(s,p,Destination::Waypoint),
         Action::Forward=>teleport::begin(s,p,Destination::Forward),
-        Action::SavePosition=>teleport::save(s,p),
-        Action::ReturnPosition=>teleport::begin(s,p,Destination::Return),
+        Action::SavePosition(slot)=>teleport::save(s,p,slot),
+        Action::ReturnPosition(slot)=>teleport::begin(s,p,Destination::Return(slot)),
+        Action::ClearPosition(slot)=>teleport::clear(p,slot),
+        Action::PreviousPosition=>teleport::begin(s,p,Destination::Previous),
+        Action::InspectPosition=>teleport::sample(s,p),
+        Action::Coordinates(x,y)=>teleport::begin(s,p,Destination::Coordinates(x,y)),
         Action::CancelTeleport=>teleport::cancel(s),
         Action::RefillFuel=>{
             let v=vehicle(s,p)?;
