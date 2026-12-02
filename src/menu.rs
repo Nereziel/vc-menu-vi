@@ -1,5 +1,5 @@
 //! Compact, categorized, in-process Win32 UI. Insert opens and closes it.
-use crate::{acquisition,assist,cash,config,equipment,experiments,native,spawn,stats,teleport,trainer::{self,Action},vehicle_catalog};
+use crate::{acquisition,assist,cash,config,equipment,experiments,native,spawn,stats,teleport,trainer::{self,Action,Weather},vehicle_catalog};
 use std::sync::{Mutex,OnceLock};
 use std::time::{Duration,Instant};
 use windows_sys::Win32::{
@@ -17,16 +17,16 @@ const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,Assists,Statistics,Fitness,Cash,Vehicle,VehicleProtection,Teleport,Locations,Coordinates,Equipment,FirearmCatalog,World,Experiments,FitnessTest,FocusTest,WeaponTest,SpawnTest,ClipTest }
+enum Page { Home,Player,Assists,Statistics,Fitness,Cash,Vehicle,VehicleProtection,Teleport,Locations,Coordinates,Equipment,FirearmCatalog,World,Weather,Experiments,FitnessTest,FocusTest,WeaponTest,SpawnTest,ClipTest }
 impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",
             Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",Self::FocusTest=>"Special ability test",Self::WeaponTest=>"Weapon acquisition test",Self::SpawnTest=>"Vehicle spawn test",Self::ClipTest=>"No reload test",
-            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleProtection=>"Vehicle access / protection",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::FirearmCatalog=>"Owned firearms",Self::World=>"World"}
+            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleProtection=>"Vehicle access / protection",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::FirearmCatalog=>"Owned firearms",Self::World=>"World",Self::Weather=>"Weather"}
     }
 }
 #[derive(Clone,Copy)]
-enum Item { Page(Page),Action(Action),Rank(u8),Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,
+enum Item { Page(Page),Action(Action),Rank(u8),Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,
     Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,
     FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,MaxSelectedAmmo,AcquireWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
     TraceToggle,TraceState,TraceLast,Replay,SampleBefore,SampleAfter,ExportLog,Back }
@@ -68,7 +68,10 @@ const EQUIPMENT:&[Item]=&[Item::Action(Action::RefillAmmo),Item::Action(Action::
     Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Page(Page::FirearmCatalog),Item::Back];
 const FIREARM_CATALOG:&[Item]=&[Item::Action(Action::InspectWeapons),Item::FirearmCategory,Item::FirearmChoice,Item::FirearmInfo,Item::MaxSelectedAmmo,Item::Back];
 const WORLD:&[Item]=&[Item::Action(Action::InspectClock),Item::ClockInfo,Item::ClockHour,Item::ClockMinute,
-    Item::ApplyClock,Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Back];
+    Item::ApplyClock,Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Page(Page::Weather),Item::Back];
+const WEATHER:&[Item]=&[Item::Action(Action::InspectWeather),Item::WeatherInfo,
+    Item::Action(Action::SetWeather(Weather::Sunny)),Item::Action(Action::SetWeather(Weather::Overcast)),
+    Item::Action(Action::SetWeather(Weather::Fog)),Item::Action(Action::ClearWeather),Item::Back];
 fn page_allowed(page:Page,cfg:config::Settings)->bool{
     match page {
         Page::Experiments=>cfg.any(),
@@ -100,7 +103,7 @@ fn items(p:Page)->&'static [Item] {
         Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
         Page::Player=>PLAYER,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,Page::VehicleProtection=>VEHICLE_PROTECTION,
         Page::FitnessTest=>FITNESS_TEST,Page::FocusTest=>FOCUS_TEST,Page::WeaponTest=>WEAPON_TEST,Page::SpawnTest=>SPAWN_TEST,Page::ClipTest=>CLIP_TEST,
-        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::FirearmCatalog=>FIREARM_CATALOG,Page::World=>WORLD
+        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::FirearmCatalog=>FIREARM_CATALOG,Page::World=>WORLD,Page::Weather=>WEATHER
     }
 }
 struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,replay_arm:Option<(u64,Instant)>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,acquire_arm:Option<(u8,Instant)>,vehicle_category:u8,vehicle_ordinal:usize,spawn_distance:usize,spawn_arm:Option<(u16,u8,Instant)>,cash_amount:u32,cash_step:usize,clock_draft:Option<[u8;2]> }
@@ -187,7 +190,7 @@ impl Nav {
         }
     }
     fn back(&mut self) {
-        self.page=match self.page {Page::Assists=>Page::Player,Page::Cash=>Page::Statistics,Page::VehicleProtection=>Page::Vehicle,Page::Locations|Page::Coordinates=>Page::Teleport,Page::Fitness|Page::FitnessTest|Page::FocusTest|Page::WeaponTest|Page::SpawnTest|Page::ClipTest=>Page::Experiments,Page::FirearmCatalog=>Page::Equipment,_=>Page::Home};
+        self.page=match self.page {Page::Assists=>Page::Player,Page::Cash=>Page::Statistics,Page::VehicleProtection=>Page::Vehicle,Page::Locations|Page::Coordinates=>Page::Teleport,Page::Fitness|Page::FitnessTest|Page::FocusTest|Page::WeaponTest|Page::SpawnTest|Page::ClipTest=>Page::Experiments,Page::FirearmCatalog=>Page::Equipment,Page::Weather=>Page::World,_=>Page::Home};
         self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.acquire_arm=None;self.spawn_arm=None; self.coord_draft=None; self.clock_draft=None;
     }
     fn activate(&mut self) {
@@ -200,6 +203,7 @@ impl Nav {
                 if p==Page::Fitness && self.fitness().is_none() {native::submit(Action::InspectFitness);}
                 if p==Page::Coordinates {self.coord_draft=None;native::submit(Action::InspectPosition);}
                 if p==Page::World {self.clock_draft=None;if self.row(Item::Action(Action::InspectClock)).1{native::submit(Action::InspectClock);}}
+                if p==Page::Weather && self.row(Item::Action(Action::InspectWeather)).1{native::submit(Action::InspectWeather);}
             },
             Item::Back=>self.back(),
             Item::Action(a)=>{
@@ -250,7 +254,7 @@ impl Nav {
             },
             Item::GrantCashDraft=>{if self.row(Item::GrantCashDraft).1{native::submit(Action::GrantCash(self.cash_amount));}},
             Item::ApplyClock=>{if self.row(Item::ApplyClock).1{let [h,min]=self.selected_clock();native::submit(Action::SetClock(h,min));self.clock_draft=None;}},
-            Item::CashStep|Item::CashAmount|Item::ClockInfo|Item::ClockHour|Item::ClockMinute=>{},
+            Item::CashStep|Item::CashAmount|Item::ClockInfo|Item::ClockHour|Item::ClockMinute|Item::WeatherInfo=>{},
             Item::SpawnVehicle=>{
                 if self.row(Item::SpawnVehicle).1{
                     if let Some(i)=self.selected_vehicle(){
@@ -382,6 +386,7 @@ impl Nav {
             Item::CashStep=>(format!("Amount step: {}  < >",cash::amount_label(cash::GRANT_STEPS[self.cash_step])),true),
             Item::CashAmount=>(format!("Selected amount: {}  < >",cash::amount_label(self.cash_amount)),true),
             Item::GrantCashDraft=>self.row(Item::Action(Action::GrantCash(self.cash_amount))),
+            Item::WeatherInfo=>(trainer::weather_label(self.player),false),
             Item::ClockInfo=>(trainer::sampled_clock(self.player).map_or("Game clock: refresh first".into(),|[h,min]|format!("Sampled game time: {h:02}:{min:02}")),false),
             Item::ClockHour=>(format!("Selected hour: {:02}  < >",self.selected_clock()[0]),true),
             Item::ClockMinute=>(format!("Selected minute: {:02}  < >",self.selected_clock()[1]),true),

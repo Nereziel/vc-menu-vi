@@ -80,7 +80,7 @@ Set only the needed flags to `true`. `fitness_saved` controls the saved level ed
   Owned firearms lets you browse by category, refresh ownership/reserve samples,
   and max the selected owned firearm's reserve without switching weapons.
   Normal reload is deliberately omitted.
-- World: sampled game clock, selectable hour/minute, apply selected time or quick 12:00/00:00.
+- World: sampled game clock, selectable hour/minute, apply selected time or quick 12:00/00:00; Weather submenu with sunny, overcast, fog and clear override.
 - Optional Experiments / Diagnostics (hidden unless enabled in the INI): native Fitness observation and one-shot test, saved Fitness editor,
   special ability charge and raw before/after test, opt-in single-firearm acquisition test,
   5 m forward teleport, optional diagnostic log export.
@@ -186,3 +186,8 @@ Vehicle upright now passes the full-width model key into its boat/train checks. 
 
 ### Selected cash, shared ammo setter, seat access and clock
 Cash now accepts multiples of $100 between $100 and $1,000,000 and retains the existing $100,000 batch limit, ownership/balance checks, and no retry on uncertain reward. It is not a direct balance edit. The current-weapon manual and automatic reserve refills share the validated ownership, ammo-type, capacity and SET_PED_AMMO_BY_TYPE path used by the catalog. Upstream reported the setter only raises reserve and caps at the inventory limit; no reload, clip write, arbitrary ammo or unowned weapon grant. A current-weapon change skips that refill; an unconfirmed increase to capacity stops the mode. The automatic mode ignores unarmed/melee/incompatible weapons. Seat moves are confined to the active current vehicle while stopped on the ground, using the full model key to check seat count and both seat-free and occupant checks before the tested SET_PED_INTO_VEHICLE native; the new seat occupant is read back. No NPC is ejected. This seat-switch use case is not yet live-tested in this trainer. World clock uses the existing verified time setter with explicit hour/minute bounds and immediate readback; a sampled clock is not a continuously updating display. No weather or global time freeze added. All experimental INI flags remain default off.
+
+
+### Native weather controls
+
+World / Weather provides one-shot sunny, overcast and fog presets and a separate clear-override action. The seven-cell setter `0x01F6A4A5A6E8B0E5` uses the documented argument form and the three distinct resolved hashes reported in the [upstream validation trainer](https://github.com/modpapi/scripthook-vi/blob/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6/samples/trainer/trainer.hpp#L1572-L1588). See also the [native signature](https://gta6.gg/natives/0x01F6A4A5A6E8B0E5/). The 32-bit JOAAT request keys are different from the observed resolved weather hashes. The trainer checks the previous/next hash pair before and after each request; a matching hash is not proof of a visual transition or persistence. The raw sample expires after 30 seconds. Clearing the override calls both documented clear natives; the hash getters cannot verify that an override is gone. Weather actions require the corresponding resolved handlers and run on the script update thread. No continuous hold, rain/wind intensity edits, guessed RVAs or arbitrary weather hashes are included. Use outside missions; clearing an override may affect game scripts. This Rust integration has not been tested in gameplay.

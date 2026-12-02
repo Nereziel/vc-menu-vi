@@ -52,6 +52,29 @@ const CAN_DAMAGE:u64=0x0D0FFA028A20618C;
 const CLOCK_HOUR:u64=0x3D4E6E6637D30DF7;
 const CLOCK_MINUTE:u64=0x47DC2440B1E9DDCE;
 const CLOCK_SET:u64=0x04D21127C5AD3A60;
+// Seven-cell Scarlett SET_WEATHER_TYPE ABI, plus documented scalar getters.
+const WEATHER_SET:u64=0x01F6A4A5A6E8B0E5;
+const WEATHER_PREV:u64=0x4358CD16B414BD51;
+const WEATHER_NEXT:u64=0x09D5557CAEFDE2C9;
+const WEATHER_CLEAR_OVERRIDE:u64=0x9001C33C7F5C670E;
+const WEATHER_CLEAR_PERSIST:u64=0xECE1B51627A201A3;
+
+// Restrict the choices to presets with distinct upstream gameplay readbacks.
+// The request's JOAAT key and the resolved weather hash are not interchangeable.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum Weather { Sunny,Overcast,Fog }
+impl Weather {
+    fn keys(self)->(u32,u32){
+        match self {
+            Self::Sunny=>(0x614A1F91,0x57F53C65),
+            Self::Overcast=>(0xBB898D2D,0x5EBC0DF0),
+            Self::Fog=>(0xD61BDE01,0x9033FF87),
+        }
+    }
+    fn matches(self,sample:[u32;2])->bool{
+        sample.contains(&self.keys().1)
+    }
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
@@ -62,6 +85,7 @@ pub(crate) enum Action {
     InspectStats,SetRank(u8,u8,[u8;2]),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
+    InspectWeather,SetWeather(Weather),ClearWeather,
     StartFitnessTrace,ReplayFitness(u64),
     RefillAllVitals,BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
 }
@@ -143,6 +167,11 @@ impl Action {
             Self::SetClock(..)=>"Apply selected game time",
             Self::Noon=>"Set time to 12:00",
             Self::Midnight=>"Set time to 00:00",
+            Self::InspectWeather=>"Refresh weather state",
+            Self::SetWeather(Weather::Sunny)=>"Set sunny weather",
+            Self::SetWeather(Weather::Overcast)=>"Set overcast weather",
+            Self::SetWeather(Weather::Fog)=>"Set foggy weather",
+            Self::ClearWeather=>"Clear weather override",
         }
     }
     pub(crate) fn required(self)->&'static [u64] {
@@ -195,6 +224,9 @@ impl Action {
             Self::CancelTeleport=>teleport::CANCEL_REQUIRED,
             Self::InspectClock=>&[CLOCK_HOUR,CLOCK_MINUTE],
             Self::Noon|Self::Midnight|Self::SetClock(..)=>&[CLOCK_HOUR,CLOCK_MINUTE,CLOCK_SET],
+            Self::InspectWeather=>&[WEATHER_PREV,WEATHER_NEXT],
+            Self::SetWeather(_)=>&[WEATHER_SET,WEATHER_PREV,WEATHER_NEXT],
+            Self::ClearWeather=>&[WEATHER_CLEAR_OVERRIDE,WEATHER_CLEAR_PERSIST,WEATHER_PREV,WEATHER_NEXT],
         }
     }
 }
@@ -306,6 +338,55 @@ fn set_clock(s:&Session<'_>,p:Player,hour:u8,minute:u8)->Result<&'static str,&'s
     s.call(CLOCK_SET,&[u64::from(hour),u64::from(minute),0,1],0)?;
     if read_clock(s,p)?==[hour,minute]{Ok("Selected game time verified.")}
     else{Err("Game time request issued; immediate readback differs.")}
+}
+type WeatherSample=[u32;2];
+type WeatherView=Option<(Player,WeatherSample,std::time::Instant)>;
+static WEATHER_VIEW:std::sync::Mutex<WeatherView>=std::sync::Mutex::new(None);
+fn invalidate_weather(){
+    *WEATHER_VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
+}
+fn read_weather(s:&Session<'_>,p:Player)->Result<WeatherSample,&'static str>{
+    s.check_player(p)?;
+    let sample=[s.scalar(WEATHER_PREV,&[])?,s.scalar(WEATHER_NEXT,&[])?];
+    s.check_player(p)?;
+    if sample.contains(&0)||sample.contains(&u32::MAX){return Err("Weather state unavailable.");}
+    *WEATHER_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some((p,sample,std::time::Instant::now()));
+    Ok(sample)
+}
+pub(crate) fn weather_label(player:Option<Player>)->String{
+    let sample=(*WEATHER_VIEW.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|(p,_,at)|Some(*p)==player&&at.elapsed()<std::time::Duration::from_secs(30));
+    match sample{
+        Some((_,[prev,next],_))=>format!("Sample: {prev:08X} -> {next:08X}"),
+        None=>"Weather sample: refresh first".into(),
+    }
+}
+fn set_weather(s:&Session<'_>,p:Player,weather:Weather)->Result<&'static str,&'static str>{
+    invalidate_weather();
+    let before=read_weather(s,p)?;
+    let (key,_)=weather.keys();
+    s.check_player(p)?;
+    invalidate_weather();
+    // Same argument values as the upstream in-game test. No repeated override.
+    s.call(WEATHER_SET,&[u64::from(key),1,1,0,0,0,1],0)?;
+    let after=read_weather(s,p).map_err(|_|"Weather requested; readback unavailable.")?;
+    if weather.matches(after)&&!weather.matches(before){
+        Ok("Weather request: expected resolved hash observed.")
+    }else if weather.matches(after){
+        Ok("Requested weather hash already present; no visual verification.")
+    }else{
+        Err("Weather requested; expected hash not observed yet.")
+    }
+}
+fn clear_weather(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    invalidate_weather();
+    s.check_player(p)?;
+    s.call(WEATHER_CLEAR_OVERRIDE,&[],0)?;
+    s.check_player(p).map_err(|_|"Override clear requested; player changed.")?;
+    s.call(WEATHER_CLEAR_PERSIST,&[],0).map_err(|_|"Override clear requested; persistence clear failed.")?;
+    read_weather(s,p).map_err(|_|"Weather clear requested; readback unavailable.")?;
+    // The pair of type getters does not report whether an override is active.
+    Ok("Weather override and persistence clear requested (not verified).")
 }
 const HEALTH_PAIRS:[(u64,u64);3]=[(ENGINE_HEALTH,ENGINE_HEALTH_SET),(BODY_HEALTH,BODY_HEALTH_SET),(TANK_HEALTH,TANK_HEALTH_SET)];
 fn normalized_vehicle_health(v:f32)->bool{(0.0..=1.01).contains(&v)}
@@ -583,6 +664,13 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::SetClock(hour,minute)=>set_clock(s,p,hour,minute),
         Action::Noon=>set_clock(s,p,12,0),
         Action::Midnight=>set_clock(s,p,0,0),
+        Action::InspectWeather=>{
+            invalidate_weather();
+            read_weather(s,p)?;
+            Ok("Weather transition hashes sampled.")
+        },
+        Action::SetWeather(weather)=>set_weather(s,p,weather),
+        Action::ClearWeather=>clear_weather(s,p),
     }
 }
 
@@ -625,6 +713,21 @@ mod tests{
     #[test] fn clock_bounds(){
         assert!(valid_clock(0,0));assert!(valid_clock(23,59));
         assert!(!valid_clock(24,0));assert!(!valid_clock(12,60));
+    }
+    #[test] fn weather_choices_distinguish_request_and_resolved_hash(){
+        for (weather,request,resolved) in [
+            (Weather::Sunny,0x614A1F91,0x57F53C65),
+            (Weather::Overcast,0xBB898D2D,0x5EBC0DF0),
+            (Weather::Fog,0xD61BDE01,0x9033FF87),
+        ]{
+            assert_eq!(weather.keys(),(request,resolved));
+            assert!(weather.matches([resolved,1]));
+            assert!(weather.matches([1,resolved]));
+            assert!(!weather.matches([request,1]));
+            assert!(!Action::SetWeather(weather).experimental());
+        }
+        assert!(!Action::ClearWeather.experimental());
+        assert_eq!(Action::ClearWeather.required().len(),4);
     }
     #[test] fn scarlett_vehicle_health_is_normalized(){
         assert!(normalized_vehicle_health(0.0));
