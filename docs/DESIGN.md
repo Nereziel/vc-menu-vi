@@ -132,3 +132,7 @@ Player / Refill Focus (test) is the existing gated special-ability charge action
 
 ### Fitness native capture removal
 Following a reported system crash on 2026-12-02, the runtime Fitness native detour, capture ring, original-trampoline replay, delayed replay readback and UI actions are removed. A retired INI key is parsed as a boolean for backward compatibility but is not part of runtime settings. The existing saved-stat editor remains independently gated. Ordinary bounded diagnostics still export event messages; no additional native hook is installed. The OS-level crash cause is unknown, and the remaining trainer paths still require gameplay validation.
+
+
+### Automatic selected-weapon browser
+The acquisition page publishes a one-second lease keyed by exact Player and catalog index; a separate two-second sample is refreshed at most every 500 ms on the serialized script dispatcher, only with the page visible and no foreground job. Generation checking discards results from prior selections. The sample covers validity and ownership only and is independent of reserve-ammo invalidation. The live acquisition path retains exact player/worker/ownership checks and no longer requires a full catalog snapshot. Success marks the selected owned entry and invalidates the ammo snapshot without a full scan. Cooldowns recover on fresh ownership reads; unresolved accepted transactions are reconciled only on positive ownership. No automatic grant or retry. Optional full catalog refresh remains a manual fallback.

@@ -198,20 +198,6 @@ pub(crate) fn inspect(s:&Session<'_>,p:Player)->Result<&'static str,&'static str
     *VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(View{player:p,states,at:std::time::Instant::now()});
     Ok("Owned firearms and shared ammo pools sampled.")
 }
-pub(crate) fn sampled_acquirable(player:Option<Player>,index:u8)->bool{
-    let view=(*VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|Some(v.player)==player&&v.at.elapsed()<std::time::Duration::from_secs(30));
-    matches!(view.and_then(|v|v.states.get(usize::from(index)).copied()),Some(State::NotOwned))
-}
-pub(crate) fn state_label(player:Option<Player>,index:u8)->String{
-    let view=(*VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|Some(v.player)==player && v.at.elapsed()<std::time::Duration::from_secs(30));
-    match view.and_then(|v|v.states.get(usize::from(index)).copied()){
-        Some(State::Unavailable)=>"Sample: unavailable in current build".into(),
-        Some(State::NotOwned)=>"Sample: not owned".into(),
-        Some(State::Owned)=>"Sample: owned; reserve unavailable".into(),
-        Some(State::Reserve(n,max,_))=>format!("Sample reserve: {n} / {max}"),
-        _=>"Refresh owned firearms first".into(),
-    }
-}
 // Group by the game's actual ammo-type hash, never by weapon class.
 // The readable max for a shared pool is the highest capacity of its owned
 // catalog members, as in the bulk refill path.

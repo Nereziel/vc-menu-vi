@@ -51,6 +51,82 @@ const POLL_INTERVAL:Duration=Duration::from_millis(100);
 const POLL_LIMIT:Duration=Duration::from_secs(8);
 const REJECT_COOLDOWN:Duration=Duration::from_secs(2);
 const UNCERTAIN_COOLDOWN:Duration=Duration::from_secs(10);
+const BROWSER_LEASE:Duration=Duration::from_secs(1);
+const BROWSER_INTERVAL:Duration=Duration::from_millis(500);
+const BROWSER_SAMPLE_AGE:Duration=Duration::from_secs(2);
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Ownership{Unavailable,NotOwned,Owned,Unreadable}
+type Selection=(Player,u8);
+struct Browser{
+    interest:Option<(Selection,Instant)>,
+    sample:Option<(Selection,Ownership,Instant)>,
+    last_probe:Option<Instant>,
+    generation:u64,
+}
+impl Browser{
+    const fn new()->Self{Self{interest:None,sample:None,last_probe:None,generation:0}}
+    fn current(&self,now:Instant)->Option<Selection>{
+        self.interest.filter(|(_,at)|now.saturating_duration_since(*at)<BROWSER_LEASE).map(|(key,_)|key)
+    }
+    fn publish(&mut self,selection:Option<Selection>,now:Instant){
+        if self.current(now)!=selection||selection.is_none()&&self.interest.is_some(){
+            self.generation=self.generation.wrapping_add(1);
+            self.sample=None;
+        }
+        self.interest=selection.map(|key|(key,now));
+    }
+    fn sampled(&self,key:Selection,now:Instant)->Option<Ownership>{
+        if self.current(now)!=Some(key){return None;}
+        self.sample.filter(|(k,_,at)|*k==key&&now.saturating_duration_since(*at)<BROWSER_SAMPLE_AGE)
+            .map(|(_,state,_)|state)
+    }
+    fn due(&mut self,now:Instant)->Option<(Selection,u64)>{
+        let key=self.current(now)?;
+        // Keep the rate limit even when Left/Right changes selection rapidly.
+        if self.last_probe.is_some_and(|at|now.saturating_duration_since(at)<BROWSER_INTERVAL){return None;}
+        self.last_probe=Some(now);
+        Some((key,self.generation))
+    }
+    fn accept(&mut self,key:Selection,generation:u64,state:Ownership,now:Instant){
+        if self.generation==generation&&self.current(now)==Some(key){
+            self.sample=Some((key,state,now));
+        }
+    }
+    fn mark_owned(&mut self,key:Selection,now:Instant){
+        if self.current(now)==Some(key){self.sample=Some((key,Ownership::Owned,now));}
+    }
+    fn invalidate(&mut self,key:Selection){
+        if self.sample.is_some_and(|(k,_,_)|k==key){self.sample=None;}
+    }
+}
+static BROWSER:Mutex<Browser>=Mutex::new(Browser::new());
+// The UI publishes only identity and selection. All engine reads run on the
+// existing serialized script dispatcher; no additional hook/thread.
+pub(crate) fn browser_interest(selection:Option<(Player,u8)>){
+    let selection=selection.filter(|(_,i)|equipment::weapon_hash(*i).is_some());
+    BROWSER.lock().unwrap_or_else(|e|e.into_inner()).publish(selection,Instant::now());
+}
+fn sampled_ownership(player:Option<Player>,index:u8)->Option<Ownership>{
+    BROWSER.lock().unwrap_or_else(|e|e.into_inner()).sampled((player?,index),Instant::now())
+}
+pub(crate) fn sampled_acquirable(player:Option<Player>,index:u8)->bool{
+    sampled_ownership(player,index)==Some(Ownership::NotOwned)
+}
+pub(crate) fn weapon_state_label(player:Option<Player>,index:u8)->&'static str{
+    if player.is_none(){return "Waiting for Story Mode player";}
+    if !crate::native::has_all(REQUIRED){return "Ownership handlers unavailable";}
+    match sampled_ownership(player,index){
+        Some(Ownership::Owned)=>"Owned",
+        Some(Ownership::NotOwned)=>"Not owned",
+        Some(Ownership::Unavailable)=>"Unavailable in current build",
+        Some(Ownership::Unreadable)=>"Ownership unavailable; checking again",
+        None=>"Checking selected firearm...",
+    }
+}
+fn mark_owned(player:Player,index:u8){
+    BROWSER.lock().unwrap_or_else(|e|e.into_inner()).mark_owned((player,index),Instant::now());
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Uncertain{character:u32,weapon:u32,transaction:u32}
 struct Recovery{pending:Vec<Uncertain>,refresh_after:Option<Instant>,broken:bool}
@@ -75,8 +151,8 @@ impl Recovery{
     fn global_denial(&self,now:Instant)->Option<&'static str>{
         if self.broken{return Some("Inventory job state invalid; restart required.");}
         match self.refresh_after{
-            Some(at) if now<at=>Some("Inventory cooling down; refresh shortly."),
-            Some(_)=>Some("Refresh owned firearms to resume."),
+            Some(at) if now<at=>Some("Inventory cooldown; resumes automatically."),
+            Some(_)=>Some("Waiting for automatic ownership check."),
             None=>None,
         }
     }
@@ -110,7 +186,7 @@ fn denial(player:Option<Player>,index:u8)->Option<&'static str>{
     let Some(weapon)=equipment::weapon_hash(index) else{return Some("Unknown catalog firearm.");};
     let recovery=RECOVERY.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(reason)=recovery.global_denial(Instant::now()){return Some(reason);}
-    if recovery.unresolved(p.character,weapon){return Some("This firearm request is unconfirmed; refresh ownership.");}
+    if recovery.unresolved(p.character,weapon){return Some("This firearm request is unconfirmed; checking ownership.");}
     None
 }
 pub(crate) fn can_acquire(player:Option<Player>,index:u8)->bool{denial(player,index).is_none()}
@@ -139,6 +215,39 @@ fn alive(s:&Session<'_>,p:Player)->Result<(),&'static str>{
 fn owns(s:&Session<'_>,p:Player,weapon:u32)->Result<bool,&'static str>{
     let [a,b]=p.ped.0;
     s.flag(OWNED,&[a,b,u64::from(weapon),0,0])
+}
+fn read_ownership(s:&Session<'_>,p:Player,index:u8)->Result<Ownership,&'static str>{
+    s.preflight(REQUIRED)?;
+    alive(s,p)?;
+    let weapon=equipment::weapon_hash(index).ok_or("Unknown catalog firearm.")?;
+    let state=if !s.flag(VALID,&[u64::from(weapon)])?||!s.flag(GUN,&[u64::from(weapon)])?{
+        Ownership::Unavailable
+    }else if owns(s,p,weapon)?{Ownership::Owned}else{Ownership::NotOwned};
+    s.check_player(p)?;
+    Ok(state)
+}
+fn reconcile_selected(p:Player,index:u8,state:Ownership,now:Instant){
+    if !matches!(state,Ownership::Owned|Ownership::NotOwned){return;}
+    let Some(weapon)=equipment::weapon_hash(index) else{return;};
+    let late={
+        let mut r=RECOVERY.lock().unwrap_or_else(|e|e.into_inner());
+        let late=state==Ownership::Owned&&r.unresolved(p.character,weapon);
+        if late{r.confirm(p.character,weapon);}
+        r.refreshed(now);
+        late
+    };
+    if late{experiments::note(format!("Late ownership confirmed for {:08X}; previous request reconciled.",weapon));}
+}
+pub(crate) fn tick_browser(s:&Session<'_>,paused:bool){
+    if paused||!crate::config::get().weapon_acquisition||busy(){return;}
+    let job=BROWSER.lock().unwrap_or_else(|e|e.into_inner()).due(Instant::now());
+    let Some(((player,index),generation))=job else{return;};
+    // Do not call natives while holding the browser mutex. Sample only the
+    // selected entry; ammo reserve snapshots remain separate.
+    let state=read_ownership(s,player,index).unwrap_or(Ownership::Unreadable);
+    let now=Instant::now();
+    reconcile_selected(player,index,state,now);
+    BROWSER.lock().unwrap_or_else(|e|e.into_inner()).accept((player,index),generation,state,now);
 }
 fn validate(s:&Session<'_>,w:&Workers)->Result<(),&'static str>{
     if !s.internal_current(w.resolve)||!s.internal_current(w.inventory)||!s.internal_current(w.submit)
@@ -188,21 +297,23 @@ pub(crate) fn refresh(s:&Session<'_>,p:Player)->Result<&'static str,&'static str
     for r in &confirmed{
         experiments::note(format!("Late ownership confirmed for {:08X}; previous transaction {:08X}.",r.weapon,r.transaction));
     }
-    Ok(if holding{"Catalog refreshed; refresh again after cooldown."}
+    Ok(if holding{"Catalog refreshed; automatic check resumes after cooldown."}
         else if remaining{"Catalog refreshed; unconfirmed firearms blocked individually."}
         else if !confirmed.is_empty(){"Late ownership confirmed; weapon acquisition available."}
         else{message})
 }
 pub(crate) fn acquire(s:&Session<'_>,p:Player,index:u8)->Result<&'static str,&'static str>{
     if let Some(reason)=denial(Some(p),index){return Err(reason);}
-    if !equipment::sampled_acquirable(Some(p),index){return Err("Refresh catalog; firearm must be sampled as not owned.");}
+    // The short-lived UI sample only controls the button. Execution uses
+    // fresh validity/ownership and exact protagonist checks below, so a
+    // sample expiring between confirmation and dispatch cannot force refresh.
     s.preflight(REQUIRED)?;
     alive(s,p)?;
     let weapon=equipment::weapon_hash(index).ok_or("Unknown catalog firearm.")?;
     if !s.flag(VALID,&[u64::from(weapon)])?||!s.flag(GUN,&[u64::from(weapon)])?{
         return Err("Catalog firearm unavailable in this build.");
     }
-    if owns(s,p,weapon)?{return Ok("Firearm already owned; no transaction issued.");}
+    if owns(s,p,weapon)?{mark_owned(p,index);return Ok("Firearm already owned; no transaction issued.");}
     let w=workers()?;
     let before=owner(s,p,w)?;
     let invalid=read::<u32>(w.sentinel).ok_or("Inventory transaction sentinel unreadable.")?;
@@ -210,7 +321,7 @@ pub(crate) fn acquire(s:&Session<'_>,p:Player,index:u8)->Result<&'static str,&'s
     let mut callback=Callback([0;13]);
     let mut transaction=invalid;
     if owner(s,p,w)?!=before{return Err("Player inventory changed.");}
-    if owns(s,p,weapon)?{return Ok("Firearm already owned; no transaction issued.");}
+    if owns(s,p,weapon)?{mark_owned(p,index);return Ok("Firearm already owned; no transaction issued.");}
     validate(s,w)?;
     s.check_player(p)?;
     let submit:extern "system" fn(usize,*mut u32,*mut Request,*mut Callback)=
@@ -219,6 +330,7 @@ pub(crate) fn acquire(s:&Session<'_>,p:Player,index:u8)->Result<&'static str,&'s
     // The invalid sentinel denotes submission rejection in that caller;
     // a non-sentinel ID means accepted, not necessarily delivered.
     BUSY.store(true,Ordering::Release);
+    BROWSER.lock().unwrap_or_else(|e|e.into_inner()).invalidate((p,index));
     equipment::invalidate();
     experiments::note(format!("Inventory test: {} / {} / {:08X}; submitting one request",p.name(),equipment::weapon_name(index),weapon));
     submit(before.inventory+INVENTORY_REQUEST_OWNER,&mut transaction,&mut request,&mut callback);
@@ -227,7 +339,7 @@ pub(crate) fn acquire(s:&Session<'_>,p:Player,index:u8)->Result<&'static str,&'s
         RECOVERY.lock().unwrap_or_else(|e|e.into_inner()).hold(now,REJECT_COOLDOWN);
         BUSY.store(false,Ordering::Release);
         experiments::note(format!("Inventory worker returned invalid transaction sentinel {invalid:08X}."));
-        return Err("Inventory request rejected; refresh catalog after cooldown.");
+        return Err("Inventory request rejected; automatic check after cooldown.");
     }
     *JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(Job{player:p,index,weapon,transaction,submitted:now,last_poll:now});
     experiments::note(format!("Inventory test accepted transaction {transaction:08X}."));
@@ -261,11 +373,14 @@ pub(crate) fn tick(s:&Session<'_>)->Option<String>{
         Err(e)=>{
             RECOVERY.lock().unwrap_or_else(|e|e.into_inner()).remember(
                 Uncertain{character:j.player.character,weapon:j.weapon,transaction:j.transaction},Instant::now());
-            format!("Inventory: {e} Refresh after 10s; other firearms can then be acquired.")
+            format!("Inventory: {e} Other firearms available after 10s and automatic check.")
         }
     };
     equipment::invalidate();
-    if matches!(outcome,Ok(true)){let _=equipment::inspect(s,j.player);}
+    if matches!(outcome,Ok(true)){mark_owned(j.player,j.index);}
+    // Do not scan the entire catalog after each grant. The browser checks
+    // the current selection on the next eligible tick; ammo pools refresh
+    // on entry to their own page.
     experiments::note(&message);
     *slot=None;
     BUSY.store(false,Ordering::Release);
@@ -274,6 +389,47 @@ pub(crate) fn tick(s:&Session<'_>)->Option<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn player(character:u32)->Player{
+        Player{ped:crate::native::Guid([u64::from(character),1]),index:0,character}
+    }
+    #[test] fn browser_checks_selected_weapon_without_full_catalog(){
+        let mut b=Browser::new();
+        let now=Instant::now();
+        let p=player(1);
+        let a=(p,0);
+        let other=(p,1);
+        b.publish(Some(a),now);
+        let (key,generation)=b.due(now).unwrap();
+        assert_eq!(key,a);
+        b.accept(key,generation,Ownership::NotOwned,now);
+        assert_eq!(b.sampled(a,now),Some(Ownership::NotOwned));
+        assert_eq!(b.sampled(other,now),None);
+        b.publish(Some(other),now+Duration::from_millis(10));
+        assert!(b.due(now+Duration::from_millis(10)).is_none());
+        b.accept(a,generation,Ownership::Owned,now+Duration::from_millis(10));
+        assert_eq!(b.sampled(other,now+Duration::from_millis(10)),None);
+        let (key,generation)=b.due(now+BROWSER_INTERVAL).unwrap();
+        assert_eq!(key,other);
+        b.accept(key,generation,Ownership::NotOwned,now+BROWSER_INTERVAL);
+        b.mark_owned(other,now+BROWSER_INTERVAL);
+        assert_eq!(b.sampled(other,now+BROWSER_INTERVAL),Some(Ownership::Owned));
+        assert_eq!(b.sampled((player(2),1),now+BROWSER_INTERVAL),None);
+        b.publish(None,now+BROWSER_INTERVAL);
+        assert!(b.due(now+BROWSER_INTERVAL*2).is_none());
+    }
+    #[test] fn browser_samples_expire_and_leases_stop_when_ui_stalls(){
+        let mut b=Browser::new();
+        let now=Instant::now();
+        let key=(player(1),0);
+        b.publish(Some(key),now);
+        let (_,g)=b.due(now).unwrap();
+        b.accept(key,g,Ownership::NotOwned,now);
+        b.publish(Some(key),now+Duration::from_millis(750));
+        b.publish(Some(key),now+Duration::from_millis(1500));
+        assert_eq!(b.sampled(key,now+Duration::from_millis(1500)),Some(Ownership::NotOwned));
+        assert_eq!(b.sampled(key,now+BROWSER_SAMPLE_AGE),None);
+        assert!(b.due(now+Duration::from_secs(3)).is_none());
+    }
     #[test] fn rejection_recovers_after_cooldown_and_refresh(){
         let mut r=Recovery::new();
         let now=Instant::now();

@@ -300,7 +300,6 @@ impl Nav {
                 if p==Page::VehicleStatus && self.row(Item::Action(Action::InspectVehicleStatus)).1{native::submit(Action::InspectVehicleStatus);}
                 if p==Page::VehicleSeats {self.seat_slot=0;if self.row(Item::Action(Action::InspectSeats)).1{native::submit(Action::InspectSeats);}}
                 if p==Page::Statistics && self.row(Item::Action(Action::InspectStats)).1{native::submit(Action::InspectStats);}
-                if p==Page::WeaponTest && self.row(Item::Action(Action::InspectWeapons)).1{native::submit(Action::InspectWeapons);}
                 if p==Page::AmmoPools {self.reserve_draft=None;if self.row(Item::Action(Action::InspectAmmoPools)).1{native::submit(Action::InspectAmmoPools);}}
                 if p==Page::HealthEditor {self.health_draft=None;if self.row(Item::Action(Action::InspectHealth)).1{native::submit(Action::InspectHealth);}}
                 if p==Page::Fitness && self.fitness().is_none() {native::submit(Action::InspectFitness);}
@@ -398,7 +397,7 @@ impl Nav {
                     if let Some(i)=self.selected_weapon(){
                         if self.acquire_arm.is_some_and(|(armed,at)|armed==i && at.elapsed()<=Duration::from_secs(5)){
                             self.acquire_arm=None;self.spawn_arm=None;
-                            native::submit(Action::TestAcquireWeapon(i));
+                            if let Some(p)=self.player{native::submit_for_player(Action::TestAcquireWeapon(i),p);}
                         }else{
                             self.acquire_arm=Some((i,Instant::now()));
                             native::status(format!("Acquire {}? Confirm again within 5s. Risk of crash/save changes.",equipment::weapon_name(i)));
@@ -507,8 +506,8 @@ impl Nav {
             Item::FirearmCategory=>(format!("Category: {}  < >",equipment::CATEGORIES[usize::from(self.weapon_category)]),true),
             Item::FirearmChoice=>(format!("{} / {}: {}  < >",self.weapon_ordinal+1,equipment::category_len(self.weapon_category),self.selected_weapon().map_or("None",equipment::weapon_name)),true),
             Item::FirearmInfo=>(self.selected_weapon().map_or("No firearm selected".into(),|i|
-                if acquisition::unresolved(self.player,i){"Unconfirmed request; refresh ownership".into()}
-                else{equipment::state_label(self.player,i)}),false),
+                if acquisition::unresolved(self.player,i){"Unconfirmed request; checking ownership".into()}
+                else{acquisition::weapon_state_label(self.player,i).into()}),false),
             Item::InventoryState=>(acquisition::state_label().into(),false),
             Item::SpawnState=>(spawn::state_label().into(),false),
             Item::VehicleCategory=>(format!("Category: {}  < >",vehicle_catalog::CATEGORIES[usize::from(self.vehicle_category)]),true),
@@ -524,7 +523,7 @@ impl Nav {
                 (if self.selected_weapon().is_some_and(|i|acquisition::unresolved(self.player,i)){
                     "Acquire blocked: previous request unconfirmed".into()
                 }else if armed{"CONFIRM acquire selected firearm".into()}else{"Acquire selected firearm (test)".into()},
-                self.selected_weapon().is_some_and(|i|equipment::sampled_acquirable(self.player,i)&&self.row(Item::Action(Action::TestAcquireWeapon(i))).1))
+                self.selected_weapon().is_some_and(|i|acquisition::sampled_acquirable(self.player,i)&&self.row(Item::Action(Action::TestAcquireWeapon(i))).1))
             },
             Item::AmmoPoolChoice=>{
                 let pools=equipment::sampled_pools(self.player);
@@ -714,7 +713,7 @@ pub(crate) fn run(module:usize) {
     loop {
         let mut msg=MSG::default();
         while unsafe { PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE) }!=0 {
-            if msg.message==WM_QUIT { trainer::protection_interest(None);if let Some(file)=location_file.as_mut(){file.flush();} return; }
+            if msg.message==WM_QUIT { trainer::protection_interest(None);acquisition::browser_interest(None);if let Some(file)=location_file.as_mut(){file.flush();} return; }
             unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
         let foreground=foreground_game(hwnd);
@@ -772,10 +771,13 @@ pub(crate) fn run(module:usize) {
         if let Some(capture)=capture.as_ref(){capture.context(host,open);}
         // Lease read-only native sampling only while the matching page is
         // visible. The script thread expires interest if the UI stalls.
-        let scope=if foreground.is_some()&&open{
-            NAV.lock().unwrap_or_else(|e|e.into_inner()).page.protection_scope()
-        }else{None};
+        let (scope,weapon)=if foreground.is_some()&&open{
+            let n=NAV.lock().unwrap_or_else(|e|e.into_inner());
+            let weapon=if n.page==Page::WeaponTest{n.player.zip(n.selected_weapon())}else{None};
+            (n.page.protection_scope(),weapon)
+        }else{(None,None)};
         trainer::protection_interest(scope);
+        acquisition::browser_interest(weapon);
         if let Some((_,r))=foreground.filter(|_|open) {
             let pos=(r.left+24,r.top+48);
             if !shown || location!=Some(pos) {

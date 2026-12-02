@@ -360,7 +360,9 @@ impl Session<'_> {
     }
 }
 
-pub(crate) fn submit(action:Action) {
+pub(crate) fn submit(action:Action){submit_inner(action,None);}
+pub(crate) fn submit_for_player(action:Action,player:Player){submit_inner(action,Some(player));}
+fn submit_inner(action:Action,expected_player:Option<Player>) {
     if !action.allowed(crate::config::get()){status("Feature disabled in vc-menu-vi.ini.");return;}
     if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
     if crate::cash::busy() || crate::acquisition::busy() { return; } // preserve in-flight status
@@ -400,6 +402,7 @@ pub(crate) fn submit(action:Action) {
         return;
     }
     let Some(target)=player_snapshot() else { status("Waiting for a valid Story Mode player."); return; };
+    if expected_player.is_some_and(|p|p!=target){status("Player changed; confirm the selected weapon again.");return;}
     if let Action::TestAcquireWeapon(index)=action{
         if !crate::acquisition::can_acquire(Some(target),index){
             status(crate::acquisition::unavailable_reason(Some(target),index));return;
@@ -479,4 +482,5 @@ extern "system" fn update_detour(collection:*mut c_void) {
     let foreground=had_request || pending || crate::teleport::busy() || crate::cash::busy() || crate::acquisition::busy() || crate::spawn::busy();
     if let Some(message)=crate::assist::tick(&session,foreground){status(message);}
     trainer::tick_protection(&session,foreground);
+    crate::acquisition::tick_browser(&session,foreground);
 }

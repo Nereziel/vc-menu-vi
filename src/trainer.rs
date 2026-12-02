@@ -155,7 +155,7 @@ impl Action {
             Self::TestInfiniteClip(false)=>"No reload OFF (test)",
             Self::Focus=>"Refill Focus (test)",
             Self::InspectFocus=>"Read special ability state",
-            Self::InspectWeapons=>"Refresh owned firearm catalog",
+            Self::InspectWeapons=>"Refresh full catalog (optional)",
             Self::InspectAmmoPools=>"Refresh owned ammo types",
             Self::RaiseAmmoPool(..)=>"Raise shared ammo reserve",
             Self::TestAcquireWeapon(_)=>"Acquire selected firearm (test)",
