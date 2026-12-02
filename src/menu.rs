@@ -660,6 +660,22 @@ fn foreground_game(menu:HWND)->Option<RECT> {
     if unsafe { GetWindowRect(hwnd,&mut r) }==0 || r.right-r.left<WIDTH || r.bottom-r.top<200 { return None; }
     Some(r)
 }
+// Repeat navigation only, never confirmation, Backspace or Insert.
+const REPEAT_DELAY:Duration=Duration::from_millis(350);
+const REPEAT_INTERVAL:Duration=Duration::from_millis(75);
+#[derive(Default)]
+struct KeyRepeat { next:Option<Instant> }
+impl KeyRepeat{
+    fn update(&mut self,now:Instant,held:bool,pressed:bool,enabled:bool)->bool{
+        if !enabled||!held{self.next=None;return false;}
+        if pressed{self.next=Some(now+REPEAT_DELAY);return true;}
+        if self.next.is_some_and(|next|now>=next){
+            self.next=Some(now+REPEAT_INTERVAL);
+            return true;
+        }
+        false
+    }
+}
 pub(crate) fn run(module:usize) {
     let class=wide("VCMenuVI.Trainer");
     let title=wide("VC Menu VI");
@@ -676,6 +692,8 @@ pub(crate) fn run(module:usize) {
     let mut location_file=teleport::LocationFile::load();
     let keys=[VK_INSERT,VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,VK_RETURN,VK_BACK];
     let mut down=[false;7];
+    let mut repeat:[KeyRepeat;4]=std::array::from_fn(|_|KeyRepeat::default());
+    let mut was_active=false;
     let mut open=false;
     let mut shown=false;
     let mut location=None;
@@ -692,6 +710,14 @@ pub(crate) fn run(module:usize) {
             edges[i]=held && !down[i]; down[i]=held;
         }
         let foreground=foreground_game(hwnd);
+        let active=foreground.is_some()&&open;
+        let now=Instant::now();
+        // A held arrow from outside the menu must be released before it
+        // can navigate. No accumulated repeats after a stalled UI tick.
+        for (i,key) in repeat.iter_mut().enumerate(){
+            edges[i+1]=key.update(now,down[i+1],edges[i+1],active&&was_active&&!edges[0]&&!edges[5]&&!edges[6]);
+        }
+        was_active=active;
         if foreground.is_some() {
             if edges[0] {
                 open=!open;
@@ -701,14 +727,15 @@ pub(crate) fn run(module:usize) {
             if open {
                 let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
                 n.sync();
-                if edges[6] { if n.page==Page::Home {open=false;} else {n.back();} }
-                if open {
-                    if edges[1] { n.move_by(-1); }
-                    if edges[2] { n.move_by(1); }
-                    if edges[3] { n.adjust(-1); }
-                    if edges[4] { n.adjust(1); }
-                    if edges[5] { n.activate(); }
-                }
+                // Process one intent per tick: Back and confirm take priority.
+                if edges[0] {
+                    // Opening the menu must not also execute a selected action.
+                } else if edges[6] { if n.page==Page::Home {open=false;} else {n.back();} }
+                else if edges[5] { n.activate(); }
+                else if edges[1] { n.move_by(-1); }
+                else if edges[2] { n.move_by(1); }
+                else if edges[3] { n.adjust(-1); }
+                else if edges[4] { n.adjust(1); }
             }
         }
         if let Some(r)=foreground.filter(|_|open) {
@@ -733,6 +760,21 @@ pub(crate) fn run(module:usize) {
 #[cfg(test)]
 mod config_menu_tests{
     use super::*;
+    #[test] fn arrow_repeat_is_delayed_bounded_and_requires_new_press(){
+        let mut key=KeyRepeat::default();
+        let start=Instant::now();
+        assert!(!key.update(start,true,false,true));
+        assert!(key.update(start,true,true,true));
+        assert!(!key.update(start+Duration::from_millis(349),true,false,true));
+        assert!(key.update(start+REPEAT_DELAY,true,false,true));
+        assert!(!key.update(start+REPEAT_DELAY,true,false,true));
+        assert!(key.update(start+Duration::from_secs(2),true,false,true));
+        assert!(!key.update(start+Duration::from_secs(2),true,false,true));
+        assert!(!key.update(start+Duration::from_secs(3),true,false,false));
+        assert!(!key.update(start+Duration::from_secs(4),true,false,true));
+        assert!(!key.update(start+Duration::from_secs(5),false,false,true));
+        assert!(key.update(start+Duration::from_secs(6),true,true,true));
+    }
     #[test] fn back_restores_submenu_entry_at_every_depth(){
         for (parent,rows) in [
             (Page::Home,HOME),(Page::Player,PLAYER),(Page::Statistics,STATS),

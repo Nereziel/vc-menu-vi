@@ -35,6 +35,8 @@ when closing/reopening. Native discovery starts on the first opening. If the
 supported image is not yet mapped, restart and open the menu after loading
 the game. This first UI is a nonactivating Win32 tool window **inside the host
 process**, not an injected DX12-rendered overlay: use windowed/borderless mode.
+Holding an arrow repeats after 350 ms, then every 75 ms. Enter, Backspace and Insert
+remain single-press actions; repeats stop on loss of focus or closing the menu.
 Keyboard input is not suppressed in the game yet. Fullscreen-exclusive
 display, controller support and DPI scaling are not implemented.
 
