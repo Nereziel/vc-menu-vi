@@ -151,7 +151,10 @@ static LAST_PROBE:Mutex<Option<Instant>>=Mutex::new(None);
 static EXECUTING:AtomicBool=AtomicBool::new(false);
 static PENDING:Mutex<Option<Request>>=Mutex::new(None);
 struct Request { action:Action,target:Option<Player>,queued:Instant }
-thread_local! { static IN_UPDATE:Cell<bool>=const { Cell::new(false) }; }
+thread_local! {
+    static IN_UPDATE:Cell<bool>=const { Cell::new(false) };
+    static IN_ORIGINAL_UPDATE:Cell<bool>=const { Cell::new(false) };
+}
 
 pub(crate) fn status(s:impl Into<String>) {
     *RESULT.lock().unwrap_or_else(|e|e.into_inner())=s.into();
@@ -163,7 +166,7 @@ pub(crate) fn ready()->bool { INIT.load(Ordering::Acquire)==2 }
 pub(crate) fn has_all(hashes:&[u64])->bool {
     ready() && RUNTIME.get().is_some_and(|r| hashes.iter().all(|h|r.handlers.contains_key(h)))
 }
-pub(crate) fn in_update()->bool {IN_UPDATE.with(|c|c.get())}
+pub(crate) fn in_update()->bool {IN_ORIGINAL_UPDATE.with(|c|c.get())}
 pub(crate) fn try_player_snapshot()->Option<Player> {
     PLAYER.try_lock().ok().and_then(|p|*p).filter(|(_,t)|t.elapsed()<Duration::from_secs(1)).map(|(p,_)|p)
 }
@@ -425,7 +428,9 @@ extern "system" fn update_detour(collection:*mut c_void) {
         original(collection); return;
     }
     let _recursion=Recursion;
+    IN_ORIGINAL_UPDATE.with(|c|c.set(true));
     original(collection);
+    IN_ORIGINAL_UPDATE.with(|c|c.set(false));
     if !ready() || EXECUTING.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {
         return;
     }

@@ -165,7 +165,7 @@ pub(crate) fn replay_choice(p:Option<Player>)->Option<(u64,String)> {
     let p=p?;
     if capturing() || busy(){return None;}
     TRACE.lock().unwrap_or_else(|e|e.into_inner()).ring.iter().flatten().copied()
-        .filter(|o|eligible(*o,p)).max_by_key(|o|o.id)
+        .filter(|o|o.id>LAST_REPLAYED.load(Ordering::Acquire) && eligible(*o,p)).max_by_key(|o|o.id)
         .map(|o|(o.id,format!("#{} {} ({},{})",o.id,attr(o.args[1] as u32),o.args[0],o.args[2])))
 }
 

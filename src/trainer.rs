@@ -93,7 +93,8 @@ impl Action {
             Self::InspectStats=>stats::READ,
             Self::SetRank(..)=>stats::WRITE,
             Self::InspectFitness=>stats::FITNESS_READ,
-            Self::StartFitnessTrace=>experiments::TRACE_REQUIRED,
+            // The observer owns its fingerprint check after it has patched the handler.
+            Self::StartFitnessTrace=>&[],
             Self::ReplayFitness(_)=>stats::FITNESS_READ,
             Self::SetFitness(..)|Self::MaxFitness(..)=>stats::FITNESS_WRITE,
             Self::InspectCash|Self::GrantCash(_)=>&[], // pinned internal worker checks in cash.rs

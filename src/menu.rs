@@ -339,7 +339,11 @@ pub(crate) fn run(module:usize) {
         }
         let foreground=foreground_game(hwnd);
         if foreground.is_some() {
-            if edges[0] { open=!open; if open { native::request_init(); } }
+            if edges[0] {
+                open=!open;
+                NAV.lock().unwrap_or_else(|e|e.into_inner()).replay_arm=None;
+                if open { native::request_init(); }
+            }
             if open {
                 let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
                 n.sync();
@@ -363,7 +367,10 @@ pub(crate) fn run(module:usize) {
                 unsafe { InvalidateRect(hwnd,std::ptr::null(),0); }
                 refresh=std::time::Instant::now();
             }
-        } else if shown { unsafe { ShowWindow(hwnd,SW_HIDE); } shown=false; }
+        } else if shown {
+            NAV.lock().unwrap_or_else(|e|e.into_inner()).replay_arm=None;
+            unsafe { ShowWindow(hwnd,SW_HIDE); } shown=false;
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
