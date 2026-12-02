@@ -337,7 +337,9 @@ impl Nav {
             Item::VehicleHealthInfo(_)|Item::VehicleSpeedInfo|Item::VehicleLockInfo|Item::VehicleDamageInfo=>{},
             Item::ApplySeat=>{
                 if self.row(Item::ApplySeat).1{
-                    if let Some(sample)=trainer::sampled_seats(self.player){native::submit(Action::MoveSeat(sample.vehicle,self.seat_slot));}
+                    if let Some((p,sample))=self.player.zip(trainer::sampled_seats(self.player)){
+                        native::submit_for_player(sample.action(self.seat_slot),p);
+                    }
                 }
             },
             Item::Level(i)=>{
@@ -502,10 +504,16 @@ impl Nav {
             Item::VehicleSpeedInfo=>(trainer::sampled_vehicle_status(self.player).and_then(|v|v.speed_kmh).map_or("Speed: unavailable".into(),|v|format!("Sample speed: {v:.1} km/h")),false),
             Item::VehicleLockInfo=>(trainer::sampled_vehicle_status(self.player).map_or("Doors: unavailable".into(),|v|format!("Doors: {}",trainer::lock_label(v.lock))),false),
             Item::VehicleDamageInfo=>(trainer::sampled_vehicle_status(self.player).map_or("Damage flag: unavailable".into(),|v|format!("Can take damage: {}",if v.can_damage{"Yes"}else{"No"})),false),
-            Item::SeatCurrent=>(trainer::sampled_seats(self.player).map_or("Current seat: refresh first".into(),|v|format!("Current: {} ({} seats)",trainer::seat_label(v.current),v.count)),false),
+            Item::SeatCurrent=>(trainer::sampled_seats(self.player).map_or_else(||if trainer::nearby_entry_available(){"Current / nearby: refresh seats".into()}else{"Current seat: refresh seats".into()},|v|v.target_label()),false),
             Item::SeatChoice=>(trainer::sampled_seats(self.player).map_or("Select seat: refresh first".into(),|v|format!("{} / {}: {}  < >",self.seat_slot+1,v.count,trainer::seat_label(self.seat_slot))),trainer::sampled_seats(self.player).is_some()),
             Item::SeatInfo=>(trainer::sampled_seats(self.player).map_or("Seat state: not sampled".into(),|v|format!("Sampled state: {}",v.state(self.seat_slot).label())),false),
-            Item::ApplySeat=>("Move to selected free seat".into(),trainer::sampled_seats(self.player).is_some_and(|v|v.state(self.seat_slot)==trainer::SeatState::Free&&self.row(Item::Action(Action::MoveSeat(v.vehicle,self.seat_slot))).1)),
+            Item::ApplySeat=>{
+                let sample=trainer::sampled_seats(self.player);
+                let label=if sample.is_some_and(|v|v.nearby()){"Enter selected nearby seat"}else{"Move to selected free seat"};
+                (label.into(),sample.is_some_and(|v|v.state(self.seat_slot)==trainer::SeatState::Free
+                    &&(!v.nearby()||trainer::nearby_entry_available())
+                    &&self.row(Item::Action(v.action(self.seat_slot))).1))
+            },
             Item::RankStep=>(format!("Capacity edit step: {}  < >",stats::RANK_STEPS[self.rank_step]),true),
             Item::Slot=>(format!("Location slot: {} / {}  < >",self.slot+1,teleport::SLOT_COUNT),true),
             Item::SlotInfo=>(teleport::saved_label(self.player,self.slot),false),

@@ -36,7 +36,7 @@ const ENTITY_COORDS:u64=0x6C660BB25792A0F9;
 // returns a two-cell Vehicle GUID. Filter flags are a cross-title hypothesis.
 const CLOSEST_VEHICLE:u64=0xC9BAE7E4AD0BA2FC;
 const CLOSEST_ROAD_FLAGS:u64=70;
-const NEARBY_LOCK_REQUIRED:&[u64]=&[ANY_VEHICLE,ON_FOOT,IS_ENTITY_VEHICLE,ENTITY_COORDS,CLOSEST_VEHICLE,crate::native::EXISTS];
+const NEARBY_VEHICLE_REQUIRED:&[u64]=&[ANY_VEHICLE,ON_FOOT,IS_ENTITY_VEHICLE,ENTITY_COORDS,CLOSEST_VEHICLE,crate::native::EXISTS];
 const SEAT_COUNT:u64=0x00C5E83C65A878C9;
 const MAX_PASSENGERS:u64=0xEA19D1F9563AA0E3;
 const MODEL_VEHICLE:u64=0xD21824F5CAB09D98;
@@ -109,7 +109,7 @@ pub(crate) enum Action {
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
-    VehicleLock(bool),ToggleTyreProtection,InspectSeats,MoveSeat(Guid,u8),
+    VehicleLock(bool),ToggleTyreProtection,InspectSeats,MoveSeat(Guid,u8),EnterSeat(Guid,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
@@ -126,6 +126,7 @@ impl Action {
             Self::Forward=>cfg.forward_teleport,
             Self::TestInfiniteClip(_)=>cfg.infinite_clip,
             Self::AcquireWeapon(_)=>cfg.weapon_acquisition,
+            Self::EnterSeat(..)=>cfg.nearby_vehicle_entry,
             Self::SpawnVehicle(..)|Self::CancelSpawn=>cfg.vehicle_spawn,
             _=>true,
         }
@@ -168,8 +169,9 @@ impl Action {
             Self::VehicleLock(false)=>"Unlock vehicle",
             Self::VehicleLock(true)=>"Lock vehicle",
             Self::ToggleTyreProtection=>"Toggle tyre protection",
-            Self::InspectSeats=>"Refresh current vehicle seats",
+            Self::InspectSeats=>"Refresh vehicle seats",
             Self::MoveSeat(..)=>"Move to selected free seat",
+            Self::EnterSeat(..)=>"Enter selected nearby seat",
             Self::RepairVehicle=>"Repair current vehicle",
             Self::CleanVehicle=>"Clean current vehicle",
             Self::StartEngine=>"Start engine",
@@ -245,7 +247,7 @@ impl Action {
             Self::VehicleLock(_)=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,LOCK_GET,LOCK_SET],
             Self::ToggleTyreProtection=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,TYRES_BURST_GET,TYRES_BURST_SET],
             Self::InspectSeats=>SEAT_READ,
-            Self::MoveSeat(..)=>SEAT_WRITE,
+            Self::MoveSeat(..)|Self::EnterSeat(..)=>SEAT_WRITE,
             Self::CleanVehicle=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_DIRT],
             Self::StartEngine=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_ENGINE],
             Self::RefillFuel=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_FUEL],
@@ -346,10 +348,10 @@ fn check_vehicle(s:&Session<'_>,p:Player,v:Guid)->Result<(),&'static str>{
 // The new lookup is optional: missing nearby handlers must not disable
 // ordinary lock/unlock when the protagonist is inside a vehicle.
 pub(crate) fn nearby_lock_available()->bool{
-    config::get().nearby_vehicle_lock&&crate::native::has_all(NEARBY_LOCK_REQUIRED)
+    config::get().nearby_vehicle_lock&&crate::native::has_all(NEARBY_VEHICLE_REQUIRED)
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct LockTarget{vehicle:Guid,nearby:bool}
+struct VehicleTarget{vehicle:Guid,nearby:bool}
 fn closest_vehicle_args(position:teleport::Vec3,radius:u8)->[u64;5]{
     let [xy,z]=position.slots();
     [xy,z,u64::from(f32::from(radius).to_bits()),0,CLOSEST_ROAD_FLAGS]
@@ -369,7 +371,7 @@ fn check_on_foot(s:&Session<'_>,p:Player)->Result<(),&'static str>{
     }
     Ok(())
 }
-fn check_nearby_lock_target(s:&Session<'_>,p:Player,v:Guid,radius:u8)->Result<(),&'static str>{
+fn check_nearby_target(s:&Session<'_>,p:Player,v:Guid,radius:u8)->Result<(),&'static str>{
     check_on_foot(s,p)?;
     if !s.flag(crate::native::EXISTS,&v.0)?||!s.flag(IS_ENTITY_VEHICLE,&v.0)?{
         return Err("Nearby vehicle no longer valid.");
@@ -379,7 +381,7 @@ fn check_nearby_lock_target(s:&Session<'_>,p:Player,v:Guid,radius:u8)->Result<()
     }
     s.check_player(p)
 }
-fn lock_target(s:&Session<'_>,p:Player,cfg:config::Settings)->Result<LockTarget,&'static str>{
+fn lock_target(s:&Session<'_>,p:Player,cfg:config::Settings)->Result<VehicleTarget,&'static str>{
     s.check_player(p)?;
     if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?){
         return Err("Player dead or health unavailable.");
@@ -388,17 +390,33 @@ fn lock_target(s:&Session<'_>,p:Player,cfg:config::Settings)->Result<LockTarget,
     if let Some(v)=s.optional_guid(VEHICLE_GET,&[a,b,0])?{
         // Never fall back to another car during an ambiguous transition.
         check_vehicle(s,p,v)?;
-        return Ok(LockTarget{vehicle:v,nearby:false});
+        return Ok(VehicleTarget{vehicle:v,nearby:false});
     }
     if !cfg.nearby_vehicle_lock{return Err("Enter a current vehicle; nearby lookup disabled in INI.");}
-    s.preflight(NEARBY_LOCK_REQUIRED).map_err(|_|"Nearby vehicle natives unavailable; current vehicle lock still supported.")?;
+    find_nearby_vehicle(s,p,cfg.nearby_vehicle_radius_m)
+}
+fn find_nearby_vehicle(s:&Session<'_>,p:Player,radius:u8)->Result<VehicleTarget,&'static str>{
+    s.preflight(NEARBY_VEHICLE_REQUIRED).map_err(|_|"Nearby vehicle lookup unavailable.")?;
     check_on_foot(s,p)?;
     let origin=teleport::coords(s,p.ped)?;
-    let radius=cfg.nearby_vehicle_radius_m;
     let v=s.optional_guid(CLOSEST_VEHICLE,&closest_vehicle_args(origin,radius))?
         .ok_or("No matching vehicle nearby; stand closer.")?;
-    check_nearby_lock_target(s,p,v,radius)?;
-    Ok(LockTarget{vehicle:v,nearby:true})
+    check_nearby_target(s,p,v,radius)?;
+    Ok(VehicleTarget{vehicle:v,nearby:true})
+}
+pub(crate) fn nearby_entry_available()->bool{
+    config::get().nearby_vehicle_entry&&crate::native::has_all(NEARBY_VEHICLE_REQUIRED)
+}
+fn seat_target(s:&Session<'_>,p:Player)->Result<VehicleTarget,&'static str>{
+    s.check_player(p)?;
+    let [a,b]=p.ped.0;
+    if let Some(v)=s.optional_guid(VEHICLE_GET,&[a,b,0])?{
+        check_vehicle(s,p,v)?;
+        return Ok(VehicleTarget{vehicle:v,nearby:false});
+    }
+    let cfg=config::get();
+    if !cfg.nearby_vehicle_entry{return Err("Enter a current vehicle; nearby entry disabled in INI.");}
+    find_nearby_vehicle(s,p,cfg.nearby_vehicle_radius_m)
 }
 fn set_vehicle_lock(s:&Session<'_>,p:Player,lock:bool)->Result<&'static str,&'static str>{
     let cfg=config::get();
@@ -414,7 +432,7 @@ fn set_vehicle_lock(s:&Session<'_>,p:Player,lock:bool)->Result<&'static str,&'st
         s.call(LOCK_SET,&[a,b,u64::from(wanted)],0)?;
     }
     if target.nearby{
-        check_nearby_lock_target(s,p,v,cfg.nearby_vehicle_radius_m)
+        check_nearby_target(s,p,v,cfg.nearby_vehicle_radius_m)
             .map_err(|_|"Door lock request issued or unnecessary; nearby target no longer valid.")?;
     }else{
         check_vehicle(s,p,v)?;
@@ -562,12 +580,23 @@ impl SeatState{
 }
 #[derive(Clone,Copy)]
 pub(crate) struct SeatSample{
-    player:Player,pub vehicle:Guid,model:u64,pub count:u8,pub current:u8,
+    player:Player,pub vehicle:Guid,model:u64,pub count:u8,pub current:Option<u8>,
     states:[SeatState;SEAT_LIMIT],at:std::time::Instant,
 }
 impl SeatSample{
     pub(crate) fn state(self,slot:u8)->SeatState{
         if slot<self.count{self.states[usize::from(slot)]}else{SeatState::Unavailable}
+    }
+    pub(crate) fn nearby(self)->bool{self.current.is_none()}
+    pub(crate) fn target_label(self)->String{
+        let name=crate::vehicle_catalog::name_for_model(self.model);
+        match self.current{
+            Some(slot)=>format!("Current: {} ({} seats)",seat_label(slot),self.count),
+            None=>format!("Nearby: {} ({} seats)",name.unwrap_or("Road vehicle"),self.count),
+        }
+    }
+    pub(crate) fn action(self,slot:u8)->Action{
+        if self.nearby(){Action::EnterSeat(self.vehicle,slot)}else{Action::MoveSeat(self.vehicle,slot)}
     }
 }
 static SEAT_VIEW:std::sync::Mutex<Option<SeatSample>>=std::sync::Mutex::new(None);
@@ -576,7 +605,8 @@ fn invalidate_seats(){
 }
 pub(crate) fn sampled_seats(player:Option<Player>)->Option<SeatSample>{
     (*SEAT_VIEW.lock().unwrap_or_else(|e|e.into_inner()))
-        .filter(|v|Some(v.player)==player&&v.at.elapsed()<std::time::Duration::from_secs(30))
+        .filter(|v|Some(v.player)==player
+            &&v.at.elapsed()<std::time::Duration::from_secs(if v.nearby(){10}else{30}))
 }
 fn seat_arg(slot:u8,count:u8)->Option<u64>{
     if slot>=count||count==0||usize::from(count)>SEAT_LIMIT{return None;}
@@ -589,25 +619,41 @@ fn seat_count(model_count:u32,passengers:u32)->Option<u8>{
     if !(1..=SEAT_LIMIT as u32).contains(&model_count)||passengers.checked_add(1)!=Some(model_count){return None;}
     Some(model_count as u8)
 }
-fn seat_layout(s:&Session<'_>,p:Player,v:Guid)->Result<(u64,u8),&'static str>{
-    check_vehicle(s,p,v)?;
+fn check_seat_context(s:&Session<'_>,p:Player,target:VehicleTarget)->Result<(),&'static str>{
+    if target.nearby{
+        let cfg=config::get();
+        if !cfg.nearby_vehicle_entry{return Err("Nearby entry disabled in INI.");}
+        check_nearby_target(s,p,target.vehicle,cfg.nearby_vehicle_radius_m)
+    }else{check_vehicle(s,p,target.vehicle)}
+}
+fn seat_layout(s:&Session<'_>,p:Player,target:VehicleTarget)->Result<(u64,u8),&'static str>{
+    check_seat_context(s,p,target)?;
+    let v=target.vehicle;
     let model=s.call(MODEL_GET,&v.0,1)?[0];
     if model==0||model==u64::MAX||!s.flag(MODEL_VEHICLE,&[model])?||s.flag(MODEL_BOAT,&[model])?||s.flag(MODEL_TRAIN,&[model])?{
         return Err("Seat switching unavailable for this model.");
+    }
+    // The nearest-vehicle filter is not proven on VI. Limit the new
+    // on-foot path to the existing road catalog, not an arbitrary entity.
+    if target.nearby&&crate::vehicle_catalog::name_for_model(model).is_none(){
+        return Err("Nearby model not in supported road vehicle catalog.");
     }
     let count=seat_count(s.scalar(SEAT_COUNT,&[model])?,s.scalar(MAX_PASSENGERS,&v.0)?)
         .ok_or("Model and vehicle seat counts disagree or are unavailable.")?;
     Ok((model,count))
 }
-fn read_seats(s:&Session<'_>,p:Player,v:Guid)->Result<SeatSample,&'static str>{
+fn read_seats(s:&Session<'_>,p:Player,target:VehicleTarget)->Result<SeatSample,&'static str>{
     let health=s.scalar(HEALTH_GET,&p.ped.0)?;
     if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
-    let (model,count)=seat_layout(s,p,v)?;
+    let (model,count)=seat_layout(s,p,target)?;
+    let v=target.vehicle;
     let [a,b]=v.0;
     let mut states=[SeatState::Unavailable;SEAT_LIMIT];
     let mut current=None;
     for slot in 0..count{
-        check_vehicle(s,p,v)?;
+        // Full distance checks before and after the read; keep per-seat
+        // checks light for the on-foot path.
+        if target.nearby{s.check_player(p)?;}else{check_vehicle(s,p,v)?;}
         let args=[a,b,seat_arg(slot,count).ok_or("Invalid seat index.")?];
         states[usize::from(slot)]=match s.optional_guid(SEAT_PED,&args)?{
             Some(occupant) if occupant==p.ped=>{
@@ -619,26 +665,32 @@ fn read_seats(s:&Session<'_>,p:Player,v:Guid)->Result<SeatSample,&'static str>{
             None=>SeatState::Unavailable,
         };
     }
-    let current=current.ok_or("Player is not seated in the current vehicle.")?;
-    check_vehicle(s,p,v)?;
-    if s.optional_guid(SEAT_PED,&[a,b,seat_arg(current,count).ok_or("Invalid current seat.")?])?!=Some(p.ped){
-        return Err("Player seat changed during sample.");
+    check_seat_context(s,p,target)?;
+    if target.nearby{
+        if current.is_some(){return Err("Player entered a vehicle during the sample.");}
+    }else{
+        let slot=current.ok_or("Player is not seated in the current vehicle.")?;
+        if s.optional_guid(SEAT_PED,&[a,b,seat_arg(slot,count).ok_or("Invalid current seat.")?])?!=Some(p.ped){
+            return Err("Player seat changed during sample.");
+        }
     }
     Ok(SeatSample{player:p,vehicle:v,model,count,current,states,at:std::time::Instant::now()})
 }
 fn inspect_seats(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
     invalidate_seats();
-    let v=vehicle(s,p)?;
-    let sample=read_seats(s,p,v)?;
+    let target=seat_target(s,p)?;
+    let sample=read_seats(s,p,target)?;
     *SEAT_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(sample);
-    Ok("Current vehicle seat occupancy sampled.")
+    Ok(if target.nearby{"Nearby vehicle seats sampled."}else{"Current vehicle seat occupancy sampled."})
 }
-fn move_seat(s:&Session<'_>,p:Player,v:Guid,slot:u8)->Result<&'static str,&'static str>{
-    let sample=sampled_seats(Some(p)).filter(|sample|sample.vehicle==v)
-        .ok_or("Seat sample expired or vehicle changed; refresh seats.")?;
+fn move_seat(s:&Session<'_>,p:Player,v:Guid,slot:u8,nearby:bool)->Result<&'static str,&'static str>{
+    let target=VehicleTarget{vehicle:v,nearby};
+    let sample=sampled_seats(Some(p)).filter(|sample|sample.vehicle==v&&sample.nearby()==nearby)
+        .ok_or("Seat sample expired or target changed; refresh seats.")?;
     if sample.state(slot)!=SeatState::Free{return Err("Selected seat was not sampled as free.");}
     invalidate_seats();
-    let live=read_seats(s,p,v)?;
+    if seat_target(s,p)?!=target{return Err("Selected vehicle changed; refresh seats.");}
+    let live=read_seats(s,p,target)?;
     if live.model!=sample.model||live.count!=sample.count||live.current!=sample.current{
         return Err("Vehicle layout or current seat changed; refresh seats.");
     }
@@ -647,22 +699,33 @@ fn move_seat(s:&Session<'_>,p:Player,v:Guid,slot:u8)->Result<&'static str,&'stat
         return Err("Stop the vehicle on the ground first.");
     }
     let [a,b]=v.0;
-    let target=[a,b,seat_arg(slot,live.count).ok_or("Invalid selected seat.")?];
-    let origin=[a,b,seat_arg(live.current,live.count).ok_or("Invalid current seat.")?];
-    check_vehicle(s,p,v)?;
-    if s.optional_guid(SEAT_PED,&origin)?!=Some(p.ped){return Err("Player left the sampled seat.");}
-    if s.optional_guid(SEAT_PED,&target)?.is_some()||!s.flag(SEAT_FREE,&target)?{
+    let destination=[a,b,seat_arg(slot,live.count).ok_or("Invalid selected seat.")?];
+    if let Some(current)=live.current{
+        let origin=[a,b,seat_arg(current,live.count).ok_or("Invalid current seat.")?];
+        check_vehicle(s,p,v)?;
+        if s.optional_guid(SEAT_PED,&origin)?!=Some(p.ped){return Err("Player left the sampled seat.");}
+    }
+    // Re-resolve the exact nearest GUID immediately before an entry. Never
+    // select a replacement car if another vehicle has moved closer.
+    if seat_target(s,p)?!=target{return Err("Selected vehicle changed; refresh seats.");}
+    if s.optional_guid(SEAT_PED,&destination)?.is_some()||!s.flag(SEAT_FREE,&destination)?{
         return Err("Selected seat no longer free.");
     }
-    check_vehicle(s,p,v)?;
+    check_seat_context(s,p,target)?;
+    if !s.flag(VEHICLE_STOPPED,&v.0)?||s.flag(IN_AIR,&v.0)?||!(0.0..=0.5).contains(&s.float(SPEED,&v.0)?){
+        return Err("Vehicle moved before seat request.");
+    }
+    s.check_player(p)?;
     let [lo,hi]=p.ped.0;
-    s.call(SEAT_SET,&[lo,hi,a,b,target[2]],0)?;
-    check_vehicle(s,p,v)?;
-    if s.optional_guid(SEAT_PED,&target)?!=Some(p.ped){return Err("Seat change not confirmed by occupant readback.");}
-    if let Ok(updated)=read_seats(s,p,v){
+    // Explicit game seat placement, not normal enter animation. No lock
+    // change, NPC ejection or retry.
+    s.call(SEAT_SET,&[lo,hi,a,b,destination[2]],0)?;
+    check_vehicle(s,p,v).map_err(|_|"Seat request issued; occupancy not confirmed.")?;
+    if s.optional_guid(SEAT_PED,&destination)?!=Some(p.ped){return Err("Seat change not confirmed by occupant readback.");}
+    if let Ok(updated)=read_seats(s,p,VehicleTarget{vehicle:v,nearby:false}){
         *SEAT_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(updated);
     }
-    Ok("Selected seat occupancy verified.")
+    Ok(if nearby{"Nearby vehicle entered; selected seat verified."}else{"Selected seat occupancy verified."})
 }
 // A fresh, protagonist-bound sample is a draft baseline, not a save-stat.
 type HealthSample=[u32;2];
@@ -1009,7 +1072,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
     if matches!(action,Action::ServiceVehicle|Action::RepairVehicle|Action::CleanVehicle|
         Action::StartEngine|Action::StopEngine|Action::CloseVehicleDoors|Action::RefillFuel|
         Action::VehicleLock(_)|Action::ToggleTyreProtection|Action::ToggleVehicleDamageProtection|
-        Action::UprightVehicle|Action::MoveSeat(..)){
+        Action::UprightVehicle|Action::MoveSeat(..)|Action::EnterSeat(..)){
         invalidate_vehicle_status();
     }
     match action {
@@ -1128,7 +1191,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::VehicleLock(lock)=>set_vehicle_lock(s,p,lock),
         Action::TestAllBuffs(enable)=>set_all_buffs(s,p,enable),
         Action::InspectSeats=>inspect_seats(s,p),
-        Action::MoveSeat(v,slot)=>move_seat(s,p,v,slot),
+        Action::MoveSeat(v,slot)=>move_seat(s,p,v,slot,false),
+        Action::EnterSeat(v,slot)=>move_seat(s,p,v,slot,true),
         Action::ToggleTyreProtection=>{
             let v=vehicle(s,p)?;
             let burst=s.flag(TYRES_BURST_GET,&v.0)?;
@@ -1260,7 +1324,7 @@ mod tests{
         assert!(!nearby_position_ok(p,teleport::Vec3::new(1.0,2.0,6.0),6));
         assert!(!nearby_position_ok(p,teleport::Vec3::new(f32::NAN,0.0,0.0),6));
         assert!(!Action::VehicleLock(false).required().contains(&CLOSEST_VEHICLE));
-        assert!(NEARBY_LOCK_REQUIRED.contains(&CLOSEST_VEHICLE));
+        assert!(NEARBY_VEHICLE_REQUIRED.contains(&CLOSEST_VEHICLE));
     }
     #[test] fn all_buffs_require_all_three_distinct_candidates(){
         let cfg=config::Settings{buffs:true,..config::Settings::experiments_off()};
@@ -1300,6 +1364,24 @@ mod tests{
         assert_eq!(seat_label(0),"Driver");
         assert!(!Action::InspectSeats.experimental());
         assert!(!Action::MoveSeat(Guid([1,2]),1).experimental());
+        let entry=Action::EnterSeat(Guid([1,2]),1);
+        assert!(!entry.experimental());
+        assert!(entry.allowed(config::Settings::default()));
+        assert!(!entry.allowed(config::Settings{nearby_vehicle_entry:false,..config::Settings::default()}));
+        assert!(Action::MoveSeat(Guid([1,2]),1).allowed(config::Settings{nearby_vehicle_entry:false,..config::Settings::default()}));
+    }
+    #[test] fn seat_samples_keep_entry_and_current_move_distinct(){
+        let mut sample=SeatSample{player:Player{ped:Guid([1,2]),index:0,character:0x2FE5AF54},
+            vehicle:Guid([3,4]),model:crate::vehicle_catalog::get(0).unwrap().model,count:4,current:None,
+            states:[SeatState::Free;SEAT_LIMIT],at:std::time::Instant::now()};
+        assert!(sample.nearby());
+        assert!(sample.target_label().starts_with("Nearby:"));
+        assert_eq!(sample.action(0),Action::EnterSeat(sample.vehicle,0));
+        sample.current=Some(0);
+        sample.states[0]=SeatState::Player;
+        assert!(!sample.nearby());
+        assert_eq!(sample.action(1),Action::MoveSeat(sample.vehicle,1));
+        assert_eq!(sample.state(4),SeatState::Unavailable);
     }
     #[test] fn protection_snapshot_is_scoped_and_expires(){
         let now=std::time::Instant::now();

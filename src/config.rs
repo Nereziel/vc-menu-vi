@@ -49,6 +49,7 @@ pub(crate) struct Settings {
     pub weapon_acquisition:bool,
     pub vehicle_spawn:bool,
     pub nearby_vehicle_lock:bool,
+    pub nearby_vehicle_entry:bool,
     pub nearby_vehicle_radius_m:u8,
     pub buffs:bool,
     pub diagnostics:bool,
@@ -58,7 +59,7 @@ impl Default for Settings {
         Self{enabled:true,capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
             repeat_interval_ms:75,keys:DEFAULT_KEYS,fitness_saved:true,
             focus:true,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
-            vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_radius_m:6,buffs:true,diagnostics:true}
+            vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,nearby_vehicle_radius_m:6,buffs:true,diagnostics:true}
     }
 }
 impl Settings {
@@ -75,7 +76,7 @@ pub(crate) fn warning()->Option<&'static str>{LOADED.get().and_then(|c|c.warning
 // Keep the regular polling menu available for recovery, but never install
 // keyboard capture or expose optional features/experiments when the config cannot be trusted.
 fn fail(message:impl Into<String>)->Loaded{
-    Loaded{settings:Settings{capture_keys:false,forward_teleport:false,vehicle_spawn:false,nearby_vehicle_lock:false,weapon_acquisition:false,..Settings::experiments_off()},warning:Some(message.into())}
+    Loaded{settings:Settings{capture_keys:false,forward_teleport:false,vehicle_spawn:false,nearby_vehicle_lock:false,nearby_vehicle_entry:false,weapon_acquisition:false,..Settings::experiments_off()},warning:Some(message.into())}
 }
 fn parse(data:&str)->Result<Settings,String>{
     if data.len()>LIMIT as usize{return Err("file too large".into());}
@@ -106,6 +107,7 @@ fn parse(data:&str)->Result<Settings,String>{
             (2,"repeat_delay_ms")=>11,(2,"repeat_interval_ms")=>12,
             (4,name)=>13+KEY_FIELDS.iter().position(|&k|k==name).ok_or_else(||err("unknown key binding"))?,
             (8,"nearby_vehicle_lock")=>20,(8,"nearby_vehicle_radius_m")=>21,(1,"buffs")=>22,
+            (8,"nearby_vehicle_entry")=>23,
             _=>return Err(err("unknown setting")),
         };
         let bit=1u32<<slot;
@@ -134,6 +136,7 @@ fn parse(data:&str)->Result<Settings,String>{
             21=>settings.nearby_vehicle_radius_m=value.parse::<u8>().ok().filter(|v|(2..=12).contains(v))
                 .ok_or_else(||err("nearby_vehicle_radius_m must be 2..12"))?,
             22=>settings.buffs=boolean()?,
+            23=>settings.nearby_vehicle_entry=boolean()?,
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -257,6 +260,17 @@ mod tests{
         assert!(mixed.vehicle_spawn&&!mixed.forward_teleport&&mixed.any());
         assert!(parse("[features]\nvehicle_spawn=true\n[experiments]\nvehicle_spawn=false").is_err());
         assert!(parse("[features]\nfocus=true").is_err());
+    }
+    #[test] fn nearby_entry_is_independent_of_lock_and_experiments(){
+        let defaults=Settings::default();
+        assert!(defaults.nearby_vehicle_entry);
+        assert!(Settings::experiments_off().nearby_vehicle_entry);
+        let lock_off=parse("[features]\nnearby_vehicle_lock=false").unwrap();
+        assert!(!lock_off.nearby_vehicle_lock&&lock_off.nearby_vehicle_entry);
+        let entry_off=parse("[features]\nnearby_vehicle_entry=false").unwrap();
+        assert!(!entry_off.nearby_vehicle_entry&&entry_off.nearby_vehicle_lock);
+        assert!(parse("[features]\nnearby_vehicle_entry=maybe").is_err());
+        assert!(!fail("invalid").settings.nearby_vehicle_entry);
     }
     #[test] fn nearby_lock_and_buffs_settings_are_independent(){
         let defaults=Settings::default();
