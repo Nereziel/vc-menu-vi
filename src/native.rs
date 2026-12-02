@@ -215,6 +215,7 @@ fn install()->Result<(),&'static str> {
     }
     // Optional internal reward workers must not prevent ordinary native initialization.
     crate::cash::prepare(&Session {runtime:&runtime});
+    crate::acquisition::prepare(&Session {runtime:&runtime});
     status(format!("Resolved {} unique handlers; {} ambiguous hashes excluded.",runtime.handlers.len(),resolved.ambiguous));
     RUNTIME.set(runtime).map_err(|_|"Native runtime already installed.")?;
     let target=address as *mut c_void;
@@ -291,20 +292,20 @@ impl Session<'_> {
         while lo<hi {
             let mid=lo+(hi-lo)/2;
             let at=image.base+image.pdata as usize+mid*12;
-            let [start,end,_]=read::<[u32;3]>(at).ok_or("Cash unwind record unreadable.")?;
-            if end<=start || end>IMAGE_SIZE { return Err("Malformed cash unwind record."); }
+            let [start,end,_]=read::<[u32;3]>(at).ok_or("Internal unwind record unreadable.")?;
+            if end<=start || end>IMAGE_SIZE { return Err("Malformed internal unwind record."); }
             if start==rva {
-                if start<image.text || end>image.text+image.text_size { return Err("Invalid cash function extent."); }
+                if start<image.text || end>image.text+image.text_size { return Err("Invalid internal function extent."); }
                 entry=true;break;
             }
             if start<rva {
-                if rva<end { return Err("Cash worker points inside another function."); }
+                if rva<end { return Err("Internal worker points inside another function."); }
                 lo=mid+1;
             } else { hi=mid; }
         }
-        if !entry && !allow_leaf { return Err("Cash reward worker has no matching unwind entry."); }
-        let fingerprint=read::<[u8;16]>(address).ok_or("Cash worker fingerprint unreadable.")?;
-        if fingerprint==[0;16] || fingerprint==[0xCC;16] {return Err("Cash worker entry invalid.");}
+        if !entry && !allow_leaf { return Err("Internal submit worker has no matching unwind entry."); }
+        let fingerprint=read::<[u8;16]>(address).ok_or("Internal worker fingerprint unreadable.")?;
+        if fingerprint==[0;16] || fingerprint==[0xCC;16] {return Err("Internal worker entry invalid.");}
         Ok(InternalCode{address,fingerprint})
     }
     pub(crate) fn internal_current(&self,code:InternalCode)->bool{
@@ -379,7 +380,10 @@ impl Session<'_> {
 
 pub(crate) fn submit(action:Action) {
     if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
-    if crate::cash::busy() || crate::experiments::busy() { return; } // preserve in-flight status
+    if crate::cash::busy() || crate::experiments::busy() || crate::acquisition::busy() { return; } // preserve in-flight status
+    if matches!(action,Action::TestAcquireWeapon(_)) && !crate::acquisition::can_acquire(){
+        status(crate::acquisition::state_label());return;
+    }
     if matches!(action,Action::InspectCash|Action::GrantCash(_)) && !crate::cash::available() {
         status(crate::cash::unavailable_reason());return;
     }
@@ -450,6 +454,8 @@ extern "system" fn update_detour(collection:*mut c_void) {
     if let Some(r)=request {
         let outcome=if crate::experiments::busy() {
             Err("Fitness test readback pending.")
+        } else if crate::acquisition::busy() {
+            Err("Inventory transaction readback pending.")
         } else if crate::cash::busy() {
             Err("Cash reward pending; no additional action issued.")
         } else if r.action==Action::CancelTeleport {
@@ -467,10 +473,11 @@ extern "system" fn update_detour(collection:*mut c_void) {
     }
     if let Some(message)=crate::teleport::tick(&session) { status(message); }
     if let Some(message)=crate::cash::tick(&session) { status(message); }
+    if let Some(message)=crate::acquisition::tick(&session) { status(message); }
     if let Some(message)=crate::experiments::tick(&session) { status(message); }
     // Do not maintain resources during queued actions, streaming jobs, cash
     // transactions, or Fitness diagnostics. No competing native writes.
     let pending=PENDING.try_lock().map_or(true,|p|p.is_some());
-    let foreground=had_request || pending || crate::teleport::busy() || crate::cash::busy() || crate::experiments::busy();
+    let foreground=had_request || pending || crate::teleport::busy() || crate::cash::busy() || crate::experiments::busy() || crate::acquisition::busy();
     if let Some(message)=crate::assist::tick(&session,foreground){status(message);}
 }

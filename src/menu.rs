@@ -1,5 +1,5 @@
 //! Compact, categorized, in-process Win32 UI. Insert opens and closes it.
-use crate::{assist,cash,equipment,experiments,native,stats,teleport,trainer::{self,Action}};
+use crate::{acquisition,assist,cash,equipment,experiments,native,stats,teleport,trainer::{self,Action}};
 use std::sync::Mutex;
 use std::time::{Duration,Instant};
 use windows_sys::Win32::{
@@ -17,18 +17,18 @@ const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,Assists,Statistics,Fitness,Cash,Vehicle,VehicleProtection,Teleport,Locations,Coordinates,Equipment,FirearmCatalog,World,Experiments,FitnessTest,FocusTest }
+enum Page { Home,Player,Assists,Statistics,Fitness,Cash,Vehicle,VehicleProtection,Teleport,Locations,Coordinates,Equipment,FirearmCatalog,World,Experiments,FitnessTest,FocusTest,WeaponTest }
 impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",
-            Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",Self::FocusTest=>"Special ability test",
+            Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",Self::FocusTest=>"Special ability test",Self::WeaponTest=>"Weapon acquisition test",
             Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleProtection=>"Vehicle protection",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::FirearmCatalog=>"Owned firearms",Self::World=>"World"}
     }
 }
 #[derive(Clone,Copy)]
 enum Item { Page(Page),Action(Action),Rank(u8),Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,
     Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,
-    FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,MaxSelectedAmmo,
+    FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,MaxSelectedAmmo,AcquireWeapon,InventoryState,
     TraceToggle,TraceState,TraceLast,Replay,SampleBefore,SampleAfter,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
@@ -41,8 +41,10 @@ const ASSISTS:&[Item]=&[Item::Action(Action::EnableSurvivalAssists),Item::Action
 const STATS:&[Item]=&[Item::Action(Action::InspectStats),Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
     Item::Action(Action::BoostCapacities(false)),Item::Action(Action::BoostCapacities(true)),Item::Page(Page::Cash),Item::Back];
 const EXPERIMENTS:&[Item]=&[Item::Page(Page::FitnessTest),Item::Page(Page::Fitness),Item::Page(Page::FocusTest),
-    Item::Action(Action::Forward),Item::Action(Action::TestInfiniteClip(true)),
+    Item::Page(Page::WeaponTest),Item::Action(Action::Forward),Item::Action(Action::TestInfiniteClip(true)),
     Item::Action(Action::TestInfiniteClip(false)),Item::ExportLog,Item::Back];
+const WEAPON_TEST:&[Item]=&[Item::InventoryState,Item::Action(Action::InspectWeapons),Item::FirearmCategory,Item::FirearmChoice,Item::FirearmInfo,
+    Item::AcquireWeapon,Item::ExportLog,Item::Back];
 const FOCUS_TEST:&[Item]=&[Item::Action(Action::InspectFocus),Item::FocusInfo(0),Item::FocusInfo(1),Item::Action(Action::Focus),Item::ExportLog,Item::Back];
 const FITNESS_TEST:&[Item]=&[Item::TraceToggle,Item::TraceState,Item::TraceLast,Item::Replay,
     Item::SampleBefore,Item::SampleAfter,Item::Action(Action::InspectFitness),Item::ExportLog,Item::Back];
@@ -68,16 +70,17 @@ const FIREARM_CATALOG:&[Item]=&[Item::Action(Action::InspectWeapons),Item::Firea
 const WORLD:&[Item]=&[Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Back];
 fn items(p:Page)->&'static [Item] {
     match p { Page::Home=>HOME,Page::Player=>PLAYER,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,Page::VehicleProtection=>VEHICLE_PROTECTION,
-        Page::Experiments=>EXPERIMENTS,Page::FitnessTest=>FITNESS_TEST,Page::FocusTest=>FOCUS_TEST,
+        Page::Experiments=>EXPERIMENTS,Page::FitnessTest=>FITNESS_TEST,Page::FocusTest=>FOCUS_TEST,Page::WeaponTest=>WEAPON_TEST,
         Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::FirearmCatalog=>FIREARM_CATALOG,Page::World=>WORLD }
 }
-struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,replay_arm:Option<(u64,Instant)>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize }
-static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],fitness_draft:[None;3],player:None,replay_arm:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0});
+struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,replay_arm:Option<(u64,Instant)>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,acquire_arm:Option<(u8,Instant)> }
+static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],fitness_draft:[None;3],player:None,replay_arm:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,acquire_arm:None});
 impl Nav {
     fn sync(&mut self) {
         let p=native::player_snapshot();
-        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.coord_draft=None; self.slot=0; }
+        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.acquire_arm=None; self.coord_draft=None; self.slot=0; }
         if self.replay_arm.is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(5)){self.replay_arm=None;}
+        if self.acquire_arm.is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(5)){self.acquire_arm=None;}
         let levels=self.fitness().map_or([None;3],|v|v.levels);
         for (i,draft) in self.fitness_draft.iter_mut().enumerate() {
             if draft.is_some_and(|(_,expected)|levels[i]!=Some(expected)){*draft=None;}
@@ -100,12 +103,12 @@ impl Nav {
     fn selected_weapon(&self)->Option<u8>{equipment::catalog_index(self.weapon_category,self.weapon_ordinal)}
     fn xy(&self)->Option<[i32;2]> {self.coord_draft.or_else(||teleport::sampled_xy(self.player?))}
     fn move_by(&mut self,d:i32) {
-        self.replay_arm=None;
+        self.replay_arm=None;self.acquire_arm=None;
         let n=items(self.page).len();
         self.selected=if d<0 {(self.selected+n-1)%n} else {(self.selected+1)%n};
     }
     fn adjust(&mut self,d:i32) {
-        self.sync();
+        self.sync();self.acquire_arm=None;
         match items(self.page)[self.selected] {
             Item::Rank(i)=>{
                 if let Some((current,_))=self.rank(i) {
@@ -113,7 +116,7 @@ impl Nav {
                 }
             },
             Item::Level(i)=>{
-                if native::has_all(stats::FITNESS_WRITE) && !teleport::busy() && !cash::busy() && !experiments::busy() {
+                if native::has_all(stats::FITNESS_WRITE) && !teleport::busy() && !cash::busy() && !experiments::busy() && !acquisition::busy() {
                     if let Some((current,expected))=self.level(i) {
                         let value=(i32::from(current)+d).clamp(0,i32::from(stats::LEVEL_MAX[i as usize])) as u8;
                         self.fitness_draft[i as usize]=Some((value,expected));
@@ -125,7 +128,7 @@ impl Nav {
             Item::Slot=>self.slot=(i32::from(self.slot)+d).rem_euclid(i32::from(teleport::SLOT_COUNT)) as u8,
             Item::CoordStep=>self.coord_step=(self.coord_step as i32+d).rem_euclid(teleport::STEPS.len() as i32) as usize,
             Item::CoordAxis(i)=>{
-                if !teleport::busy() && !cash::busy() && !experiments::busy(){
+                if !teleport::busy() && !cash::busy() && !experiments::busy() && !acquisition::busy(){
                     if let Some(mut xy)=self.xy(){
                         let i=usize::from(i);
                         xy[i]=(xy[i]+d*teleport::STEPS[self.coord_step]).clamp(-teleport::XY_LIMIT,teleport::XY_LIMIT);
@@ -137,12 +140,13 @@ impl Nav {
         }
     }
     fn back(&mut self) {
-        self.page=match self.page {Page::Assists=>Page::Player,Page::Cash=>Page::Statistics,Page::VehicleProtection=>Page::Vehicle,Page::Locations|Page::Coordinates=>Page::Teleport,Page::Fitness|Page::FitnessTest|Page::FocusTest=>Page::Experiments,Page::FirearmCatalog=>Page::Equipment,_=>Page::Home};
-        self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.coord_draft=None;
+        self.page=match self.page {Page::Assists=>Page::Player,Page::Cash=>Page::Statistics,Page::VehicleProtection=>Page::Vehicle,Page::Locations|Page::Coordinates=>Page::Teleport,Page::Fitness|Page::FitnessTest|Page::FocusTest|Page::WeaponTest=>Page::Experiments,Page::FirearmCatalog=>Page::Equipment,_=>Page::Home};
+        self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.acquire_arm=None; self.coord_draft=None;
     }
     fn activate(&mut self) {
         self.sync();
         if !matches!(items(self.page)[self.selected],Item::Replay){self.replay_arm=None;}
+        if !matches!(items(self.page)[self.selected],Item::AcquireWeapon){self.acquire_arm=None;}
         match items(self.page)[self.selected] {
             Item::Page(p)=>{ self.page=p; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
                 if p==Page::Fitness && self.fitness().is_none() {native::submit(Action::InspectFitness);}
@@ -157,7 +161,7 @@ impl Nav {
             },
             Item::Rank(i)=>{
                 if let Some((value,expected))=self.rank(i) {
-                    if self.draft[i as usize].is_some() && !experiments::busy() {
+                    if self.draft[i as usize].is_some() && !experiments::busy() && !acquisition::busy() {
                         native::submit(Action::SetRank(i,value,expected));
                         self.draft[i as usize]=None;
                     }
@@ -194,6 +198,20 @@ impl Nav {
                     native::submit(action);
                 }
             },
+            Item::AcquireWeapon=>{
+                if self.row(Item::AcquireWeapon).1 {
+                    if let Some(i)=self.selected_weapon(){
+                        if self.acquire_arm.is_some_and(|(armed,at)|armed==i && at.elapsed()<=Duration::from_secs(5)){
+                            self.acquire_arm=None;
+                            native::submit(Action::TestAcquireWeapon(i));
+                        }else{
+                            self.acquire_arm=Some((i,Instant::now()));
+                            native::status(format!("Acquire {}? Enter again within 5s. Risk of crash/save changes.",equipment::weapon_name(i)));
+                        }
+                    }
+                }else{self.acquire_arm=None;}
+            },
+            Item::InventoryState=>{},
             Item::MaxSelectedAmmo=>{if let Some(i)=self.selected_weapon(){if self.row(Item::MaxSelectedAmmo).1{native::submit(Action::MaxSelectedAmmo(i));}}},
             Item::Slot|Item::SlotInfo|Item::StorageInfo|Item::CoordStep|Item::CoordAxis(_)|Item::PositionInfo|
             Item::FocusInfo(_)|Item::FirearmCategory|Item::FirearmChoice|Item::FirearmInfo=>{},
@@ -231,11 +249,12 @@ impl Nav {
                 let available=native::has_all(a.required()) && if a==Action::CancelTeleport {
                     teleport::busy()
                 } else {
-                    self.player.is_some() && !teleport::busy() && !cash::busy() && !experiments::busy()
+                    self.player.is_some() && !teleport::busy() && !cash::busy() && !experiments::busy() && !acquisition::busy()
                         && (a!=Action::PreviousPosition || self.player.is_some_and(teleport::has_previous))
                         && match a {Action::InspectCash=>cash::available(),Action::GrantCash(_)=>cash::can_grant(),
                             Action::ToggleAssist(mode)=>assist::enabled(self.player,mode)||!experiments::capturing(),
                             Action::EnableSurvivalAssists=>!experiments::capturing(),
+                            Action::TestAcquireWeapon(_)=>acquisition::can_acquire(),
                             Action::StopAssists=>assist::any(),_=>true}
                 };
                 let label=match a {
@@ -250,7 +269,7 @@ impl Nav {
                     else { format!("{}/{}",pair[0],pair[1]) }
                 });
                 (format!("{}: {}",stats::NAMES[i as usize],value),
-                    native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy() && !cash::busy() && !experiments::busy())
+                    native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy() && !cash::busy() && !experiments::busy() && !acquisition::busy())
             },
             Item::Slot=>(format!("Location slot: {} / {}  < >",self.slot+1,teleport::SLOT_COUNT),true),
             Item::SlotInfo=>(teleport::saved_label(self.player,self.slot),false),
@@ -259,6 +278,11 @@ impl Nav {
             Item::FirearmCategory=>(format!("Category: {}  < >",equipment::CATEGORIES[usize::from(self.weapon_category)]),true),
             Item::FirearmChoice=>(format!("{} / {}: {}  < >",self.weapon_ordinal+1,equipment::category_len(self.weapon_category),self.selected_weapon().map_or("None",equipment::weapon_name)),true),
             Item::FirearmInfo=>(self.selected_weapon().map_or("No firearm selected".into(),|i|equipment::state_label(self.player,i)),false),
+            Item::InventoryState=>(acquisition::state_label().into(),false),
+            Item::AcquireWeapon=>{
+                let armed=self.selected_weapon().is_some_and(|i|self.acquire_arm.is_some_and(|(j,at)|j==i&&at.elapsed()<=Duration::from_secs(5)));
+                (if armed{"CONFIRM acquire selected firearm".into()}else{"Acquire selected firearm (test)".into()},self.selected_weapon().is_some_and(|i|self.row(Item::Action(Action::TestAcquireWeapon(i))).1))
+            },
             Item::MaxSelectedAmmo=>("Max selected firearm reserve".into(),self.selected_weapon().is_some_and(|i|self.row(Item::Action(Action::MaxSelectedAmmo(i))).1)),
             Item::SaveSlot|Item::LoadSlot|Item::ClearSlot=>{
                 let (action,label)=match item {
@@ -271,7 +295,7 @@ impl Nav {
             Item::PositionInfo=>(teleport::sample_label(self.player),false),
             Item::CoordStep=>(format!("Coordinate step: {} m  < >",teleport::STEPS[self.coord_step]),true),
             Item::CoordAxis(i)=>(format!("{}: {}  < >",if i==0{"X"}else{"Y"},self.xy().map_or("refresh first".into(),|xy|xy[usize::from(i)].to_string())),
-                self.xy().is_some() && !teleport::busy() && !cash::busy() && !experiments::busy()),
+                self.xy().is_some() && !teleport::busy() && !cash::busy() && !experiments::busy() && !acquisition::busy()),
             Item::GoCoordinates=>("Teleport to X/Y (find ground)".into(),self.xy().is_some_and(|[x,y]|self.row(Item::Action(Action::Coordinates(x,y))).1)),
             Item::CashBalance=>(cash::balance_label(self.player),false),
             Item::CashState=>(cash::transaction_label(self.player),false),
@@ -282,13 +306,13 @@ impl Nav {
                     else {format!("{} / {max}",expected+1)}
                 });
                 (format!("{}: {label}",stats::LEVEL_NAMES[i as usize]),
-                    native::has_all(stats::FITNESS_WRITE) && self.level(i).is_some() && !teleport::busy() && !cash::busy() && !experiments::busy())
+                    native::has_all(stats::FITNESS_WRITE) && self.level(i).is_some() && !teleport::busy() && !cash::busy() && !experiments::busy() && !acquisition::busy())
             },
             Item::MaxFitness=>("Max all Fitness levels".into(),
-                native::has_all(stats::FITNESS_WRITE) && self.all_levels().is_some() && !teleport::busy() && !cash::busy() && !experiments::busy()),
+                native::has_all(stats::FITNESS_WRITE) && self.all_levels().is_some() && !teleport::busy() && !cash::busy() && !experiments::busy() && !acquisition::busy()),
             Item::TraceToggle=>(if experiments::capturing(){"Stop native capture"}else{"Start native capture"}.into(),
                 experiments::capturing() || (native::has_all(experiments::TRACE_REQUIRED) && self.player.is_some()
-                    && !teleport::busy() && !cash::busy() && !experiments::busy())),
+                    && !teleport::busy() && !cash::busy() && !experiments::busy() && !acquisition::busy())),
             Item::TraceState=>(experiments::trace_label(),false),
             Item::TraceLast=>(experiments::last_label(),false),
             Item::Replay=>{
@@ -297,7 +321,7 @@ impl Nav {
                     if self.replay_arm.is_some_and(|(armed,_)|armed==*id){format!("CONFIRM {label}")}
                     else{format!("Test {label}")}
                 });
-                (label,choice.is_some() && native::has_all(stats::FITNESS_READ) && !teleport::busy() && !cash::busy() && !experiments::busy())
+                (label,choice.is_some() && native::has_all(stats::FITNESS_READ) && !teleport::busy() && !cash::busy() && !experiments::busy() && !acquisition::busy())
             },
             Item::SampleBefore=>(experiments::result_label(true,self.player),false),
             Item::SampleAfter=>(experiments::result_label(false,self.player),false),
@@ -419,7 +443,7 @@ pub(crate) fn run(module:usize) {
         if foreground.is_some() {
             if edges[0] {
                 open=!open;
-                NAV.lock().unwrap_or_else(|e|e.into_inner()).replay_arm=None;
+                {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.replay_arm=None;n.acquire_arm=None;}
                 if open { native::request_init(); }
             }
             if open {
@@ -446,7 +470,7 @@ pub(crate) fn run(module:usize) {
                 refresh=std::time::Instant::now();
             }
         } else if shown {
-            NAV.lock().unwrap_or_else(|e|e.into_inner()).replay_arm=None;
+            {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.replay_arm=None;n.acquire_arm=None;}
             unsafe { ShowWindow(hwnd,SW_HIDE); } shown=false;
         }
         if let Some(file)=location_file.as_mut(){file.flush();}

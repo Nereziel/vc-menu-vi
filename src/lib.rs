@@ -13,6 +13,8 @@ mod assist;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod equipment;
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod acquisition;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod stats;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod experiments;

@@ -146,6 +146,8 @@ pub(crate) fn category_len(category:u8)->usize{GUNS.iter().filter(|w|w.category=
 pub(crate) fn catalog_index(category:u8,ordinal:usize)->Option<u8>{
     GUNS.iter().enumerate().filter(|(_,w)|w.category==category).nth(ordinal).map(|(i,_)|i as u8)
 }
+pub(crate) fn weapon_hash(index:u8)->Option<u32>{GUNS.get(usize::from(index)).map(|w|w.hash)}
+pub(crate) fn invalidate(){*VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;}
 pub(crate) fn weapon_name(index:u8)->&'static str{GUNS.get(usize::from(index)).map_or("Unknown",|w|w.name)}
 pub(crate) fn inspect(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
     s.preflight(INSPECT_REQUIRED)?;

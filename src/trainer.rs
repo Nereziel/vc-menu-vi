@@ -1,5 +1,5 @@
 //! Deliberately small, native-first set of Story Mode actions.
-use crate::{assist,cash,equipment,experiments,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
+use crate::{acquisition,assist,cash,equipment,experiments,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
 const HEALTH_MAX:u64=0x17CDB10CB8FF5BE9;
@@ -52,7 +52,7 @@ const CLOCK_SET:u64=0x04D21127C5AD3A60;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
     Health,Stamina,Vitals,Focus,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
-    InspectWeapons,MaxSelectedAmmo(u8),
+    InspectWeapons,MaxSelectedAmmo(u8),TestAcquireWeapon(u8),
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
     VehicleLock(bool),ToggleTyreProtection,
     InspectStats,SetRank(u8,u8,[u8;2]),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
@@ -64,7 +64,7 @@ pub(crate) enum Action {
 impl Action {
     pub(crate) fn experimental(self)->bool{
         matches!(self,Self::Focus|Self::InspectFocus|Self::Forward|Self::InspectFitness|Self::SetFitness(..)|Self::MaxFitness(..)
-            |Self::StartFitnessTrace|Self::ReplayFitness(_)|Self::TestInfiniteClip(_))
+            |Self::StartFitnessTrace|Self::ReplayFitness(_)|Self::TestInfiniteClip(_)|Self::TestAcquireWeapon(_))
     }
     pub(crate) fn label(self)->&'static str {
         match self {
@@ -85,6 +85,7 @@ impl Action {
             Self::InspectFocus=>"Read special ability state",
             Self::InspectWeapons=>"Refresh owned firearm catalog",
             Self::MaxSelectedAmmo(_)=>"Max selected firearm reserve",
+            Self::TestAcquireWeapon(_)=>"Acquire selected firearm (test)",
             Self::ClearWanted=>"Clear wanted level",
             Self::RefillAmmo=>"Refill current ammo",
             Self::MaxOwnedAmmo=>"Max owned firearm reserves",
@@ -133,6 +134,7 @@ impl Action {
             Self::InspectFocus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET],
             Self::InspectWeapons=>equipment::INSPECT_REQUIRED,
             Self::MaxSelectedAmmo(_)=>equipment::REQUIRED,
+            Self::TestAcquireWeapon(_)=>acquisition::REQUIRED,
             Self::ClearWanted=>&[WANTED_GET,WANTED_CLEAR],
             Self::RefillAllVitals=>&[HEALTH_GET,HEALTH_MAX,HEALTH_SET,STAMINA_GET,STAMINA_MAX,STAMINA_SET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::BoostCapacities(_)=>stats::WRITE,
@@ -404,6 +406,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::MaxOwnedAmmo=>equipment::max_owned(s,p),
         Action::InspectWeapons=>equipment::inspect(s,p),
         Action::MaxSelectedAmmo(i)=>equipment::max_selected(s,p,i),
+        Action::TestAcquireWeapon(i)=>acquisition::acquire(s,p,i),
         Action::RepairVehicle=>{
             let v=vehicle(s,p)?;
             repair_vehicle(s,p,v,true)?;

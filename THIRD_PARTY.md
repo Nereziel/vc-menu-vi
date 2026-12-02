@@ -25,3 +25,5 @@ Fitness range and duplicate-record behavior reference: [NotHGM/save-garage](http
 
 - [oakboat/gta6master weapon catalog](https://github.com/oakboat/gta6master/blob/fe12580e0ed285da5dd3802a731852c97c49ee38/src/weapon_catalog.inc) (MIT): conventional firearm keys and names, derived from the upstream candidate list. Existing license notice is retained.
 - [modpapi/scripthook-vi Scarlett NativeDB](https://github.com/modpapi/scripthook-vi/blob/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6/nativedb/db/1794606036/natives.json) and its validation trainer: factual native signatures, vehicle health scale, lock states and ammo setter call convention; no trainer source copied.
+
+- [oakboat/gta6master Scarlett weapon acquisition analysis](https://github.com/oakboat/gta6master/blob/fe12580e0ed285da5dd3802a731852c97c49ee38/analysis/weapon-acquisition-scarlett.md) and [implementation](https://github.com/oakboat/gta6master/blob/fe12580e0ed285da5dd3802a731852c97c49ee38/src/game_features.cpp) (MIT): exact-build inventory worker call and 0x90-byte request layout, adapted into the opt-in Rust acquisition test. Existing gta6master MIT notice is retained.
