@@ -1,5 +1,5 @@
 //! Deliberately small, native-first set of Story Mode actions.
-use crate::{assist,cash,experiments,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
+use crate::{assist,cash,equipment,experiments,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
 const HEALTH_MAX:u64=0x17CDB10CB8FF5BE9;
@@ -17,6 +17,17 @@ const WANTED_GET:u64=0xF6740262543ACD06;
 const WANTED_CLEAR:u64=0x6D738559B1B46693;
 const VEHICLE_GET:u64=0xE5D157829F6B52FE;
 const VEHICLE_REPAIR:u64=0x562E51A9867EED7D;
+const ENGINE_HEALTH:u64=0xBC4DDF7E6F240053;
+const BODY_HEALTH:u64=0x81CC3E91BDEEC47A;
+const TANK_HEALTH:u64=0x92AF6741E1A564CA;
+const ENGINE_HEALTH_SET:u64=0x74B9AB107423A466;
+const BODY_HEALTH_SET:u64=0x0D73985FAA33551B;
+const TANK_HEALTH_SET:u64=0x1C4136B3954D6E71;
+const LOCK_GET:u64=0xB0DB962C379802EB;
+const LOCK_SET:u64=0xF8A2AA2669087595;
+const TYRES_BURST_GET:u64=0x04A118052839F2CC;
+const TYRES_BURST_SET:u64=0xCAEF901A142F5B16;
+const REPAIR_REQUIRED:&[u64]=&[VEHICLE_GET,VEHICLE_REPAIR,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,ENGINE_HEALTH_SET,BODY_HEALTH_SET,TANK_HEALTH_SET];
 const VEHICLE_DIRT:u64=0x116EA2F58A73CB9F;
 const VEHICLE_ENGINE:u64=0x3465D18749B305EB;
 const VEHICLE_FUEL:u64=0x27AF2B2CB362AC7B;
@@ -39,8 +50,9 @@ const CLOCK_SET:u64=0x04D21127C5AD3A60;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
-    Health,Stamina,Vitals,Focus,ClearWanted,RefillAmmo,
+    Health,Stamina,Vitals,Focus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
+    VehicleLock(bool),ToggleTyreProtection,
     InspectStats,SetRank(u8,u8,[u8;2]),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,Noon,Midnight,
@@ -70,6 +82,10 @@ impl Action {
             Self::Focus=>"Refill focus (experimental)",
             Self::ClearWanted=>"Clear wanted level",
             Self::RefillAmmo=>"Refill current ammo",
+            Self::MaxOwnedAmmo=>"Max owned firearm reserves",
+            Self::VehicleLock(false)=>"Unlock current vehicle",
+            Self::VehicleLock(true)=>"Lock current vehicle",
+            Self::ToggleTyreProtection=>"Toggle tyre protection",
             Self::RepairVehicle=>"Repair current vehicle",
             Self::CleanVehicle=>"Clean current vehicle",
             Self::StartEngine=>"Start engine",
@@ -116,10 +132,14 @@ impl Action {
             Self::EnableSurvivalAssists=>Self::RefillAllVitals.required(),
             Self::StopAssists=>&[],
             Self::UprightVehicle=>&[VEHICLE_GET,ROTATION_GET,ROTATION_SET,UPRIGHT,SPEED,IN_AIR,MODEL_GET,MODEL_BOAT,MODEL_TRAIN],
-            Self::ServiceVehicle=>&[VEHICLE_GET,VEHICLE_REPAIR,VEHICLE_DIRT,VEHICLE_FUEL],
+            Self::ServiceVehicle=>&[VEHICLE_GET,VEHICLE_REPAIR,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,
+                ENGINE_HEALTH_SET,BODY_HEALTH_SET,TANK_HEALTH_SET,VEHICLE_DIRT,VEHICLE_FUEL],
             Self::TestInfiniteClip(_)=>&[HEALTH_GET,INFINITE_CLIP],
             Self::RefillAmmo=>assist::Mode::Ammo.required(),
-            Self::RepairVehicle=>&[VEHICLE_GET,VEHICLE_REPAIR],
+            Self::RepairVehicle=>REPAIR_REQUIRED,
+            Self::MaxOwnedAmmo=>equipment::REQUIRED,
+            Self::VehicleLock(_)=>&[VEHICLE_GET,LOCK_GET,LOCK_SET],
+            Self::ToggleTyreProtection=>&[VEHICLE_GET,TYRES_BURST_GET,TYRES_BURST_SET],
             Self::CleanVehicle=>&[VEHICLE_GET,VEHICLE_DIRT],
             Self::StartEngine=>&[VEHICLE_GET,VEHICLE_ENGINE],
             Self::RefillFuel=>&[VEHICLE_GET,VEHICLE_FUEL],
@@ -145,9 +165,44 @@ impl Action {
     }
 }
 
-fn vehicle(s:&Session<'_>,p:Player)->Result<Guid,&'static str> {
+pub(crate) fn vehicle(s:&Session<'_>,p:Player)->Result<Guid,&'static str> {
     let [lo,hi]=p.ped.0;
     s.guid(VEHICLE_GET,&[lo,hi,0]).map_err(|_|"Enter a current vehicle first.")
+}
+fn check_vehicle(s:&Session<'_>,p:Player,v:Guid)->Result<(),&'static str>{
+    s.check_player(p)?;
+    if vehicle(s,p)?!=v{return Err("Current vehicle changed.");}
+    Ok(())
+}
+const HEALTH_PAIRS:[(u64,u64);3]=[(ENGINE_HEALTH,ENGINE_HEALTH_SET),(BODY_HEALTH,BODY_HEALTH_SET),(TANK_HEALTH,TANK_HEALTH_SET)];
+fn normalized_vehicle_health(v:f32)->bool{(0.0..=1.01).contains(&v)}
+fn vehicle_health(s:&Session<'_>,v:Guid,get:u64)->Result<f32,&'static str>{
+    let health=s.float(get,&v.0)?;
+    if normalized_vehicle_health(health){Ok(health)}else{Err("Unsupported vehicle health scale.")}
+}
+// Scarlett health is a normalized fraction, not GTA V's 0..1000 scale.
+// Auto mode repairs only when damage is actually observed. Manual repair also
+// invokes SET_VEHICLE_FIXED for cosmetic/wheel damage not reflected in health.
+pub(crate) fn repair_vehicle(s:&Session<'_>,p:Player,v:Guid,force:bool)->Result<(),&'static str>{
+    s.preflight(REPAIR_REQUIRED)?;
+    check_vehicle(s,p,v)?;
+    let mut damaged=false;
+    for (get,_) in HEALTH_PAIRS{damaged|=vehicle_health(s,v,get)?<0.99;}
+    if !damaged && !force{return Ok(());}
+    check_vehicle(s,p,v)?;
+    let [a,b]=v.0;
+    s.call(VEHICLE_REPAIR,&[a,b],0)?;
+    for (get,set) in HEALTH_PAIRS{
+        check_vehicle(s,p,v)?;
+        if vehicle_health(s,v,get)?<0.99{
+            s.call(set,&[a,b,u64::from(1.0f32.to_bits())],0)?;
+        }
+    }
+    check_vehicle(s,p,v)?;
+    for (get,_) in HEALTH_PAIRS{
+        if vehicle_health(s,v,get)?<0.99{return Err("Vehicle repair readback incomplete; earlier changes may have applied.");}
+    }
+    Ok(())
 }
 // NativeDB identifies these as six per-ped vital records, not an armor item.
 // The game's own restore script reads each max and writes it through the setter.
@@ -252,17 +307,15 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             // Pin one vehicle for the complete service, even if a script changes the active vehicle.
             let v=vehicle(s,p)?;
             let [a,b]=v.0;
-            s.check_player(p)?;
-            if vehicle(s,p)?!=v{return Err("Current vehicle changed.");}
-            s.call(VEHICLE_REPAIR,&[a,b],0)?;
-            s.check_player(p).map_err(|_|"Repair requested; player changed.")?;
+            repair_vehicle(s,p,v,true)?;
+            s.check_player(p).map_err(|_|"Repair completed; player changed.")?;
             if vehicle(s,p)!=Ok(v){return Err("Repair requested; vehicle changed.");}
             s.call(VEHICLE_DIRT,&[a,b,0],0).map_err(|_|"Repair requested; cleaning failed.")?;
             s.check_player(p).map_err(|_|"Repair/clean requested; player changed.")?;
             if vehicle(s,p)!=Ok(v){return Err("Repair/clean requested; vehicle changed.");}
             s.call(VEHICLE_FUEL,&[a,b,u64::from(1.0f32.to_bits())],0)
                 .map_err(|_|"Repair/clean requested; fuel refill failed.")?;
-            Ok("Repair, cleaning and fuel requests issued; verify in gameplay.")
+            Ok("Vehicle health verified; cleaning and fuel requested.")
         },
         Action::TestInfiniteClip(enable)=>{
             let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
@@ -305,13 +358,40 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             Ok("Wanted level 0 verified.")
         },
         Action::RefillAmmo=>assist::refill_ammo(s,p),
-        Action::RepairVehicle|Action::CleanVehicle|Action::StartEngine=>{
+        Action::MaxOwnedAmmo=>equipment::max_owned(s,p),
+        Action::RepairVehicle=>{
+            let v=vehicle(s,p)?;
+            repair_vehicle(s,p,v,true)?;
+            Ok("Engine, body and tank health verified at full.")
+        },
+        Action::VehicleLock(lock)=>{
+            let v=vehicle(s,p)?;
+            let wanted=if lock{2}else{1};
+            if s.scalar(LOCK_GET,&v.0)?!=wanted{
+                check_vehicle(s,p,v)?;
+                let [a,b]=v.0;
+                s.call(LOCK_SET,&[a,b,u64::from(wanted)],0)?;
+            }
+            check_vehicle(s,p,v)?;
+            if s.scalar(LOCK_GET,&v.0)?!=wanted{return Err("Door lock readback differs.");}
+            Ok(if lock{"Current vehicle locked (state 2)."}else{"Current vehicle unlocked (state 1)."})
+        },
+        Action::ToggleTyreProtection=>{
+            let v=vehicle(s,p)?;
+            let burst=s.flag(TYRES_BURST_GET,&v.0)?;
+            check_vehicle(s,p,v)?;
+            let [a,b]=v.0;
+            s.call(TYRES_BURST_SET,&[a,b,u64::from(!burst)],0)?;
+            check_vehicle(s,p,v)?;
+            if s.flag(TYRES_BURST_GET,&v.0)?==burst{return Err("Tyre protection readback unchanged.");}
+            Ok(if burst{"Tyre protection enabled (one-shot)."}else{"Tyre protection disabled."})
+        },
+        Action::CleanVehicle|Action::StartEngine=>{
             let v=vehicle(s,p)?;
             s.check_player(p)?;
             if vehicle(s,p)?!=v { return Err("Current vehicle changed."); }
             let [a,b]=v.0;
             match action {
-                Action::RepairVehicle=>{ s.call(VEHICLE_REPAIR,&[a,b],0)?; },
                 Action::CleanVehicle=>{ s.call(VEHICLE_DIRT,&[a,b,0],0)?; },
                 Action::StartEngine=>{ s.call(VEHICLE_ENGINE,&[a,b,1,1,0],0)?; },
                 _=>unreachable!(),
@@ -363,5 +443,17 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
                 Ok("Clock verified.")
             } else { Ok("Clock request issued; immediate readback differs.") }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test] fn scarlett_vehicle_health_is_normalized(){
+        assert!(normalized_vehicle_health(0.0));
+        assert!(normalized_vehicle_health(1.0));
+        assert!(!normalized_vehicle_health(1000.0));
+        assert!(!normalized_vehicle_health(-1.0));
+        assert!(!normalized_vehicle_health(f32::NAN));
     }
 }

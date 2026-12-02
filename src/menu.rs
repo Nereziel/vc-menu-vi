@@ -17,12 +17,12 @@ const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,Assists,Statistics,Fitness,Cash,Vehicle,Teleport,Locations,Coordinates,Equipment,World,Experiments,FitnessTest }
+enum Page { Home,Player,Assists,Statistics,Fitness,Cash,Vehicle,VehicleProtection,Teleport,Locations,Coordinates,Equipment,World,Experiments,FitnessTest }
 impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",
             Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",
-            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
+            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleProtection=>"Vehicle protection",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
     }
 }
 #[derive(Clone,Copy)]
@@ -51,17 +51,20 @@ const CASH:&[Item]=&[Item::CashBalance,Item::CashState,Item::Action(Action::Insp
     Item::Action(Action::GrantCash(cash::AMOUNTS[2])),Item::Action(Action::GrantCash(cash::AMOUNTS[3])),
     Item::Action(Action::GrantCash(cash::AMOUNTS[4])),Item::Back];
 const VEHICLE:&[Item]=&[Item::Action(Action::ServiceVehicle),Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
-    Item::Action(Action::StartEngine),Item::Action(Action::RefillFuel),Item::Action(Action::UprightVehicle),Item::Action(Action::ToggleVehicleInvincible),Item::Back];
+    Item::Action(Action::StartEngine),Item::Action(Action::RefillFuel),Item::Action(Action::UprightVehicle),
+    Item::Action(Action::ToggleAssist(assist::Mode::VehicleRepair)),Item::Page(Page::VehicleProtection),Item::Back];
+const VEHICLE_PROTECTION:&[Item]=&[Item::Action(Action::ToggleVehicleInvincible),Item::Action(Action::ToggleTyreProtection),
+    Item::Action(Action::VehicleLock(false)),Item::Action(Action::VehicleLock(true)),Item::Back];
 const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Page(Page::Locations),Item::Page(Page::Coordinates),
     Item::Action(Action::PreviousPosition),Item::Action(Action::CancelTeleport),Item::Back];
 const LOCATIONS:&[Item]=&[Item::Slot,Item::SlotInfo,Item::SaveSlot,Item::LoadSlot,Item::ClearSlot,Item::Back];
 const COORDINATES:&[Item]=&[Item::Action(Action::InspectPosition),Item::PositionInfo,Item::CoordStep,
     Item::CoordAxis(0),Item::CoordAxis(1),Item::GoCoordinates,Item::Action(Action::CancelTeleport),Item::Back];
-const EQUIPMENT:&[Item]=&[Item::Action(Action::RefillAmmo),
+const EQUIPMENT:&[Item]=&[Item::Action(Action::RefillAmmo),Item::Action(Action::MaxOwnedAmmo),
     Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Back];
 const WORLD:&[Item]=&[Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Back];
 fn items(p:Page)->&'static [Item] {
-    match p { Page::Home=>HOME,Page::Player=>PLAYER,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,
+    match p { Page::Home=>HOME,Page::Player=>PLAYER,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,Page::VehicleProtection=>VEHICLE_PROTECTION,
         Page::Experiments=>EXPERIMENTS,Page::FitnessTest=>FITNESS_TEST,
         Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::World=>WORLD }
 }
@@ -128,7 +131,7 @@ impl Nav {
         }
     }
     fn back(&mut self) {
-        self.page=match self.page {Page::Assists=>Page::Player,Page::Cash=>Page::Statistics,Page::Locations|Page::Coordinates=>Page::Teleport,Page::Fitness|Page::FitnessTest=>Page::Experiments,_=>Page::Home};
+        self.page=match self.page {Page::Assists=>Page::Player,Page::Cash=>Page::Statistics,Page::VehicleProtection=>Page::Vehicle,Page::Locations|Page::Coordinates=>Page::Teleport,Page::Fitness|Page::FitnessTest=>Page::Experiments,_=>Page::Home};
         self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.coord_draft=None;
     }
     fn activate(&mut self) {

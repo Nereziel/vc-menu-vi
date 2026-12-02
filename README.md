@@ -46,13 +46,17 @@ display, controller support and DPI scaling are not implemented.
   $100, $1,000, $10,000, $100,000 or $1,000,000 using the game-owned reward
   transaction worker (not a direct cash write).
 - Vehicle: service (repair, clean and refuel in one action), repair, clean,
-  start engine, refill fuel, upright stopped road vehicle, one-shot invincibility.
+  start engine, refill fuel, upright stopped road vehicle, auto repair pinned to
+  the current vehicle, protection submenu (invincibility, tyre protection, lock/unlock).
+  Repair reads and verifies engine, body and tank health on the Scarlett 0–1 scale.
 - Teleport: waypoint, four session-only saved positions per protagonist, return
   to the last teleport departure, and manual X/Y ground teleport
   for the active character (process lifetime), cancel. Collision streaming,
   bounded ground query, identity checks and post-move position readback.
 - Equipment / Weapons: readback-checked refill of the current weapon reserve and optional automatic reserve
-  ammo refill. Normal reload is deliberately omitted.
+  ammo refill. Max owned firearm reserves uses the reported maxima of owned
+  valid catalog firearms (50 conventional firearm candidates), deduplicated by ammo type.
+  Normal reload is deliberately omitted.
 - Optional World: 12:00 / 00:00.
 - Experiments / Diagnostics: native Fitness observation and one-shot test, saved Fitness editor,
   experimental Focus refill and 5 m forward teleport, optional diagnostic log export.
@@ -80,6 +84,7 @@ src/native.rs     exact-build detection, dynamic hash cache, native call frame,
                   MinHook script UpdateAll dispatcher, single bounded mailbox
 src/trainer.rs    small typed action set
 src/assist.rs     opt-in, bounded native resource maintenance
+src/equipment.rs  checked, deduplicated ammo refill for owned catalog firearms
 src/stats.rs      active-character rank and save-stat readback
 src/cash.rs       isolated Scarlett reward transaction backend
 src/teleport.rs   bounded native streaming job, per-protagonist location slots
@@ -137,3 +142,6 @@ The Experiments menu exposes explicit ON/OFF requests for the active protagonist
 Clear Wanted now uses the documented `CLEAR_PLAYER_WANTED_LEVEL` and `GET_PLAYER_WANTED_LEVEL` rather than the older inferred raise/set command. The six old "armor" pools are correctly called body vitals: NativeDB identifies the matching per-ped vital getters/setter and the game's own restore-all sequence, but does not establish that they equip armor or represent vest durability. No vest grant is claimed. Refill all does health, stamina and readable body vitals; any later failure can leave earlier refills applied. Bulk capacity actions preflight every selected runtime pair and both existing saved values, never lower the higher paired rank for +10, then verify all selected runtime and saved values. They change capacities, not Fitness levels. Service vehicle issues the existing repair, cleaning and fuel requests for a single pinned current vehicle, with identity checks between writes. It can partially apply and does not claim health/fuel readback. The upright action requires a stopped (<=2 m/s), grounded vehicle, rejects boat/train models, preserves heading, and checks upright state; use only on road vehicles. Aircraft classification is not confirmed, so do not use it on aircraft.
 
 Automatic assists are off on startup. They use the existing native actions, not permanent cheats or global wanted caps. At most one mode runs per 250 ms, round robin. Health and stamina are read before refills, wanted is cleared only when nonzero, and reserve ammo is refilled only for an available current weapon/ammo capacity with readback. The latter is reserve maintenance, not infinite clip or no reload. Body-vital maintenance uses the same range-checked and readback-checked restore action as the Player menu; an unavailable vital record stops that mode. Any failed mode stops; death, protagonist change, or a gap of more than five seconds in script updates clears all modes. They pause during other queued actions, teleport/cash jobs, and Fitness capture/readback. No automatic application to a new character. Stop all from Player / Automatic assists. All additions require in-game validation; corroborated ABI and CI do not prove gameplay.
+
+### Checked vehicle maintenance and bulk ammo
+Vehicle health is normalized on Scarlett 1.0.2.1. Repair invokes the fixed native, then restores any engine/body/tank health still below 0.99 to 1.0 and verifies the three getters. Auto repair only runs when damage is observed, for the vehicle pinned when enabled; exiting or changing vehicle, invalid readback, changing protagonist or stopping assists disables the mode. It is not an invincibility flag. Lock/unlock writes states 2/1 and verifies readback; tyre protection toggles the burst flag with readback, and is one-shot. It does not repair existing punctures. Fuel and cleaning still issue requests without corresponding verified readback. The bulk ammo action uses the 50 conventional firearm candidates from gta6master, checks runtime validity and ownership, and raises only the corresponding readable ammo types to their reported capacity. Shared ammo pools are merged using the highest reported maximum. It does not change equipped weapons, give missing weapons or grant arbitrary items. A failure during either bulk operation may leave earlier writes applied. See the [Scarlett NativeDB](https://github.com/modpapi/scripthook-vi/blob/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6/nativedb/db/1794606036/natives.json) and [upstream validation trainer](https://github.com/modpapi/scripthook-vi/blob/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6/samples/trainer/trainer.hpp) for ABI and in-game evidence; this Rust integration still requires gameplay testing. The collection native can replace existing inventory, and the async single-weapon/vehicle-spawn wrappers are blocked upstream after crashes, so neither is exposed here.

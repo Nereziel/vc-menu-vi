@@ -22,3 +22,6 @@ hardcoded per-function RVAs.
 The Cash Transaction backend uses the documented reward-request ABI and worker addresses from `oakboat/gta6master/src/player_progress.cpp` and the earlier Rust port in `Nereziel/menyoo-dx12/src/native_fitness.rs`, at the pinned revisions above. The original MIT copyright notices are retained.
 
 Fitness range and duplicate-record behavior reference: [NotHGM/save-garage](https://github.com/NotHGM/save-garage/blob/c68c09eb40224b5f3267891cbacb59bb54771111/engine/levels.py), GPL-3.0 with repository notices. Consulted factual save research only; no Save Garage source is included or ported.
+
+- [oakboat/gta6master weapon catalog](https://github.com/oakboat/gta6master/blob/fe12580e0ed285da5dd3802a731852c97c49ee38/src/weapon_catalog.inc) (MIT): conventional firearm keys and names, derived from the upstream candidate list. Existing license notice is retained.
+- [modpapi/scripthook-vi Scarlett NativeDB](https://github.com/modpapi/scripthook-vi/blob/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6/nativedb/db/1794606036/natives.json) and its validation trainer: factual native signatures, vehicle health scale, lock states and ammo setter call convention; no trainer source copied.
