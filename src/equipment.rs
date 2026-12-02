@@ -1,4 +1,4 @@
-//! Raise reserve ammo for the active protagonist's owned conventional firearms.
+//! Raise shared ammunition reserves for the active protagonist's owned conventional firearms.
 //! Hashes: gta6master weapon_catalog.inc (MIT); NativeDB Scarlett 1.0.2.1.
 //! No weapon grants, inventory-memory changes, auto-equipping or reload calls.
 use crate::native::{Player,Session};
@@ -91,7 +91,7 @@ fn target(s:&Session<'_>,p:Player,w:u32)->Result<Option<Target>,&'static str>{
     }
     let [a,b]=p.ped.0;
     let ammo=s.scalar(AMMO_TYPE,&[a,b,u64::from(w)])?;
-    if ammo==0{return Ok(None);}
+    if ammo==0||ammo==u32::MAX{return Ok(None);}
     let mut max=-1i32;
     if !s.flag(AMMO_MAX,&[a,b,&mut max as *mut i32 as u64,u64::from(w)])? || max==0{
         return Ok(None);
@@ -105,15 +105,20 @@ fn current(s:&Session<'_>,p:Player,ammo:u32)->Result<i32,&'static str>{
     if !(0..=1_000_000).contains(&amount){return Err("Invalid reserve ammo readback.");}
     Ok(amount)
 }
-pub(crate) fn max_owned(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
-    s.preflight(REQUIRED)?;
-    alive(s,p)?;
-    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
+fn owned_targets(s:&Session<'_>,p:Player)->Result<Vec<Target>,&'static str>{
     let mut targets=Vec::new();
     for w in GUNS{
         s.check_player(p)?;
         if let Some(t)=target(s,p,w.hash)?{merge(&mut targets,t);}
     }
+    s.check_player(p)?;
+    Ok(targets)
+}
+pub(crate) fn max_owned(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    s.preflight(REQUIRED)?;
+    alive(s,p)?;
+    invalidate();
+    let targets=owned_targets(s,p)?;
     if targets.is_empty(){return Err("No owned catalog firearms with readable ammo capacity.");}
     apply_targets(s,p,&targets)
 }
@@ -147,7 +152,7 @@ fn apply_targets(s:&Session<'_>,p:Player,targets:&[Target])->Result<&'static str
     for t in targets{current(s,p,t.ammo)?;}
     for &t in targets{raise_target(s,p,t,t.max,false)?;}
     s.check_player(p)?;
-    Ok("Selected readable owned firearm reserves verified at capacity.")
+    Ok("Readable owned ammo pools verified at capacity.")
 }
 // Unarmed, melee, invalid or unsupported weapons are skipped rather than
 // repeatedly calling an ambiguous current-weapon refill handler.
@@ -191,7 +196,7 @@ pub(crate) fn inspect(s:&Session<'_>,p:Player)->Result<&'static str,&'static str
     }
     s.check_player(p)?;
     *VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(View{player:p,states,at:std::time::Instant::now()});
-    Ok("Owned firearm catalog sampled; select a firearm to refill its reserve.")
+    Ok("Owned firearms and shared ammo pools sampled.")
 }
 pub(crate) fn state_label(player:Option<Player>,index:u8)->String{
     let view=(*VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|Some(v.player)==player && v.at.elapsed()<std::time::Duration::from_secs(30));
@@ -203,47 +208,92 @@ pub(crate) fn state_label(player:Option<Player>,index:u8)->String{
         _=>"Refresh owned firearms first".into(),
     }
 }
-// The menu can draft a reserve floor only from a fresh owned-weapon sample.
-pub(crate) fn sampled_reserve(player:Option<Player>,index:u8)->Option<(i32,i32,u32)>{
-    let view=(*VIEW.lock().unwrap_or_else(|e|e.into_inner()))
-        .filter(|v|Some(v.player)==player&&v.at.elapsed()<std::time::Duration::from_secs(30))?;
-    match view.states.get(usize::from(index))?{
-        State::Reserve(amount,max,ammo)=>Some((*amount,*max,*ammo)),
-        _=>None,
+// Group by the game's actual ammo-type hash, never by weapon class.
+// The readable max for a shared pool is the highest capacity of its owned
+// catalog members, as in the bulk refill path.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct AmmoPool {
+    pub ammo:u32,pub amount:i32,pub max:i32,pub weapons:u8,
+}
+fn pool_samples(states:&[State])->Vec<AmmoPool>{
+    let mut pools:Vec<AmmoPool>=Vec::new();
+    for state in states{
+        let State::Reserve(amount,max,ammo)=*state else{continue;};
+        if let Some(pool)=pools.iter_mut().find(|p|p.ammo==ammo){
+            pool.amount=amount; // latest read of the same pool
+            pool.max=pool.max.max(max);
+            pool.weapons=pool.weapons.saturating_add(1);
+        }else{
+            pools.push(AmmoPool{ammo,amount,max,weapons:1});
+        }
     }
+    pools.sort_by_key(|p|(ammo_name(p.ammo).unwrap_or("~"),p.ammo));
+    pools
+}
+// Factual ammo-type keys documented in the Scarlett upstream trainer data.
+// Unknown keys remain distinct and are displayed literally.
+fn ammo_name(ammo:u32)->Option<&'static str>{
+    Some(match ammo{
+        0x743D4F54=>"Pistol",
+        0x64356159=>"Revolver",
+        0x6C7D23B8=>"SMG",
+        0x90083D3B=>"Shotgun",
+        0x0D05319F=>"Rifle",
+        0x4C98087B=>"Sniper",
+        0x6AA1343F=>"Machine gun",
+        _=>return None,
+    })
+}
+pub(crate) fn ammo_label(ammo:u32)->String{
+    ammo_name(ammo).map_or_else(||format!("0x{ammo:08X}"),str::to_owned)
+}
+pub(crate) fn sampled_pools(player:Option<Player>)->Vec<AmmoPool>{
+    let view=(*VIEW.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|v|Some(v.player)==player&&v.at.elapsed()<std::time::Duration::from_secs(30));
+    view.map_or_else(Vec::new,|v|pool_samples(&v.states))
 }
 pub(crate) fn adjust_reserve(value:i32,max:i32,direction:i32)->i32{
     (i64::from(value)+50*i64::from(direction.signum())).clamp(0,i64::from(max.max(0))) as i32
 }
-pub(crate) fn raise_selected(s:&Session<'_>,p:Player,index:u8,minimum:i32,expected_max:i32,expected_ammo:u32)->Result<&'static str,&'static str>{
+pub(crate) fn raise_pool(s:&Session<'_>,p:Player,ammo:u32,minimum:i32,expected_max:i32)->Result<&'static str,&'static str>{
     s.preflight(REQUIRED)?;
     alive(s,p)?;
-    let w=GUNS.get(usize::from(index)).ok_or("Unknown firearm index.")?;
-    let (_,max,ammo)=sampled_reserve(Some(p),index).ok_or("Firearm sample expired; refresh catalog.")?;
-    if max!=expected_max||ammo!=expected_ammo||!(1..=max).contains(&minimum){
-        return Err("Reserve draft invalid or changed; refresh catalog.");
+    let sampled=sampled_pools(Some(p)).into_iter().find(|pool|pool.ammo==ammo)
+        .ok_or("Ammo pool sample expired; refresh ammo types.")?;
+    if sampled.max!=expected_max||!(1..=sampled.max).contains(&minimum){
+        return Err("Reserve draft invalid or changed; refresh ammo types.");
     }
-    let t=target(s,p,w.hash)?.ok_or("Selected firearm no longer owned or reserve unavailable.")?;
-    if t.max!=expected_max||t.ammo!=expected_ammo{
+    // Rebuild the live ownership/capacity set so the maximum is still valid
+    // even if the representative firearm was sold or another was acquired.
+    let live=owned_targets(s,p)?.into_iter().find(|t|t.ammo==ammo);
+    let Some(t)=live.filter(|t|t.max==expected_max)else{
         invalidate();
-        return Err("Ammo pool or capacity changed; refresh catalog.");
-    }
-    // Never lower an existing shared reserve, even if it changed after sampling.
+        return Err("Ammo pool ownership or capacity changed; refresh ammo types.");
+    };
     raise_target(s,p,t,minimum,false)?;
     s.check_player(p)?;
-    Ok("Selected firearm reserve verified at or above requested amount.")
-}
-pub(crate) fn max_selected(s:&Session<'_>,p:Player,index:u8)->Result<&'static str,&'static str>{
-    s.preflight(REQUIRED)?;
-    alive(s,p)?;
-    let w=GUNS.get(usize::from(index)).ok_or("Unknown firearm index.")?;
-    let t=target(s,p,w.hash)?.ok_or("Selected firearm not owned or reserve unavailable.")?;
-    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
-    apply_targets(s,p,&[t])
+    Ok("Shared ammo pool verified at or above requested amount.")
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn pools_group_by_actual_hash_not_weapon_category(){
+        let pools=pool_samples(&[
+            State::Reserve(12,50,0x743D4F54),
+            State::Reserve(13,100,0x743D4F54),
+            State::Reserve(9,40,0x64356159),
+            State::NotOwned,
+            State::Reserve(4,10,0x11223344),
+            State::Reserve(2,20,0x55667788),
+        ]);
+        assert_eq!(pools.len(),4);
+        assert_eq!(pools.iter().find(|p|p.ammo==0x743D4F54).copied(),
+            Some(AmmoPool{ammo:0x743D4F54,amount:13,max:100,weapons:2}));
+        assert_eq!(ammo_label(0x743D4F54),"Pistol");
+        assert_eq!(ammo_label(0x64356159),"Revolver");
+        assert_eq!(ammo_label(0x11223344),"0x11223344");
+        assert!(pool_samples(&[State::Unknown,State::Owned,State::NotOwned]).is_empty());
+    }
     #[test] fn reserve_editor_stays_within_reported_capacity(){
         assert_eq!(adjust_reserve(0,120,1),50);
         assert_eq!(adjust_reserve(100,120,1),120);
