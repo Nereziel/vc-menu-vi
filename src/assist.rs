@@ -14,13 +14,14 @@ const AMMO_REFILL:u64=0x543FAA0BF5D54848;
 const AMMO_REQUIRED:&[u64]=&[HEALTH_GET,CURRENT_WEAPON,WEAPON_VALID,AMMO_TYPE,AMMO_GET,AMMO_MAX,AMMO_REFILL];
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Mode { Health,Stamina,Wanted,Ammo }
-const MODES:[Mode;4]=[Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo];
+pub(crate) enum Mode { Health,Stamina,Wanted,Ammo,Vitals }
+const MODES:[Mode;5]=[Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals];
 impl Mode {
     fn bit(self)->u8 {1u8<<(self as u8)}
     pub(crate) fn label(self)->&'static str {
         match self {Self::Health=>"Auto refill health",Self::Stamina=>"Auto refill stamina",
-            Self::Wanted=>"Auto clear wanted",Self::Ammo=>"Auto refill current ammo"}
+            Self::Wanted=>"Auto clear wanted",Self::Ammo=>"Auto refill reserve ammo",
+            Self::Vitals=>"Auto refill body vitals"}
     }
     pub(crate) fn required(self)->&'static [u64] {
         match self {
@@ -28,6 +29,7 @@ impl Mode {
             Self::Stamina=>Action::Stamina.required(),
             Self::Wanted=>Action::ClearWanted.required(),
             Self::Ammo=>AMMO_REQUIRED,
+            Self::Vitals=>Action::Vitals.required(),
         }
     }
 }
@@ -92,6 +94,7 @@ fn maintain(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
         Mode::Stamina=>trainer::execute(s,p,Action::Stamina).map(|_|()),
         Mode::Wanted=>trainer::execute(s,p,Action::ClearWanted).map(|_|()),
         Mode::Ammo=>ammo(s,p),
+        Mode::Vitals=>trainer::execute(s,p,Action::Vitals).map(|_|()),
     }
 }
 pub(crate) fn toggle(s:&Session<'_>,p:Player,mode:Mode)->Result<&'static str,&'static str>{
@@ -168,7 +171,9 @@ mod tests{
     #[test] fn round_robin_only_enabled_modes(){
         let mask=Mode::Health.bit()|Mode::Ammo.bit();
         assert_eq!(choose(mask,0),Some((Mode::Health,1)));
-        assert_eq!(choose(mask,1),Some((Mode::Ammo,0)));
+        assert_eq!(choose(mask,1),Some((Mode::Ammo,4)));
+        assert_eq!(choose(mask,4),Some((Mode::Health,1)));
+        assert_eq!(choose(Mode::Vitals.bit(),0),Some((Mode::Vitals,0)));
         assert_eq!(choose(Mode::Wanted.bit(),3),Some((Mode::Wanted,3)));
         assert_eq!(choose(0,0),None);
     }

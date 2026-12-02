@@ -32,8 +32,9 @@ display, controller support and DPI scaling are not implemented.
 
 - Player: refill health, stamina and body vitals individually or together;
   verified wanted clear; one-shot invincibility toggle with damage-flag readback.
-- Player / Automatic assists: auto refill health, stamina and current reserve
-  ammo, auto clear wanted; default OFF, scoped to one current protagonist.
+- Player / Automatic assists: auto refill health, stamina and body vitals,
+  auto clear wanted; default OFF, scoped to one current protagonist.
+  The ammo assist is in Equipment only; Disable all auto assists stops every mode.
 - Statistics: refresh current/paired capacity ranks, draft and apply a 0–100
   value to one capacity, Boost all capacities +10 and Max all capacities.
 - Experiments / Fitness (saved stats): edit saved Strength (1–5), Cardio
@@ -42,19 +43,19 @@ display, controller support and DPI scaling are not implemented.
 - Statistics / Cash Transaction: read the active character's balance and add
   $100, $1,000, $10,000, $100,000 or $1,000,000 using the game-owned reward
   transaction worker (not a direct cash write).
-- Vehicle: repair, clean, start engine, refill fuel, upright stopped road
-  vehicle, one-shot invincibility.
+- Vehicle: service (repair, clean and refuel in one action), repair, clean,
+  start engine, refill fuel, upright stopped road vehicle, one-shot invincibility.
 - Teleport: waypoint, save/return one position
   for the active character (process lifetime), cancel. Collision streaming,
   bounded ground query, identity checks and post-move position readback.
-- Equipment / Weapons: refill current weapon, request reload, optional
-  automatic reserve ammo refill.
+- Equipment / Weapons: refill current weapon and optional automatic reserve
+  ammo refill. Normal reload is deliberately omitted.
 - Optional World: 12:00 / 00:00.
 - Experiments / Diagnostics: native Fitness observation and one-shot test, saved Fitness editor,
   experimental Focus refill and 5 m forward teleport, optional diagnostic log export.
 - Automatic Lucia/Jason detection; no raw ped pointer passed as a native GUID.
 
-No permanent automatic proof/inventory flag overrides, vehicle spawning, arbitrary weapon grants,
+No permanent automatic proof/inventory flag overrides in the regular menu, vehicle spawning, arbitrary weapon grants,
 model changer, GPU sculptor, graphics effects, memory editor or script loader.
 Invincibility changes one flag on the selected entity; it is not automatically
 reapplied or restored on protagonist/vehicle changes. Toggle back if needed.
@@ -122,8 +123,11 @@ Fitness uses the native integer save-stat getter and setter for the active prota
 3. A replay choice is enabled only for a recent (30 s) observed call inside UpdateAll with the same protagonist snapshot, recognized Fitness attribute (not weight), canonical cells and bounded i0=0..16/i2=1..16. These are conservative test limits, not decoded semantics. Press Enter twice within five seconds to replay the exact selected tuple once. No automatic replay, repeated boost, or arbitrary native caller. A tested observation cannot be replayed again; capture a fresh call before the next test. Character changes, stale records, missing readback and changed hook fingerprints refuse the test. Even replaying a genuine call can be unsafe outside its original script context. The observer remains process-lifetime pass-through when stopped; restart to remove its detour.
 4. The menu displays saved levels before and after the replay; readbacks at ~1 and ~5 seconds are logged. Other trainer actions are held during the delayed readback. These samples do not prove a live Fitness change; check the Fitness phone app and reload separately. Export diagnostics creates a timestamped `vc-menu-vi-diagnostics-*.log` beside the actual host executable, with raw arguments, observation context, and recent experiment results. No mandatory log file or per-native RVA configuration is added. Native hook install and replay remain experimental and must be live-tested.
 
+### No reload test (optional)
+The Experiments menu exposes explicit ON/OFF requests for the active protagonist using [WEAPON::_SET_PED_INFINITE_AMMO_CLIP](https://gta6.gg/natives/0x494358BE0455E1F9/) (`0x494358BE0455E1F9`, two GUID cells and a boolean, void return). No getter or live gameplay verification is available, so the trainer does not display a claimed actual ON/OFF state, repeat the write, or apply it to another protagonist. Turn it OFF before switching characters or restart the game to clear the process state. This is separate from auto reserve ammo; disabling all auto assists does not undo the test flag.
+
 ### Basic resource and vehicle controls
 
-Clear Wanted now uses the documented `CLEAR_PLAYER_WANTED_LEVEL` and `GET_PLAYER_WANTED_LEVEL` rather than the older inferred raise/set command. The six old "armor" pools are correctly called body vitals: NativeDB identifies the matching per-ped vital getters/setter and the game's own restore-all sequence, but does not establish that they equip armor or represent vest durability. No vest grant is claimed. Refill all does health, stamina and readable body vitals; any later failure can leave earlier refills applied. Bulk capacity actions preflight every selected runtime pair and both existing saved values, never lower the higher paired rank for +10, then verify all selected runtime and saved values. They change capacities, not Fitness levels. The upright action requires a stopped (<=2 m/s), grounded vehicle, rejects boat/train models, preserves heading, and checks upright state; use only on road vehicles. Aircraft classification is not confirmed, so do not use it on aircraft.
+Clear Wanted now uses the documented `CLEAR_PLAYER_WANTED_LEVEL` and `GET_PLAYER_WANTED_LEVEL` rather than the older inferred raise/set command. The six old "armor" pools are correctly called body vitals: NativeDB identifies the matching per-ped vital getters/setter and the game's own restore-all sequence, but does not establish that they equip armor or represent vest durability. No vest grant is claimed. Refill all does health, stamina and readable body vitals; any later failure can leave earlier refills applied. Bulk capacity actions preflight every selected runtime pair and both existing saved values, never lower the higher paired rank for +10, then verify all selected runtime and saved values. They change capacities, not Fitness levels. Service vehicle issues the existing repair, cleaning and fuel requests for a single pinned current vehicle, with identity checks between writes. It can partially apply and does not claim health/fuel readback. The upright action requires a stopped (<=2 m/s), grounded vehicle, rejects boat/train models, preserves heading, and checks upright state; use only on road vehicles. Aircraft classification is not confirmed, so do not use it on aircraft.
 
-Automatic assists are off on startup. They use the existing native actions, not permanent cheats or global wanted caps. At most one mode runs per 250 ms, round robin. Health and stamina are read before refills, wanted is cleared only when nonzero, and reserve ammo is refilled only for an available current weapon/ammo capacity with readback. The latter is not infinite clip or no reload. Any failed mode stops; death, protagonist change, or a gap of more than five seconds in script updates clears all modes. They pause during other queued actions, teleport/cash jobs, and Fitness capture/readback. No automatic application to a new character. Stop all from Player / Automatic assists. All additions require in-game validation; corroborated ABI and CI do not prove gameplay.
+Automatic assists are off on startup. They use the existing native actions, not permanent cheats or global wanted caps. At most one mode runs per 250 ms, round robin. Health and stamina are read before refills, wanted is cleared only when nonzero, and reserve ammo is refilled only for an available current weapon/ammo capacity with readback. The latter is reserve maintenance, not infinite clip or no reload. Body-vital maintenance uses the same range-checked and readback-checked restore action as the Player menu; an unavailable vital record stops that mode. Any failed mode stops; death, protagonist change, or a gap of more than five seconds in script updates clears all modes. They pause during other queued actions, teleport/cash jobs, and Fitness capture/readback. No automatic application to a new character. Stop all from Player / Automatic assists. All additions require in-game validation; corroborated ABI and CI do not prove gameplay.

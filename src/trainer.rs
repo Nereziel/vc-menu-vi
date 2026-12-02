@@ -29,7 +29,9 @@ const IN_AIR:u64=0xB68DFF497791C813;
 const MODEL_GET:u64=0x6DEF2C9A2589560C;
 const MODEL_BOAT:u64=0xA48BC4EA86630383;
 const MODEL_TRAIN:u64=0x3E120E8B03F73707;
-const RELOAD:u64=0x008104EC861E1AEE;
+// GTA VI WEAPON::_SET_PED_INFINITE_AMMO_CLIP, two GUID cells + bool.
+// https://gta6.gg/natives/0x494358BE0455E1F9/ (no getter; test only).
+const INFINITE_CLIP:u64=0x494358BE0455E1F9;
 const INVINCIBLE_SET:u64=0x3BD903475A3C78C9;
 const CAN_DAMAGE:u64=0x0D0FFA028A20618C;
 const CLOCK_HOUR:u64=0x3D4E6E6637D30DF7;
@@ -43,12 +45,12 @@ pub(crate) enum Action {
     InspectStats,SetRank(u8,u8,[u8;2]),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,Forward,SavePosition,ReturnPosition,CancelTeleport,Noon,Midnight,
     StartFitnessTrace,ReplayFitness(u64),
-    RefillAllVitals,BoostCapacities(bool),ToggleAssist(assist::Mode),StopAssists,UprightVehicle,ReloadWeapon,
+    RefillAllVitals,BoostCapacities(bool),ToggleAssist(assist::Mode),StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
 }
 impl Action {
     pub(crate) fn experimental(self)->bool{
         matches!(self,Self::Focus|Self::Forward|Self::InspectFitness|Self::SetFitness(..)|Self::MaxFitness(..)
-            |Self::StartFitnessTrace|Self::ReplayFitness(_))
+            |Self::StartFitnessTrace|Self::ReplayFitness(_)|Self::TestInfiniteClip(_))
     }
     pub(crate) fn label(self)->&'static str {
         match self {
@@ -61,7 +63,9 @@ impl Action {
             Self::ToggleAssist(mode)=>mode.label(),
             Self::StopAssists=>"Disable all auto assists",
             Self::UprightVehicle=>"Upright stopped vehicle",
-            Self::ReloadWeapon=>"Reload current weapon",
+            Self::ServiceVehicle=>"Service vehicle (repair, clean, fuel)",
+            Self::TestInfiniteClip(true)=>"No reload ON (test)",
+            Self::TestInfiniteClip(false)=>"No reload OFF (test)",
             Self::Focus=>"Refill focus (experimental)",
             Self::ClearWanted=>"Clear wanted level",
             Self::RefillAmmo=>"Refill current ammo",
@@ -106,7 +110,8 @@ impl Action {
             Self::ToggleAssist(mode)=>mode.required(),
             Self::StopAssists=>&[],
             Self::UprightVehicle=>&[VEHICLE_GET,ROTATION_GET,ROTATION_SET,UPRIGHT,SPEED,IN_AIR,MODEL_GET,MODEL_BOAT,MODEL_TRAIN],
-            Self::ReloadWeapon=>&[RELOAD],
+            Self::ServiceVehicle=>&[VEHICLE_GET,VEHICLE_REPAIR,VEHICLE_DIRT,VEHICLE_FUEL],
+            Self::TestInfiniteClip(_)=>&[HEALTH_GET,INFINITE_CLIP],
             Self::RefillAmmo=>&[AMMO_REFILL],
             Self::RepairVehicle=>&[VEHICLE_GET,VEHICLE_REPAIR],
             Self::CleanVehicle=>&[VEHICLE_GET,VEHICLE_DIRT],
@@ -234,9 +239,29 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::ToggleAssist(mode)=>assist::toggle(s,p,mode),
         Action::StopAssists=>assist::stop_all(),
         Action::UprightVehicle=>upright(s,p),
-        Action::ReloadWeapon=>{
-            if s.flag(RELOAD,&p.ped.0)?{Ok("Reload request accepted.")}
-            else{Err("Reload unavailable; check current weapon.")}
+        Action::ServiceVehicle=>{
+            // Pin one vehicle for the complete service, even if a script changes the active vehicle.
+            let v=vehicle(s,p)?;
+            let [a,b]=v.0;
+            s.check_player(p)?;
+            if vehicle(s,p)?!=v{return Err("Current vehicle changed.");}
+            s.call(VEHICLE_REPAIR,&[a,b],0)?;
+            s.check_player(p).map_err(|_|"Repair requested; player changed.")?;
+            if vehicle(s,p)!=Ok(v){return Err("Repair requested; vehicle changed.");}
+            s.call(VEHICLE_DIRT,&[a,b,0],0).map_err(|_|"Repair requested; cleaning failed.")?;
+            s.check_player(p).map_err(|_|"Repair/clean requested; player changed.")?;
+            if vehicle(s,p)!=Ok(v){return Err("Repair/clean requested; vehicle changed.");}
+            s.call(VEHICLE_FUEL,&[a,b,u64::from(1.0f32.to_bits())],0)
+                .map_err(|_|"Repair/clean requested; fuel refill failed.")?;
+            Ok("Repair, cleaning and fuel requests issued; verify in gameplay.")
+        },
+        Action::TestInfiniteClip(enable)=>{
+            let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
+            if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
+            s.check_player(p)?;
+            s.call(INFINITE_CLIP,&[lo,hi,u64::from(enable)],0)?;
+            if enable {Ok("No reload requested (unverified). Turn OFF before switching player.")}
+            else {Ok("No reload OFF requested (unverified). Restart if necessary.")}
         },
         Action::Focus=>{
             let mut meters=[None;2];

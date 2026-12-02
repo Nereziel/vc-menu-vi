@@ -35,11 +35,12 @@ const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),Item::Action(Action
     Item::Page(Page::Assists),Item::Back];
 const ASSISTS:&[Item]=&[Item::Action(Action::ToggleAssist(assist::Mode::Health)),
     Item::Action(Action::ToggleAssist(assist::Mode::Stamina)),Item::Action(Action::ToggleAssist(assist::Mode::Wanted)),
-    Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Action(Action::StopAssists),Item::Back];
+    Item::Action(Action::ToggleAssist(assist::Mode::Vitals)),Item::Action(Action::StopAssists),Item::Back];
 const STATS:&[Item]=&[Item::Action(Action::InspectStats),Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
     Item::Action(Action::BoostCapacities(false)),Item::Action(Action::BoostCapacities(true)),Item::Page(Page::Cash),Item::Back];
 const EXPERIMENTS:&[Item]=&[Item::Page(Page::FitnessTest),Item::Page(Page::Fitness),Item::Action(Action::Focus),
-    Item::Action(Action::Forward),Item::ExportLog,Item::Back];
+    Item::Action(Action::Forward),Item::Action(Action::TestInfiniteClip(true)),
+    Item::Action(Action::TestInfiniteClip(false)),Item::ExportLog,Item::Back];
 const FITNESS_TEST:&[Item]=&[Item::TraceToggle,Item::TraceState,Item::TraceLast,Item::Replay,
     Item::SampleBefore,Item::SampleAfter,Item::Action(Action::InspectFitness),Item::ExportLog,Item::Back];
 const FITNESS:&[Item]=&[Item::Action(Action::InspectFitness),Item::Level(0),Item::Level(1),Item::Level(2),
@@ -48,11 +49,11 @@ const CASH:&[Item]=&[Item::CashBalance,Item::CashState,Item::Action(Action::Insp
     Item::Action(Action::GrantCash(cash::AMOUNTS[0])),Item::Action(Action::GrantCash(cash::AMOUNTS[1])),
     Item::Action(Action::GrantCash(cash::AMOUNTS[2])),Item::Action(Action::GrantCash(cash::AMOUNTS[3])),
     Item::Action(Action::GrantCash(cash::AMOUNTS[4])),Item::Back];
-const VEHICLE:&[Item]=&[Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
+const VEHICLE:&[Item]=&[Item::Action(Action::ServiceVehicle),Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
     Item::Action(Action::StartEngine),Item::Action(Action::RefillFuel),Item::Action(Action::UprightVehicle),Item::Action(Action::ToggleVehicleInvincible),Item::Back];
 const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Action(Action::SavePosition),
     Item::Action(Action::ReturnPosition),Item::Action(Action::CancelTeleport),Item::Back];
-const EQUIPMENT:&[Item]=&[Item::Action(Action::RefillAmmo),Item::Action(Action::ReloadWeapon),
+const EQUIPMENT:&[Item]=&[Item::Action(Action::RefillAmmo),
     Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Back];
 const WORLD:&[Item]=&[Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Back];
 fn items(p:Page)->&'static [Item] {
