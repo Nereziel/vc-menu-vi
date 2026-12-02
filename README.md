@@ -37,7 +37,16 @@ the game. This first UI is a nonactivating Win32 tool window **inside the host
 process**, not an injected DX12-rendered overlay: use windowed/borderless mode.
 Holding an arrow repeats after 350 ms, then every 75 ms. Enter, Backspace and Insert
 remain single-press actions; repeats stop on loss of focus or closing the menu.
-Keyboard input is not suppressed in the game yet. Fullscreen-exclusive
+A dedicated Win32 keyboard hook consumes only Insert and the six navigation keys
+when the actual host window is foreground and the menu is open (Insert also opens it).
+Unrelated keys, modifier shortcuts, injected input and other applications pass through.
+Captured presses and releases are paired; changing foreground windows drops capture.
+If hook installation fails, the previous polling mode remains available. To disable
+capture, set `VC_MENU_VI_CAPTURE_KEYS=0` before launching the host. This only filters
+normal Windows keyboard input; raw input, DirectInput, controller input and emulator
+specific paths may still require separate testing. Windows may silently remove a timed-out
+low-level hook; restart with capture disabled if keyboard navigation stops.
+Fullscreen-exclusive
 display, controller support and DPI scaling are not implemented.
 
 ## Optional configuration
@@ -248,3 +257,8 @@ All teleport target selection, including saved-position sampling, now confirms a
 ### Live protection indicators
 
 Player and Vehicle access / protection display ON/OFF for the corresponding sampled damage-permission flag and (for vehicles) tyre protection, plus the sampled lock state beside Lock/Unlock. `?` means unavailable, expired, a different protagonist or no confirmed current vehicle; it is not OFF. The visible page leases read-only sampling on the existing serialized script dispatcher, at most twice per second, with a one-second expiry. Sampling is suspended during queued operations, streaming, cash/inventory/spawn jobs and native capture; closing the menu or changing pages removes interest. The flags are not continuously enforced, and the menu still performs the existing live toggle/readback when Enter is pressed. The tyre getter remains an inferred NativeDB name and needs live validation; other lock states are displayed numerically. A sample can lag a vehicle change by up to its refresh interval; it is not a guarantee of immunity. No new native hashes, RVA, or config settings. Gameplay is not verified.
+
+
+### Keyboard capture implementation
+
+The process-lifetime proxy starts a dedicated low-level hook message-pump thread, following the [Microsoft LowLevelKeyboardProc contract](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc). It filters only the seven fixed menu virtual keys for the exact eligible foreground host HWND, never records text or other key events, stores only bounded transient held/edge bits, and never invokes game natives, disk I/O or menu drawing from the callback. A press that began outside capture is not taken over while held; a captured release in the same foreground context remains paired even if the menu has since closed. Modifier combinations and injected events are passed through on initial down. The UI expires pending edges on foreground change and retains single-press confirmation. The hook is removed on normal message-thread shutdown. The default is capture enabled; `VC_MENU_VI_CAPTURE_KEYS=0` restores old polling. This is not a game-wide input lock and is not yet verified in VIctory or other emulator input backends. No new game natives, RVAs or dependencies.

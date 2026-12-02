@@ -29,4 +29,6 @@ mod cash;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod teleport;
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod input;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod menu;

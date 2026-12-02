@@ -1,5 +1,5 @@
 //! Compact, categorized, in-process Win32 UI. Insert opens and closes it.
-use crate::{acquisition,assist,cash,config,equipment,experiments,native,spawn,stats,teleport,trainer::{self,Action,Weather},vehicle_catalog};
+use crate::{acquisition,assist,cash,config,equipment,experiments,input,native,spawn,stats,teleport,trainer::{self,Action,Weather},vehicle_catalog};
 use std::sync::{Mutex,OnceLock};
 use std::time::{Duration,Instant};
 use windows_sys::Win32::{
@@ -8,7 +8,7 @@ use windows_sys::Win32::{
         SelectObject,SetBkMode,SetTextColor,TextOutW,DEFAULT_GUI_FONT,PAINTSTRUCT,TRANSPARENT,
         HDC,InvalidateRect},
     System::Threading::GetCurrentProcessId,
-    UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,VK_INSERT,VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,VK_RETURN,VK_BACK},
+    UI::{Input::KeyboardAndMouse::GetAsyncKeyState,
         WindowsAndMessaging::*},
 };
 
@@ -665,7 +665,7 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
         _=>unsafe { DefWindowProcW(hwnd,msg,w,l) },
     }
 }
-fn foreground_game(menu:HWND)->Option<RECT> {
+fn foreground_game(menu:HWND)->Option<(HWND,RECT)> {
     let hwnd=unsafe { GetForegroundWindow() };
     if hwnd.is_null() || hwnd==menu { return None; }
     let mut pid=0;
@@ -673,7 +673,7 @@ fn foreground_game(menu:HWND)->Option<RECT> {
     if pid!=unsafe { GetCurrentProcessId() } || unsafe { IsIconic(hwnd) }!=0 { return None; }
     let mut r=RECT::default();
     if unsafe { GetWindowRect(hwnd,&mut r) }==0 || r.right-r.left<WIDTH || r.bottom-r.top<200 { return None; }
-    Some(r)
+    Some((hwnd,r))
 }
 // Repeat navigation only, never confirmation, Backspace or Insert.
 const REPEAT_DELAY:Duration=Duration::from_millis(350);
@@ -682,8 +682,10 @@ const REPEAT_INTERVAL:Duration=Duration::from_millis(75);
 struct KeyRepeat { next:Option<Instant> }
 impl KeyRepeat{
     fn update(&mut self,now:Instant,held:bool,pressed:bool,enabled:bool)->bool{
-        if !enabled||!held{self.next=None;return false;}
-        if pressed{self.next=Some(now+REPEAT_DELAY);return true;}
+        if !enabled{self.next=None;return false;}
+        // The hook can deliver a complete quick tap between UI ticks.
+        if pressed{self.next=held.then_some(now+REPEAT_DELAY);return true;}
+        if !held{self.next=None;return false;}
         if self.next.is_some_and(|next|now>=next){
             self.next=Some(now+REPEAT_INTERVAL);
             return true;
@@ -705,7 +707,8 @@ pub(crate) fn run(module:usize) {
         std::ptr::null_mut(),std::ptr::null_mut(),module as _,std::ptr::null()) };
     if hwnd.is_null() { return; }
     let mut location_file=teleport::LocationFile::load();
-    let keys=[VK_INSERT,VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,VK_RETURN,VK_BACK];
+    let capture=input::KeyboardCapture::start(module);
+    let mut using_capture=capture.as_ref().is_some_and(|c|c.available());
     let mut down=[false;7];
     let mut repeat:[KeyRepeat;4]=std::array::from_fn(|_|KeyRepeat::default());
     let mut was_active=false;
@@ -719,12 +722,23 @@ pub(crate) fn run(module:usize) {
             if msg.message==WM_QUIT { trainer::protection_interest(None);if let Some(file)=location_file.as_mut(){file.flush();} return; }
             unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
-        let mut edges=[false;7];
-        for (i,k) in keys.into_iter().enumerate() {
-            let held=(unsafe { GetAsyncKeyState(k as i32) } as u16&0x8000)!=0;
-            edges[i]=held && !down[i]; down[i]=held;
-        }
         let foreground=foreground_game(hwnd);
+        let host=foreground.map(|(window,_)|window);
+        let mut edges=[false;7];
+        if let Some(capture)=capture.as_ref().filter(|c|c.available()){
+            capture.context(host,open);
+            (edges,down)=capture.take();
+            using_capture=true;
+        }else{
+            // Preserve the old polling path if hook installation failed or
+            // capture was explicitly disabled before launch.
+            for (i,k) in input::KEYS.into_iter().enumerate(){
+                let held=(unsafe{GetAsyncKeyState(i32::from(k))} as u16&0x8000)!=0;
+                edges[i]=!using_capture&&held&&!down[i];
+                down[i]=held;
+            }
+            using_capture=false;
+        }
         let active=foreground.is_some()&&open;
         let now=Instant::now();
         // A held arrow from outside the menu must be released before it
@@ -732,7 +746,6 @@ pub(crate) fn run(module:usize) {
         for (i,key) in repeat.iter_mut().enumerate(){
             edges[i+1]=key.update(now,down[i+1],edges[i+1],active&&was_active&&!edges[0]&&!edges[5]&&!edges[6]);
         }
-        was_active=active;
         if foreground.is_some() {
             if edges[0] {
                 open=!open;
@@ -745,6 +758,8 @@ pub(crate) fn run(module:usize) {
                 // Process one intent per tick: Back and confirm take priority.
                 if edges[0] {
                     // Opening the menu must not also execute a selected action.
+                } else if !was_active {
+                    // Ignore an action edge arriving on the focus transition.
                 } else if edges[6] { if n.page==Page::Home {open=false;} else {n.back();} }
                 else if edges[5] { n.activate(); }
                 else if edges[1] { n.move_by(-1); }
@@ -753,13 +768,15 @@ pub(crate) fn run(module:usize) {
                 else if edges[4] { n.adjust(1); }
             }
         }
+        was_active=foreground.is_some()&&open;
+        if let Some(capture)=capture.as_ref(){capture.context(host,open);}
         // Lease read-only native sampling only while the matching page is
         // visible. The script thread expires interest if the UI stalls.
         let scope=if foreground.is_some()&&open{
             NAV.lock().unwrap_or_else(|e|e.into_inner()).page.protection_scope()
         }else{None};
         trainer::protection_interest(scope);
-        if let Some(r)=foreground.filter(|_|open) {
+        if let Some((_,r))=foreground.filter(|_|open) {
             let pos=(r.left+24,r.top+48);
             if !shown || location!=Some(pos) {
                 unsafe { SetWindowPos(hwnd,HWND_TOPMOST,pos.0,pos.1,WIDTH,HEIGHT,SWP_NOACTIVATE|SWP_SHOWWINDOW); }
@@ -784,6 +801,7 @@ mod config_menu_tests{
     #[test] fn arrow_repeat_is_delayed_bounded_and_requires_new_press(){
         let mut key=KeyRepeat::default();
         let start=Instant::now();
+        assert!(key.update(start,false,true,true));
         assert!(!key.update(start,true,false,true));
         assert!(key.update(start,true,true,true));
         assert!(!key.update(start+Duration::from_millis(349),true,false,true));
