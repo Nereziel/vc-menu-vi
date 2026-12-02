@@ -46,10 +46,22 @@ impl KeyGate{
 }
 thread_local!{static GATE:Cell<KeyGate>=const{Cell::new(KeyGate{window:0,generation:0,down:0,owned:0})};}
 
+// Equivalent conditional atomic update using the project's Rust 1.88
+// compatible API. Re-evaluate the closure after any concurrent change.
+fn update_word(word:&AtomicU32,mut f:impl FnMut(u32)->Option<u32>)->bool{
+    let mut current=word.load(Ordering::Acquire);
+    loop{
+        let Some(next)=f(current) else{return false;};
+        match word.compare_exchange_weak(current,next,Ordering::AcqRel,Ordering::Acquire){
+            Ok(_)=>return true,
+            Err(actual)=>current=actual,
+        }
+    }
+}
 fn clear_events(){
     // A generation change prevents an old hook callback from publishing
     // an edge after the UI has already switched foreground windows.
-    let _=EVENTS.fetch_update(Ordering::AcqRel,Ordering::Acquire,|v|Some(v.wrapping_add(1<<16)&GENERATION_MASK));
+    let _=update_word(&EVENTS,|v|Some(v.wrapping_add(1<<16)&GENERATION_MASK));
 }
 fn publish(window:usize,open:bool){
     if TARGET.load(Ordering::Acquire)!=window{
@@ -79,10 +91,10 @@ fn unmodified_down(msg:u32,flags:u32,modified:bool)->bool{
 }
 fn update_events(generation:u32,index:usize,down:bool,first:bool)->bool{
     let bit=1u32<<index;
-    EVENTS.fetch_update(Ordering::AcqRel,Ordering::Acquire,|v|{
+    update_word(&EVENTS,|v|{
         if v&GENERATION_MASK!=generation{return None;}
         Some(if down{v|(bit<<8)|if first{bit}else{0}}else{v&!(bit<<8)})
-    }).is_ok()
+    })
 }
 unsafe extern "system" fn keyboard_proc(code:i32,w:WPARAM,l:LPARAM)->LRESULT{
     // Negative hook codes and unrecognized events must pass through.
@@ -168,6 +180,19 @@ impl Drop for KeyboardCapture{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn atomic_word_update_preserves_concurrent_bits_and_refuses_stale_generation(){
+        let word=AtomicU32::new(0x0001_0101);
+        let mut raced=false;
+        assert!(update_word(&word,|v|{
+            if !raced{word.fetch_or(2,Ordering::AcqRel);raced=true;}
+            Some(v|4)
+        }));
+        assert_eq!(word.load(Ordering::Acquire),0x0001_0107);
+        assert!(!update_word(&word,|v|(v&GENERATION_MASK==0).then_some(0)));
+        assert_eq!(word.load(Ordering::Acquire),0x0001_0107);
+        assert!(update_word(&word,|v|Some(v.wrapping_add(1<<16)&GENERATION_MASK)));
+        assert_eq!(word.load(Ordering::Acquire),0x0002_0000);
+    }
     #[test] fn plain_system_key_is_allowed_but_alt_shortcuts_are_not(){
         assert!(unmodified_down(WM_KEYDOWN,0,false));
         assert!(unmodified_down(WM_SYSKEYDOWN,0,false));

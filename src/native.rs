@@ -392,9 +392,6 @@ pub(crate) fn submit(action:Action) {
     }
     if crate::spawn::busy(){return;}
     if matches!(action,Action::SpawnVehicle(..))&&!crate::spawn::available(){status(crate::spawn::state_label());return;}
-    if matches!(action,Action::TestAcquireWeapon(_)) && !crate::acquisition::can_acquire(){
-        status(crate::acquisition::state_label());return;
-    }
     if matches!(action,Action::InspectCash|Action::GrantCash(_)) && !crate::cash::available() {
         status(crate::cash::unavailable_reason());return;
     }
@@ -422,6 +419,11 @@ pub(crate) fn submit(action:Action) {
         return;
     }
     let Some(target)=player_snapshot() else { status("Waiting for a valid Story Mode player."); return; };
+    if let Action::TestAcquireWeapon(index)=action{
+        if !crate::acquisition::can_acquire(Some(target),index){
+            status(crate::acquisition::unavailable_reason(Some(target),index));return;
+        }
+    }
     let Ok(mut p)=PENDING.try_lock() else { status("Script mailbox busy."); return; };
     if p.is_some() { status("An action is already queued."); return; }
     *p=Some(Request { action,target:Some(target),queued:Instant::now() });

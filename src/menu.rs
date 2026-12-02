@@ -465,7 +465,7 @@ impl Nav {
                         && match a {Action::InspectCash=>cash::available(),Action::GrantCash(amount)=>cash::valid_amount(amount)&&cash::can_grant(),
                             Action::ToggleAssist(mode)=>assist::enabled(self.player,mode)||!experiments::capturing(),
                             Action::EnableSurvivalAssists=>!experiments::capturing(),
-                            Action::TestAcquireWeapon(_)=>acquisition::can_acquire(),
+                            Action::TestAcquireWeapon(index)=>acquisition::can_acquire(self.player,index),
                             Action::SpawnVehicle(..)=>spawn::available(),
                             Action::StopAssists=>assist::any(),_=>true}
                 };
@@ -532,7 +532,9 @@ impl Nav {
             Item::FocusInfo(i)=>(trainer::focus_label(self.player,usize::from(i)),false),
             Item::FirearmCategory=>(format!("Category: {}  < >",equipment::CATEGORIES[usize::from(self.weapon_category)]),true),
             Item::FirearmChoice=>(format!("{} / {}: {}  < >",self.weapon_ordinal+1,equipment::category_len(self.weapon_category),self.selected_weapon().map_or("None",equipment::weapon_name)),true),
-            Item::FirearmInfo=>(self.selected_weapon().map_or("No firearm selected".into(),|i|equipment::state_label(self.player,i)),false),
+            Item::FirearmInfo=>(self.selected_weapon().map_or("No firearm selected".into(),|i|
+                if acquisition::unresolved(self.player,i){"Unconfirmed request; refresh ownership".into()}
+                else{equipment::state_label(self.player,i)}),false),
             Item::InventoryState=>(acquisition::state_label().into(),false),
             Item::SpawnState=>(spawn::state_label().into(),false),
             Item::VehicleCategory=>(format!("Category: {}  < >",vehicle_catalog::CATEGORIES[usize::from(self.vehicle_category)]),true),
@@ -545,7 +547,10 @@ impl Nav {
             },
             Item::AcquireWeapon=>{
                 let armed=self.selected_weapon().is_some_and(|i|self.acquire_arm.is_some_and(|(j,at)|j==i&&at.elapsed()<=Duration::from_secs(5)));
-                (if armed{"CONFIRM acquire selected firearm".into()}else{"Acquire selected firearm (test)".into()},self.selected_weapon().is_some_and(|i|equipment::sampled_acquirable(self.player,i)&&self.row(Item::Action(Action::TestAcquireWeapon(i))).1))
+                (if self.selected_weapon().is_some_and(|i|acquisition::unresolved(self.player,i)){
+                    "Acquire blocked: previous request unconfirmed".into()
+                }else if armed{"CONFIRM acquire selected firearm".into()}else{"Acquire selected firearm (test)".into()},
+                self.selected_weapon().is_some_and(|i|equipment::sampled_acquirable(self.player,i)&&self.row(Item::Action(Action::TestAcquireWeapon(i))).1))
             },
             Item::AmmoPoolChoice=>{
                 let pools=equipment::sampled_pools(self.player);

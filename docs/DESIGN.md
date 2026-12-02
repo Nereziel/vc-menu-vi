@@ -120,3 +120,9 @@ Selected cash amounts are bounded multiples of $100 and use the unchanged reward
 
 ### Nearby vehicle lock and optional combined buffs
 Lock/Unlock prefers a confirmed current vehicle; otherwise an INI-configurable on-foot nearest-vehicle fallback uses the corroborated Scarlett native signature and a provisional GTA V road filter. The query runs only for an explicit action, with same-target pre-write re-selection, entity/3D range and transition checks, and exact GUID lock-state readback. A missing optional lookup does not disable current-vehicle lock. No pool traversal or new RVAs. Buffs are three candidate native calls ported from the earlier MIT project, gated independently by `[experiments] buffs`, exposed in Health / appearance only when enabled. Preflight all handlers, check living protagonist before each call, and log partial dispatch; no readback or claim of established effects. No action runs automatically.
+
+
+### Inventory acquisition recovery
+The upstream invalid sentinel is treated as rejected, distinct from an accepted transaction without positive ownership. Rejection starts a short cooldown; unconfirmed accepted requests are recorded by protagonist and catalog weapon and start a longer cooldown. A successful explicit catalog refresh after the cooldown permits new requests for other weapons and reconciles late positive ownership. It never interprets absence as proof of terminal failure. A still-unconfirmed pair is not reissued; switching protagonists does not erase it. No session-wide permanent block for ordinary rejected or timed-out requests, no automatic retry, no new worker or guessed status ABI. Internal invariant failure or invalid worker fingerprints still fail closed.
+
+The keyboard event word now uses a conditional compare-exchange loop with the same acquire/release ordering, retaining the declared Rust 1.88 minimum rather than requiring the renamed atomic update API.
