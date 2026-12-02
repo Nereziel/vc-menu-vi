@@ -17,6 +17,10 @@ const FOCUS_ACTIVE:u64=0x82569A0F4E9DDC34;
 const WANTED_GET:u64=0xF6740262543ACD06;
 const WANTED_CLEAR:u64=0x6D738559B1B46693;
 const VEHICLE_GET:u64=0xE5D157829F6B52FE;
+const SEAT_COUNT:u64=0x00C5E83C65A878C9;
+const SEAT_FREE:u64=0x355B131B1FAD3E4E;
+const SEAT_PED:u64=0x8F49AC9944BF22DD;
+const SEAT_SET:u64=0x61E3F9C208A4F29D;
 const VEHICLE_REPAIR:u64=0x562E51A9867EED7D;
 const ENGINE_HEALTH:u64=0xBC4DDF7E6F240053;
 const BODY_HEALTH:u64=0x81CC3E91BDEEC47A;
@@ -54,10 +58,10 @@ pub(crate) enum Action {
     Health,Stamina,Vitals,Focus,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
     InspectWeapons,MaxSelectedAmmo(u8),TestAcquireWeapon(u8),TestSpawnVehicle(u16,u8),CancelSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
-    VehicleLock(bool),ToggleTyreProtection,
+    VehicleLock(bool),ToggleTyreProtection,MoveSeat(bool),
     InspectStats,SetRank(u8,u8,[u8;2]),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
-    InspectPosition,Coordinates(i32,i32),CancelTeleport,Noon,Midnight,
+    InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
     StartFitnessTrace,ReplayFitness(u64),
     RefillAllVitals,BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
 }
@@ -104,6 +108,8 @@ impl Action {
             Self::VehicleLock(false)=>"Unlock current vehicle",
             Self::VehicleLock(true)=>"Lock current vehicle",
             Self::ToggleTyreProtection=>"Toggle tyre protection",
+            Self::MoveSeat(false)=>"Move to free driver seat",
+            Self::MoveSeat(true)=>"Move to free front passenger seat",
             Self::RepairVehicle=>"Repair current vehicle",
             Self::CleanVehicle=>"Clean current vehicle",
             Self::StartEngine=>"Start engine",
@@ -123,7 +129,7 @@ impl Action {
             Self::GrantCash(10_000)=>"Add $10,000 (transaction)",
             Self::GrantCash(100_000)=>"Add $100,000 (transaction)",
             Self::GrantCash(1_000_000)=>"Add $1,000,000 (transaction)",
-            Self::GrantCash(_)=>"Invalid cash amount",
+            Self::GrantCash(_)=>"Add selected cash (transaction)",
             Self::Waypoint=>"Teleport to map waypoint",
             Self::Forward=>"Forward 5 m (experimental)",
             Self::SavePosition(_)=>"Save current position in slot",
@@ -133,6 +139,8 @@ impl Action {
             Self::InspectPosition=>"Refresh current position",
             Self::Coordinates(..)=>"Teleport to X/Y (ground)",
             Self::CancelTeleport=>"Cancel teleport / clear focus",
+            Self::InspectClock=>"Refresh game clock",
+            Self::SetClock(..)=>"Apply selected game time",
             Self::Noon=>"Set time to 12:00",
             Self::Midnight=>"Set time to 00:00",
         }
@@ -164,6 +172,7 @@ impl Action {
             Self::MaxOwnedAmmo=>equipment::REQUIRED,
             Self::VehicleLock(_)=>&[VEHICLE_GET,LOCK_GET,LOCK_SET],
             Self::ToggleTyreProtection=>&[VEHICLE_GET,TYRES_BURST_GET,TYRES_BURST_SET],
+            Self::MoveSeat(_)=>&[HEALTH_GET,VEHICLE_GET,MODEL_GET,MODEL_BOAT,MODEL_TRAIN,SPEED,IN_AIR,SEAT_COUNT,SEAT_FREE,SEAT_PED,SEAT_SET],
             Self::CleanVehicle=>&[VEHICLE_GET,VEHICLE_DIRT],
             Self::StartEngine=>&[VEHICLE_GET,VEHICLE_ENGINE],
             Self::RefillFuel=>&[VEHICLE_GET,VEHICLE_FUEL],
@@ -184,7 +193,8 @@ impl Action {
             Self::ClearPosition(_)=>&[],
             Self::Coordinates(..)=>teleport::COORD_REQUIRED,
             Self::CancelTeleport=>teleport::CANCEL_REQUIRED,
-            Self::Noon|Self::Midnight=>&[CLOCK_HOUR,CLOCK_MINUTE,CLOCK_SET],
+            Self::InspectClock=>&[CLOCK_HOUR,CLOCK_MINUTE],
+            Self::Noon|Self::Midnight|Self::SetClock(..)=>&[CLOCK_HOUR,CLOCK_MINUTE,CLOCK_SET],
         }
     }
 }
@@ -230,6 +240,72 @@ fn check_vehicle(s:&Session<'_>,p:Player,v:Guid)->Result<(),&'static str>{
     s.check_player(p)?;
     if vehicle(s,p)?!=v{return Err("Current vehicle changed.");}
     Ok(())
+}
+// Scarlett model/seat APIs use full-width model keys and signed seat indices.
+// A seat switch is restricted to the currently occupied, stopped vehicle and
+// never displaces an NPC, even if a script changes seat occupancy.
+fn move_seat(s:&Session<'_>,p:Player,passenger:bool)->Result<&'static str,&'static str>{
+    let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
+    if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
+    let v=vehicle(s,p)?;
+    let model=s.call(MODEL_GET,&v.0,1)?[0];
+    if model==0||model==u64::MAX||s.flag(MODEL_BOAT,&[model])?||s.flag(MODEL_TRAIN,&[model])?{
+        return Err("Seat switching unavailable for this model.");
+    }
+    let count=s.scalar(SEAT_COUNT,&[model])?;
+    if !(1..=64).contains(&count)||(passenger&&count<2){return Err("Requested seat does not exist.");}
+    let seat=if passenger{0}else{u64::MAX};
+    let [a,b]=v.0;
+    let args=[a,b,seat];
+    if s.optional_guid(SEAT_PED,&args)?==Some(p.ped){return Ok("Player already occupies selected seat.");}
+    if s.optional_guid(SEAT_PED,&args)?.is_some()||!s.flag(SEAT_FREE,&args)?{return Err("Selected seat occupied or unavailable.");}
+    check_vehicle(s,p,v)?;
+    if s.flag(IN_AIR,&v.0)?||!(0.0..=0.5).contains(&s.float(SPEED,&v.0)?){
+        return Err("Stop the vehicle on the ground first.");
+    }
+    if s.optional_guid(SEAT_PED,&args)?.is_some()||!s.flag(SEAT_FREE,&args)?{return Err("Selected seat no longer free.");}
+    check_vehicle(s,p,v)?;
+    let [lo,hi]=p.ped.0;
+    s.call(SEAT_SET,&[lo,hi,a,b,seat],0)?;
+    check_vehicle(s,p,v)?;
+    if s.optional_guid(SEAT_PED,&args)?==Some(p.ped){Ok("Selected seat occupancy verified.")}
+    else{Err("Seat change not confirmed by occupant readback.")}
+}
+type Clock=[u8;2];
+static CLOCK_VIEW:std::sync::Mutex<Option<(Player,Clock)>>=std::sync::Mutex::new(None);
+fn valid_clock(hour:u8,minute:u8)->bool{hour<24&&minute<60}
+fn read_clock(s:&Session<'_>,p:Player)->Result<Clock,&'static str>{
+    s.check_player(p)?;
+    // Read hour around minute to avoid combining samples across rollover.
+    for _ in 0..2{
+        let h=s.scalar(CLOCK_HOUR,&[])?;
+        let m=s.scalar(CLOCK_MINUTE,&[])?;
+        let h2=s.scalar(CLOCK_HOUR,&[])?;
+        if h>23||h2>23||m>59{return Err("Invalid clock readback.");}
+        if h==h2{
+            s.check_player(p)?;
+            let clock=[h as u8,m as u8];
+            *CLOCK_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some((p,clock));
+            return Ok(clock);
+        }
+    }
+    Err("Game clock changed during sample.")
+}
+pub(crate) fn sampled_clock(player:Option<Player>)->Option<Clock>{
+    (*CLOCK_VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|(p,_)|Some(*p)==player).map(|(_,clock)|clock)
+}
+fn refresh_clock(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    *CLOCK_VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
+    read_clock(s,p)?;
+    Ok("Game time sampled.")
+}
+fn set_clock(s:&Session<'_>,p:Player,hour:u8,minute:u8)->Result<&'static str,&'static str>{
+    if !valid_clock(hour,minute){return Err("Invalid game time.");}
+    s.check_player(p)?;
+    *CLOCK_VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
+    s.call(CLOCK_SET,&[u64::from(hour),u64::from(minute),0,1],0)?;
+    if read_clock(s,p)?==[hour,minute]{Ok("Selected game time verified.")}
+    else{Err("Game time request issued; immediate readback differs.")}
 }
 const HEALTH_PAIRS:[(u64,u64);3]=[(ENGINE_HEALTH,ENGINE_HEALTH_SET),(BODY_HEALTH,BODY_HEALTH_SET),(TANK_HEALTH,TANK_HEALTH_SET)];
 fn normalized_vehicle_health(v:f32)->bool{(0.0..=1.01).contains(&v)}
@@ -442,6 +518,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             if s.scalar(LOCK_GET,&v.0)?!=wanted{return Err("Door lock readback differs.");}
             Ok(if lock{"Current vehicle locked (state 2)."}else{"Current vehicle unlocked (state 1)."})
         },
+        Action::MoveSeat(passenger)=>move_seat(s,p,passenger),
         Action::ToggleTyreProtection=>{
             let v=vehicle(s,p)?;
             let burst=s.flag(TYRES_BURST_GET,&v.0)?;
@@ -502,13 +579,10 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             if s.flag(CAN_DAMAGE,&e.0)?==before { return Err("Invincibility readback unchanged."); }
             Ok(if before {"Invincibility enabled (one-shot)."} else {"Invincibility disabled."})
         },
-        Action::Noon|Action::Midnight=>{
-            let hour=if action==Action::Noon {12} else {0};
-            s.call(CLOCK_SET,&[hour,0,0,1],0)?;
-            if s.scalar(CLOCK_HOUR,&[])?==hour as u32 && s.scalar(CLOCK_MINUTE,&[])?==0 {
-                Ok("Clock verified.")
-            } else { Ok("Clock request issued; immediate readback differs.") }
-        },
+        Action::InspectClock=>refresh_clock(s,p),
+        Action::SetClock(hour,minute)=>set_clock(s,p,hour,minute),
+        Action::Noon=>set_clock(s,p,12,0),
+        Action::Midnight=>set_clock(s,p,0,0),
     }
 }
 
@@ -547,6 +621,10 @@ mod tests{
         let diag=config::Settings{diagnostics:true,..off};
         assert!(!Action::TestAcquireWeapon(0).allowed(diag));
         assert!(!Action::Focus.allowed(diag));
+    }
+    #[test] fn clock_bounds(){
+        assert!(valid_clock(0,0));assert!(valid_clock(23,59));
+        assert!(!valid_clock(24,0));assert!(!valid_clock(12,60));
     }
     #[test] fn scarlett_vehicle_health_is_normalized(){
         assert!(normalized_vehicle_health(0.0));

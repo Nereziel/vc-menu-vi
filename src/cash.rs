@@ -13,7 +13,20 @@ const INVALID_TRANSACTION:u32=0x0AB3_CD80;
 const BATCH:i64=100_000;
 const MAX_BALANCE:i64=2_000_000_000;
 const MAX_GRANT:i64=1_000_000;
-pub(crate) const AMOUNTS:[u32;5]=[100,1_000,10_000,100_000,1_000_000];
+pub(crate) const MIN_GRANT:u32=100;
+pub(crate) const GRANT_STEPS:[u32;4]=[100,1_000,10_000,100_000];
+pub(crate) fn valid_amount(amount:u32)->bool{
+    (MIN_GRANT..=MAX_GRANT as u32).contains(&amount) && amount%MIN_GRANT==0
+}
+pub(crate) fn adjust_amount(amount:u32,step:u32,direction:i32)->u32{
+    (i64::from(amount)+i64::from(step)*i64::from(direction.signum())).clamp(i64::from(MIN_GRANT),MAX_GRANT) as u32
+}
+pub(crate) fn amount_label(amount:u32)->String{
+    let digits=amount.to_string();
+    let mut out=String::from("$");
+    for (i,c) in digits.chars().enumerate(){if i>0&&(digits.len()-i)%3==0{out.push(',');}out.push(c);}
+    out
+}
 
 #[repr(C)]
 struct CashReward { hash:u32,amount:f32,flags:u32 }
@@ -187,7 +200,7 @@ fn submit_batch(s:&Session<'_>,w:&Workers,j:&mut Job)->Result<(),&'static str>{
     Ok(())
 }
 pub(crate) fn grant(s:&Session<'_>,p:Player,amount:u32)->Result<&'static str,&'static str>{
-    if !AMOUNTS.contains(&amount) { return Err("Invalid cash amount."); }
+    if !valid_amount(amount) { return Err("Cash must be $100-$1,000,000 in multiples of $100."); }
     if !can_grant() { return Err(if !available(){unavailable_reason()}else{"Cash transaction pending or cooling down."}); }
     let w=workers()?;
     w.check(s)?;
@@ -236,7 +249,13 @@ pub(crate) fn tick(s:&Session<'_>)->Option<String>{
 mod tests {
     use super::*;
     #[test] fn amounts_and_limits(){
-        assert_eq!(AMOUNTS[0..2],[100,1000]);
+        for amount in [100,1000,1500,12_300,1_000_000]{assert!(valid_amount(amount));}
+        for amount in [0,99,101,1_000_100,u32::MAX]{assert!(!valid_amount(amount));}
+        assert_eq!(adjust_amount(100,1000,-1),100);
+        assert_eq!(adjust_amount(999_900,100_000,1),1_000_000);
+        assert_eq!(adjust_amount(1000,100,1),1100);
+        assert_eq!(amount_label(1_000_000),"$1,000,000");
+        assert_eq!(amount_label(100),"$100");
         assert_eq!(batch(0,100),Some((100,100)));
         assert_eq!(batch(200,1000),Some((1000,1200)));
         assert_eq!(batch(200,1_000_000),Some((100_000,100_200)));

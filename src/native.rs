@@ -425,7 +425,11 @@ pub(crate) fn submit(action:Action) {
     let Ok(mut p)=PENDING.try_lock() else { status("Script mailbox busy."); return; };
     if p.is_some() { status("An action is already queued."); return; }
     *p=Some(Request { action,target:Some(target),queued:Instant::now() });
-    status(format!("Queued: {}",action.label()));
+    status(match action{
+        Action::GrantCash(amount)=>format!("Queued: add {} (transaction)",crate::cash::amount_label(amount)),
+        Action::SetClock(h,m)=>format!("Queued: set game time to {h:02}:{m:02}"),
+        _=>format!("Queued: {}",action.label()),
+    });
 }
 
 struct Execution;

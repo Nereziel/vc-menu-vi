@@ -4,6 +4,7 @@
 use crate::native::{Player,Session};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
+const CURRENT_WEAPON:u64=0x465FE2ABC5781BB4;
 const VALID:u64=0xA30CCB4C6C838EE9;
 const OWNED:u64=0x770BD74372134FD0;
 const GUN:u64=0x114246A28FA41D68;
@@ -13,6 +14,7 @@ const AMMO_GET:u64=0xAA86B93EC62DDFCE;
 const AMMO_SET:u64=0xEE189281A02E1E0F;
 pub(crate) const REQUIRED:&[u64]=&[HEALTH_GET,VALID,OWNED,GUN,AMMO_TYPE,AMMO_MAX,AMMO_GET,AMMO_SET];
 pub(crate) const INSPECT_REQUIRED:&[u64]=&[HEALTH_GET,VALID,OWNED,GUN,AMMO_TYPE,AMMO_MAX,AMMO_GET];
+pub(crate) const CURRENT_REQUIRED:&[u64]=&[HEALTH_GET,CURRENT_WEAPON,VALID,OWNED,GUN,AMMO_TYPE,AMMO_MAX,AMMO_GET,AMMO_SET];
 pub(crate) const CATEGORIES:[&str;8]=["Pistols","Revolvers","SMGs","Shotguns","Rifles","Marksman rifles","Sniper rifles","Machine guns"];
 
 // PS5 candidate keys cross-checked at runtime with Scarlett's weapon natives.
@@ -115,22 +117,47 @@ pub(crate) fn max_owned(s:&Session<'_>,p:Player)->Result<&'static str,&'static s
     if targets.is_empty(){return Err("No owned catalog firearms with readable ammo capacity.");}
     apply_targets(s,p,&targets)
 }
+fn current_weapon(s:&Session<'_>,p:Player)->Result<Option<u32>,&'static str>{
+    let [a,b]=p.ped.0;
+    let mut weapon=0u32;
+    if s.flag(CURRENT_WEAPON,&[a,b,&mut weapon as *mut u32 as u64,0,1])?
+        && weapon!=0 && weapon!=u32::MAX{Ok(Some(weapon))}else{Ok(None)}
+}
+// Shared write path for all, selected, and currently equipped owned firearms.
+// The setter raises reserve ammo and caps it in the game's own inventory path.
+fn raise_target(s:&Session<'_>,p:Player,t:Target,require_current:bool)->Result<bool,&'static str>{
+    s.check_player(p)?;
+    if target(s,p,t.weapon)?!=Some(t){return Err("Owned firearm or ammo capacity changed; earlier writes may have applied.");}
+    let before=current(s,p,t.ammo)?;
+    if require_current && current_weapon(s,p)?!=Some(t.weapon){return Ok(false);}
+    if before<t.max{
+        s.check_player(p)?;
+        let [a,b]=p.ped.0;
+        // The fourth logical argument (reason) is zero in the upstream in-game test.
+        invalidate();
+        s.call(AMMO_SET,&[a,b,u64::from(t.ammo),t.max as u64,0],0)?;
+        s.check_player(p)?;
+        if current(s,p,t.ammo)?<t.max{return Err("Ammo maximum not confirmed; earlier writes may have applied.");}
+    }
+    Ok(true)
+}
 fn apply_targets(s:&Session<'_>,p:Player,targets:&[Target])->Result<&'static str,&'static str>{
     // Validate every planned reserve before writing; overlapping ammo pools are merged.
     for t in targets{current(s,p,t.ammo)?;}
-    let [a,b]=p.ped.0;
-    for t in targets{
-        s.check_player(p)?;
-        if target(s,p,t.weapon)?!=Some(*t){return Err("Owned weapon or ammo capacity changed; earlier writes may have applied.");}
-        let before=current(s,p,t.ammo)?;
-        if before<t.max{
-            // The fourth logical argument (reason) is zero in the upstream in-game test.
-            s.call(AMMO_SET,&[a,b,u64::from(t.ammo),t.max as u64,0],0)?;
-            if current(s,p,t.ammo)?<t.max{return Err("Ammo maximum not confirmed; earlier types may have refilled.");}
-        }
-    }
+    for &t in targets{raise_target(s,p,t,false)?;}
     s.check_player(p)?;
     Ok("Selected readable owned firearm reserves verified at capacity.")
+}
+// Unarmed, melee, invalid or unsupported weapons are skipped rather than
+// repeatedly calling an ambiguous current-weapon refill handler.
+pub(crate) fn refill_current(s:&Session<'_>,p:Player)->Result<bool,&'static str>{
+    s.preflight(CURRENT_REQUIRED)?;
+    alive(s,p)?;
+    let Some(w)=current_weapon(s,p)? else{return Ok(false);};
+    let Some(t)=target(s,p,w)? else{return Ok(false);};
+    let result=raise_target(s,p,t,true)?;
+    s.check_player(p)?;
+    Ok(result)
 }
 #[derive(Clone,Copy,Debug)]
 enum State {Unknown,Unavailable,NotOwned,Owned,Reserve(i32,i32)}
