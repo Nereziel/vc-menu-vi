@@ -2,7 +2,6 @@
 use crate::{acquisition,assist,cash,config,equipment,experiments,spawn,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
-const HEALTH_MAX:u64=0x17CDB10CB8FF5BE9;
 const HEALTH_SET:u64=0x742054EA53D89812;
 // The entity maximum getter and ped maximum setter were tested together upstream.
 const ENTITY_HEALTH_MAX:u64=0x92E8F3C3EA28A89F;
@@ -199,13 +198,13 @@ impl Action {
     }
     pub(crate) fn required(self)->&'static [u64] {
         match self {
-            Self::Health=>&[HEALTH_GET,HEALTH_MAX,HEALTH_SET],
+            Self::Health=>&[HEALTH_GET,ENTITY_HEALTH_MAX,HEALTH_SET],
             Self::InspectHealth=>&[HEALTH_GET,ENTITY_HEALTH_MAX],
             Self::SetMaxHealth(..)=>&[HEALTH_GET,ENTITY_HEALTH_MAX,PED_HEALTH_MAX_SET,HEALTH_SET],
             Self::CleanPlayer=>&[HEALTH_GET,PED_CLEAR_BLOOD,PED_CLEAR_DIRT,PED_CLEAR_WETNESS],
             Self::StopEngine=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_ENGINE,VEHICLE_STOPPED,IN_AIR,SPEED,SEAT_PED],
             Self::CloseVehicleDoors=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_DOORS_SHUT,VEHICLE_STOPPED,IN_AIR,SPEED],
-            Self::Stamina=>&[STAMINA_GET,STAMINA_MAX,STAMINA_SET],
+            Self::Stamina=>&[HEALTH_GET,STAMINA_GET,STAMINA_MAX,STAMINA_SET],
             Self::Vitals=>&[HEALTH_GET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::Focus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET,FOCUS_CHARGE],
             Self::InspectFocus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET],
@@ -215,7 +214,7 @@ impl Action {
             Self::TestSpawnVehicle(..)=>spawn::REQUIRED,
             Self::CancelSpawn=>&[],
             Self::ClearWanted=>&[WANTED_GET,WANTED_CLEAR],
-            Self::RefillAllVitals=>&[HEALTH_GET,HEALTH_MAX,HEALTH_SET,STAMINA_GET,STAMINA_MAX,STAMINA_SET,VITAL_GET,VITAL_MAX,VITAL_SET],
+            Self::RefillAllVitals=>&[HEALTH_GET,ENTITY_HEALTH_MAX,HEALTH_SET,STAMINA_GET,STAMINA_MAX,STAMINA_SET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::BoostCapacities(_)=>stats::WRITE,
             Self::ToggleAssist(mode)=>mode.required(),
             Self::EnableSurvivalAssists=>Self::RefillAllVitals.required(),
@@ -443,18 +442,53 @@ pub(crate) fn adjust_health_target(value:u32,direction:i32)->u32{
 fn invalidate_health(){
     *HEALTH_VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
 }
-fn read_health(s:&Session<'_>,p:Player)->Result<HealthSample,&'static str>{
+fn valid_health_sample([current,maximum]:HealthSample)->bool{
+    (1..=1_000_000).contains(&current)&&(1..=1_000_000).contains(&maximum)
+}
+fn health_values(s:&Session<'_>,p:Player)->Result<HealthSample,&'static str>{
     s.check_player(p)?;
     let [a,b]=p.ped.0;
-    let current=s.scalar(HEALTH_GET,&p.ped.0)?;
-    let maximum=s.scalar(ENTITY_HEALTH_MAX,&[a,b,0])?;
+    let sample=[s.scalar(HEALTH_GET,&p.ped.0)?,s.scalar(ENTITY_HEALTH_MAX,&[a,b,0])?];
     s.check_player(p)?;
-    if current==0||current>1_000_000||!(1..=1_000_000).contains(&maximum){
-        return Err("Player dead or runtime health unavailable.");
-    }
-    let sample=[current,maximum];
+    if !valid_health_sample(sample){return Err("Player dead or runtime health unavailable.");}
+    Ok(sample)
+}
+fn read_health(s:&Session<'_>,p:Player)->Result<HealthSample,&'static str>{
+    let sample=health_values(s,p)?;
     *HEALTH_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some((p,sample,std::time::Instant::now()));
     Ok(sample)
+}
+// Use the same verified entity maximum as the max-health editor. Never
+// reduce current health when a temporary buff places it above that maximum.
+fn refill_health(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    let [current,maximum]=health_values(s,p)?;
+    if current>=maximum{return Ok("Health already at or above runtime maximum.");}
+    s.check_player(p)?;
+    // Recheck immediately before the write rather than using a UI sample.
+    let [current,live_max]=health_values(s,p)?;
+    if live_max!=maximum{return Err("Runtime maximum changed; no health write issued.");}
+    if current>=live_max{return Ok("Health already at or above runtime maximum.");}
+    let [a,b]=p.ped.0;
+    invalidate_health();
+    s.call(HEALTH_SET,&[a,b,u64::from(live_max),0,0,0,0],0)?;
+    let [after,after_max]=health_values(s,p)
+        .map_err(|_|"Health refill requested; readback unavailable.")?;
+    if after_max!=live_max||after<after_max{return Err("Health refill not confirmed against runtime maximum.");}
+    Ok("Health refill verified against runtime maximum.")
+}
+fn valid_stamina_sample(current:f32,max:f32)->bool{
+    (0.0..=100_000.0).contains(&current)&&(0.01..=100_000.0).contains(&max)
+}
+fn stamina_values(s:&Session<'_>,p:Player)->Result<(f32,f32),&'static str>{
+    s.check_player(p)?;
+    if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?){
+        return Err("Player dead or health unavailable.");
+    }
+    let current=s.float(STAMINA_GET,&p.ped.0)?;
+    let max=s.float(STAMINA_MAX,&p.ped.0)?;
+    s.check_player(p)?;
+    if !valid_stamina_sample(current,max){return Err("Stamina scale unavailable.");}
+    Ok((current,max))
 }
 pub(crate) fn sampled_health(player:Option<Player>)->Option<HealthSample>{
     (*HEALTH_VIEW.lock().unwrap_or_else(|e|e.into_inner()))
@@ -748,25 +782,17 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::CleanPlayer=>clean_player(s,p),
         Action::StopEngine=>stopped_vehicle_action(s,p,true),
         Action::CloseVehicleDoors=>stopped_vehicle_action(s,p,false),
-        Action::Health=>{
-            let max=s.scalar(HEALTH_MAX,&p.ped.0)? as i32;
-            let current=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
-            if !(1..=1_000_000).contains(&max) || current<=0 { return Err("Player dead or health unavailable."); }
-            if current<max {
-                s.check_player(p)?;
-                s.call(HEALTH_SET,&[lo,hi,max as u64,0,0,0,0],0)?;
-                if (s.scalar(HEALTH_GET,&p.ped.0)? as i32)<max { return Err("Health refill not confirmed."); }
-            }
-            Ok("Health verified.")
-        },
+        Action::Health=>refill_health(s,p),
         Action::Stamina=>{
-            let max=s.float(STAMINA_MAX,&p.ped.0)?;
-            let current=s.float(STAMINA_GET,&p.ped.0)?;
-            if !(0.01..=100_000.0).contains(&max) || current<0.0 { return Err("Stamina scale unavailable."); }
+            let (current,max)=stamina_values(s,p)?;
             if current<max*0.98 {
                 s.check_player(p)?;
+                // Preserve the existing upstream fractional argument. Do not
+                // retry a setter whose units have not been independently proven.
                 s.call(STAMINA_SET,&[lo,hi,u64::from(1.0f32.to_bits())],0)?;
-                if s.float(STAMINA_GET,&p.ped.0)?<max*0.98 { return Err("Stamina refill not confirmed."); }
+                let (after,after_max)=stamina_values(s,p)
+                    .map_err(|_|"Stamina refill requested; readback unavailable.")?;
+                if after<after_max*0.98{return Err("Stamina refill not confirmed.");}
             }
             Ok("Stamina verified.")
         },
@@ -1015,6 +1041,20 @@ mod tests{
         assert_eq!(seat_label(0),"Driver");
         assert!(!Action::InspectSeats.experimental());
         assert!(!Action::MoveSeat(Guid([1,2]),1).experimental());
+    }
+    #[test] fn resource_refills_use_validated_live_values(){
+        assert!(valid_health_sample([200,100]));
+        assert!(valid_health_sample([1,100]));
+        assert!(!valid_health_sample([0,100]));
+        assert!(!valid_health_sample([100,0]));
+        assert!(!valid_health_sample([u32::MAX,100]));
+        assert!(valid_stamina_sample(0.0,100.0));
+        assert!(!valid_stamina_sample(f32::NAN,100.0));
+        assert!(!valid_stamina_sample(100.0,0.0));
+        assert!(!valid_stamina_sample(-1.0,100.0));
+        assert!(Action::Health.required().contains(&ENTITY_HEALTH_MAX));
+        assert!(Action::RefillAllVitals.required().contains(&ENTITY_HEALTH_MAX));
+        assert!(Action::Stamina.required().contains(&HEALTH_GET));
     }
     #[test] fn health_editor_bounds(){
         assert!(!valid_health_target(99));

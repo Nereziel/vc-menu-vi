@@ -4,6 +4,8 @@ use crate::native::{Guid,Player,Session};
 use std::{fs,io::{self,Read,Write},path::{Path,PathBuf},sync::{Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 
 const VEHICLE:u64=0xE5D157829F6B52FE;
+const IN_VEHICLE:u64=0xD86446245C11B5F8;
+const ANY_VEHICLE:u64=0xE2DA35F466854298;
 const COORDS:u64=0x6C660BB25792A0F9;
 const HEADING:u64=0x91D0AAF83DCF226A;
 const FORWARD:u64=0xA44F6468DBED263F;
@@ -25,16 +27,16 @@ const IN_WATER:u64=0x53BB98DC221A3EDA;
 const IS_PED:u64=0xD225B15A307E896E;
 const VISIBLE:u64=0x805BFB3500369134;
 
-pub(crate) const WAYPOINT_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,ACTIVE_WAYPOINT,WAYPOINT,
+pub(crate) const WAYPOINT_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS,HEADING,ACTIVE_WAYPOINT,WAYPOINT,
     FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,GROUND,MOVE];
-pub(crate) const FORWARD_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,FORWARD,
+pub(crate) const FORWARD_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS,HEADING,FORWARD,
     FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,MOVE];
-pub(crate) const SAVE_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING];
-pub(crate) const RETURN_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,FOCUS,CLEAR_FOCUS,
+pub(crate) const SAVE_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS,HEADING];
+pub(crate) const RETURN_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS,HEADING,FOCUS,CLEAR_FOCUS,
     COLLISION_REQUEST,COLLISION_READY,MOVE];
 pub(crate) const CANCEL_REQUIRED:&[u64]=&[CLEAR_FOCUS];
-pub(crate) const COORD_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,GROUND,MOVE];
-pub(crate) const COMPANION_REQUIRED:&[u64]=&[VEHICLE,COORDS,HEADING,SECONDARY,HEALTH,ON_FOOT,IN_AIR,IN_WATER,IS_PED,VISIBLE,
+pub(crate) const COORD_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS,HEADING,FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,GROUND,MOVE];
+pub(crate) const COMPANION_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,COORDS,HEADING,SECONDARY,HEALTH,ON_FOOT,IN_AIR,IN_WATER,IS_PED,VISIBLE,
     FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,GROUND,MOVE];
 pub(crate) const SLOT_COUNT:u8=4;
 pub(crate) const XY_LIMIT:i32=99_999;
@@ -210,7 +212,29 @@ fn valid_xy(x:i32,y:i32)->bool{
 struct CompanionAnchor {ped:Guid,position:Vec3}
 #[derive(Clone,Copy)]
 struct Job { player:Player,entity:Guid,position:Vec3,heading:f32,ground:bool,companion:Option<CompanionAnchor>,
-    started:Instant,placed:Option<Instant>,samples:u8,next_poll:Instant }
+    started:Instant,placed:Option<Instant>,ready:ReadySamples,next_poll:Instant }
+// A ready collision query is not sufficient if the ground surface changes
+// while streaming. Keep the span across the entire consecutive run.
+#[derive(Clone,Copy,Default)]
+struct ReadySamples { count:u8,span:Option<[f32;2]> }
+impl ReadySamples{
+    fn reset(&mut self){*self=Self::default();}
+    fn record(&mut self,z:Option<f32>)->bool{
+        if let Some(z)=z{
+            if !z.is_finite(){self.reset();return false;}
+            let [low,high]=self.span.unwrap_or([z,z]);
+            let (low,high)=(low.min(z),high.max(z));
+            if high-low>0.5{
+                self.reset();
+                self.span=Some([z,z]);
+            }else{
+                self.span=Some([low,high]);
+            }
+        }
+        self.count=self.count.saturating_add(1);
+        self.count>=3
+    }
+}
 static JOB:Mutex<Option<Job>>=Mutex::new(None);
 static BUSY:AtomicBool=AtomicBool::new(false);
 static CLEANUP:AtomicBool=AtomicBool::new(false);
@@ -218,8 +242,30 @@ pub(crate) fn busy()->bool { BUSY.load(Ordering::Acquire)||CLEANUP.load(Ordering
 pub(crate) fn has_saved(player:Player,slot:u8)->bool {saved(player,slot).is_some()}
 pub(crate) fn has_previous(player:Player)->bool {previous(player).is_some()}
 fn target(s:&Session<'_>,p:Player)->Result<Guid,&'static str>{
+    s.check_player(p)?;
+    if !(1..=1_000_000).contains(&s.scalar(HEALTH,&p.ped.0)?){
+        return Err("Player dead or health unavailable.");
+    }
     let [a,b]=p.ped.0;
-    Ok(s.optional_guid(VEHICLE,&[a,b,0])?.unwrap_or(p.ped))
+    let entity=match s.optional_guid(VEHICLE,&[a,b,0])?{
+        Some(vehicle)=>{
+            let [lo,hi]=vehicle.0;
+            if !s.flag(IN_VEHICLE,&[a,b,lo,hi,0,0,0])?{
+                return Err("Vehicle transition in progress; wait before teleporting.");
+            }
+            vehicle
+        },
+        None=>{
+            // The upstream probe includes get-in transitions (last flag true).
+            // Do not move the ped alone if its vehicle association is ambiguous.
+            if s.flag(ANY_VEHICLE,&[a,b,0,0,1])?{
+                return Err("Player vehicle unavailable or entry in progress.");
+            }
+            p.ped
+        },
+    };
+    s.check_player(p)?;
+    Ok(entity)
 }
 fn ground_foot(s:&Session<'_>,ped:Guid)->Result<bool,&'static str>{
     Ok((1..=1_000_000).contains(&s.scalar(HEALTH,&ped.0)?)
@@ -354,7 +400,7 @@ pub(crate) fn begin(s:&Session<'_>,p:Player,d:Destination)->Result<&'static str,
     }
     let now=Instant::now();
     *JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(Job{
-        player:p,entity:e,position,heading,ground,companion,started:now,placed:None,samples:0,next_poll:now
+        player:p,entity:e,position,heading,ground,companion,started:now,placed:None,ready:ReadySamples::default(),next_poll:now
     });
     BUSY.store(true,Ordering::Release);
     Ok("Loading teleport destination; cancel if necessary.")
@@ -373,8 +419,11 @@ pub(crate) fn cancel(s:&Session<'_>)->Result<&'static str,&'static str>{
     Ok("Teleport cancelled; streaming focus cleared.")
 }
 fn step(s:&Session<'_>,j:&mut Job)->Result<Option<&'static str>,&'static str>{
-    if j.started.elapsed()>Duration::from_secs(12) {
-        return Err(if j.placed.is_some() {"Teleport readback timed out."} else {"Destination loading timed out; no move issued."});
+    if j.placed.is_none()&&j.started.elapsed()>Duration::from_secs(12){
+        return Err("Destination loading timed out; no move issued.");
+    }
+    if j.placed.is_some_and(|at|at.elapsed()>Duration::from_secs(1)){
+        return Err("Teleport issued, position readback timed out.");
     }
     if Instant::now()<j.next_poll { return Ok(None); }
     j.next_poll=Instant::now()+Duration::from_millis(100);
@@ -382,9 +431,11 @@ fn step(s:&Session<'_>,j:&mut Job)->Result<Option<&'static str>,&'static str>{
     if target(s,j.player)?!=j.entity { return Err("Player or current vehicle changed."); }
     if let Some(t)=j.placed {
         if t.elapsed()<Duration::from_millis(150) { return Ok(None); }
+        // A setter is issued only once. Give the simulation a bounded window
+        // to expose the new position rather than failing on its first sample.
         return if coords(s,j.entity)?.distance(j.position)<5.0 {
             Ok(Some("Teleport position verified."))
-        } else { Err("Teleport issued, position readback differs.") };
+        } else { Ok(None) };
     }
     let [x,y]=j.position.slots();
     s.call(COLLISION_REQUEST,&[x,y],0)?;
@@ -398,18 +449,19 @@ fn step(s:&Session<'_>,j:&mut Job)->Result<Option<&'static str>,&'static str>{
         let mut normal=Vec3::new(f32::NAN,f32::NAN,f32::NAN);
         if !s.flag(GROUND,&[a,b,&mut z as *mut f32 as u64,&mut normal as *mut Vec3 as u64])?
             || !z.is_finite() || z.abs()>=10_000.0 {
-            j.samples=0; return Ok(None);
+            j.ready.reset(); return Ok(None);
         }
         let offset=if j.entity==j.player.ped {0.5} else {1.0};
         j.position.z=z+offset;
         if j.companion.is_some_and(|a|!companion_ground_matches(a,j.position.z)){
-            j.samples=0;return Ok(None);
+            j.ready.reset();return Ok(None);
         }
     }
     let [a,b]=j.position.slots();
-    if !s.flag(COLLISION_READY,&[a,b])? { j.samples=0; return Ok(None); }
-    j.samples=j.samples.saturating_add(1);
-    if j.samples<3 || j.started.elapsed()<Duration::from_millis(200) { return Ok(None); }
+    if !s.flag(COLLISION_READY,&[a,b])? { j.ready.reset(); return Ok(None); }
+    if !j.ready.record(j.ground.then_some(j.position.z))||j.started.elapsed()<Duration::from_millis(200){
+        return Ok(None);
+    }
     s.check_player(j.player)?;
     if target(s,j.player)?!=j.entity { return Err("Vehicle changed before placement."); }
     // Capture the actual departure just before placement, not when streaming began.
@@ -490,6 +542,29 @@ mod tests {
         assert!(!companion_position_valid(Vec3::new(100.0,200.0,2000.0)));
         assert!(!companion_position_valid(Vec3::new(100.0,200.0,-2000.0)));
         assert!(!companion_position_valid(Vec3::new(0.0,0.0,0.0)));
+    }
+    #[test] fn collision_readiness_requires_three_stable_ground_samples(){
+        let mut ready=ReadySamples::default();
+        assert!(!ready.record(Some(10.0)));
+        assert!(!ready.record(Some(10.3)));
+        // Slow drift across samples must restart the window too.
+        assert!(!ready.record(Some(10.6)));
+        assert_eq!(ready.count,1);
+        assert!(!ready.record(Some(10.8)));
+        assert!(ready.record(Some(10.7)));
+        ready.reset();
+        assert!(!ready.record(Some(f32::NAN)));
+        assert_eq!(ready.count,0);
+        assert!(!ready.record(None));
+        assert!(!ready.record(None));
+        assert!(ready.record(None));
+    }
+    #[test] fn teleport_targets_require_player_and_vehicle_checks(){
+        for required in [WAYPOINT_REQUIRED,FORWARD_REQUIRED,SAVE_REQUIRED,RETURN_REQUIRED,COORD_REQUIRED,COMPANION_REQUIRED]{
+            assert!(required.contains(&HEALTH));
+            assert!(required.contains(&IN_VEHICLE));
+            assert!(required.contains(&ANY_VEHICLE));
+        }
     }
     #[test] fn packed_vector_roundtrip() {
         let p=Vec3::new(-12.0,345.0,7.5); let [a,b]=p.slots();
