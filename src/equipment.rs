@@ -12,60 +12,64 @@ const AMMO_MAX:u64=0x85DF36CC23E9EDD3;
 const AMMO_GET:u64=0xAA86B93EC62DDFCE;
 const AMMO_SET:u64=0xEE189281A02E1E0F;
 pub(crate) const REQUIRED:&[u64]=&[HEALTH_GET,VALID,OWNED,GUN,AMMO_TYPE,AMMO_MAX,AMMO_GET,AMMO_SET];
+pub(crate) const INSPECT_REQUIRED:&[u64]=&[HEALTH_GET,VALID,OWNED,GUN,AMMO_TYPE,AMMO_MAX,AMMO_GET];
+pub(crate) const CATEGORIES:[&str;8]=["Pistols","Revolvers","SMGs","Shotguns","Rifles","Marksman rifles","Sniper rifles","Machine guns"];
 
 // PS5 candidate keys cross-checked at runtime with Scarlett's weapon natives.
 // Only conventional firearms (categories 0..7), not throwables or gadgets.
-const GUNS:[u32;50]=[
-    0x63701876, // Duke 1922
-    0x29EB8AE0, // Fairview Kalinga .50
-    0xB46F4EFE, // Girardi ES18
-    0x362C337E, // Girardi ES9
-    0x5875B5DC, // Klose K17
-    0x58A6DAA2, // Klose K17 MCD
-    0x9FCAD864, // Schlamm DRX
-    0xA0F6D6A7, // Scorpio Nipper .38
-    0x63900E61, // Duke Mustang .357
-    0xB0942FB7, // Hawk & Little .38
-    0x796A1F2A, // Hawk & Little Morgan
-    0xA96D4140, // Scorpio Akulus
-    0x40C2BFB8, // Wortham WCR1
-    0x78F78BAD, // AdB PD-90
-    0x5EA6E528, // BZI Vatra
-    0x3B209582, // Deever Tech DSG
-    0x42A2194A, // Schlamm DW-9
-    0x9B877501, // Vom Feuer VF5
-    0xEDDA1BF8, // Vom Feuer VF5C
-    0x241C85A2, // Wortham W-10
-    0x817F229B, // Zhang Wu Type 9
-    0x73C0E6BD, // Fortune & Son Gorse 425
-    0xF238661C, // Fortune & Son Moreland 850
-    0x2E40179C, // Girardi AZ1200
-    0xA4C51AAE, // Girardi Super400
-    0x218CBD7D, // Girardi Verro
-    0x8A47693C, // Goodwin Comshot 12
-    0x62315124, // Kozlov KVGA-12
-    0x6EE185AC, // Mason & Keen Longshot
-    0xDD26FA33, // Mason & Keen Shortstraw
-    0x3A7F4DE1, // Shrewsbury Drifter
-    0xF6A49C8C, // Shrewsbury Hobo
-    0xD20C3144, // AdB FRA
-    0x298D4E30, // Duke 556
-    0x1CDD313E, // Hillinger Heathen
-    0x01B42DD9, // Kozlov Hind
-    0x5DD5E66D, // Kozlov KZ-59
-    0xB371B958, // Vom Feuer VF-G1
-    0xE685E32F, // Hawk & Little Mediator
-    0xACBF3E81, // Hillinger M306
-    0xCF339C0D, // Hillinger M306 TMR
-    0x77080F3E, // Wortham W-14
-    0x5694B416, // Wortham W-22
-    0xF6F083A9, // Fairview FF-50
-    0x2F824957, // Fairview FF-SR
-    0x13A8DC79, // Fortune & Son Laird 350
-    0x3DB03763, // Shrewsbury SM-69
-    0xC4E9D4ED, // Shrewsbury SMS-01
-    0xD1882243, // AdB M350
-    0xF2FB85F4, // Goodwin LMG 6
+#[derive(Clone,Copy)]
+struct Firearm {hash:u32,name:&'static str,category:u8}
+const GUNS:[Firearm;50]=[
+    Firearm{hash:0x63701876,name:"Duke 1922",category:0},
+    Firearm{hash:0x29EB8AE0,name:"Fairview Kalinga .50",category:0},
+    Firearm{hash:0xB46F4EFE,name:"Girardi ES18",category:0},
+    Firearm{hash:0x362C337E,name:"Girardi ES9",category:0},
+    Firearm{hash:0x5875B5DC,name:"Klose K17",category:0},
+    Firearm{hash:0x58A6DAA2,name:"Klose K17 MCD",category:0},
+    Firearm{hash:0x9FCAD864,name:"Schlamm DRX",category:0},
+    Firearm{hash:0xA0F6D6A7,name:"Scorpio Nipper .38",category:0},
+    Firearm{hash:0x63900E61,name:"Duke Mustang .357",category:1},
+    Firearm{hash:0xB0942FB7,name:"Hawk & Little .38",category:1},
+    Firearm{hash:0x796A1F2A,name:"Hawk & Little Morgan",category:1},
+    Firearm{hash:0xA96D4140,name:"Scorpio Akulus",category:1},
+    Firearm{hash:0x40C2BFB8,name:"Wortham WCR1",category:1},
+    Firearm{hash:0x78F78BAD,name:"AdB PD-90",category:2},
+    Firearm{hash:0x5EA6E528,name:"BZI Vatra",category:2},
+    Firearm{hash:0x3B209582,name:"Deever Tech DSG",category:2},
+    Firearm{hash:0x42A2194A,name:"Schlamm DW-9",category:2},
+    Firearm{hash:0x9B877501,name:"Vom Feuer VF5",category:2},
+    Firearm{hash:0xEDDA1BF8,name:"Vom Feuer VF5C",category:2},
+    Firearm{hash:0x241C85A2,name:"Wortham W-10",category:2},
+    Firearm{hash:0x817F229B,name:"Zhang Wu Type 9",category:2},
+    Firearm{hash:0x73C0E6BD,name:"Fortune & Son Gorse 425",category:3},
+    Firearm{hash:0xF238661C,name:"Fortune & Son Moreland 850",category:3},
+    Firearm{hash:0x2E40179C,name:"Girardi AZ1200",category:3},
+    Firearm{hash:0xA4C51AAE,name:"Girardi Super400",category:3},
+    Firearm{hash:0x218CBD7D,name:"Girardi Verro",category:3},
+    Firearm{hash:0x8A47693C,name:"Goodwin Comshot 12",category:3},
+    Firearm{hash:0x62315124,name:"Kozlov KVGA-12",category:3},
+    Firearm{hash:0x6EE185AC,name:"Mason & Keen Longshot",category:3},
+    Firearm{hash:0xDD26FA33,name:"Mason & Keen Shortstraw",category:3},
+    Firearm{hash:0x3A7F4DE1,name:"Shrewsbury Drifter",category:3},
+    Firearm{hash:0xF6A49C8C,name:"Shrewsbury Hobo",category:3},
+    Firearm{hash:0xD20C3144,name:"AdB FRA",category:4},
+    Firearm{hash:0x298D4E30,name:"Duke 556",category:4},
+    Firearm{hash:0x1CDD313E,name:"Hillinger Heathen",category:4},
+    Firearm{hash:0x01B42DD9,name:"Kozlov Hind",category:4},
+    Firearm{hash:0x5DD5E66D,name:"Kozlov KZ-59",category:4},
+    Firearm{hash:0xB371B958,name:"Vom Feuer VF-G1",category:4},
+    Firearm{hash:0xE685E32F,name:"Hawk & Little Mediator",category:5},
+    Firearm{hash:0xACBF3E81,name:"Hillinger M306",category:5},
+    Firearm{hash:0xCF339C0D,name:"Hillinger M306 TMR",category:5},
+    Firearm{hash:0x77080F3E,name:"Wortham W-14",category:5},
+    Firearm{hash:0x5694B416,name:"Wortham W-22",category:5},
+    Firearm{hash:0xF6F083A9,name:"Fairview FF-50",category:6},
+    Firearm{hash:0x2F824957,name:"Fairview FF-SR",category:6},
+    Firearm{hash:0x13A8DC79,name:"Fortune & Son Laird 350",category:6},
+    Firearm{hash:0x3DB03763,name:"Shrewsbury SM-69",category:6},
+    Firearm{hash:0xC4E9D4ED,name:"Shrewsbury SMS-01",category:6},
+    Firearm{hash:0xD1882243,name:"AdB M350",category:7},
+    Firearm{hash:0xF2FB85F4,name:"Goodwin LMG 6",category:7},
 ];
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -101,19 +105,21 @@ fn current(s:&Session<'_>,p:Player,ammo:u32)->Result<i32,&'static str>{
 }
 pub(crate) fn max_owned(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
     s.preflight(REQUIRED)?;
-    s.check_player(p)?;
-    let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
-    if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
+    alive(s,p)?;
+    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
     let mut targets=Vec::new();
     for w in GUNS{
         s.check_player(p)?;
-        if let Some(t)=target(s,p,w)?{merge(&mut targets,t);}
+        if let Some(t)=target(s,p,w.hash)?{merge(&mut targets,t);}
     }
     if targets.is_empty(){return Err("No owned catalog firearms with readable ammo capacity.");}
+    apply_targets(s,p,&targets)
+}
+fn apply_targets(s:&Session<'_>,p:Player,targets:&[Target])->Result<&'static str,&'static str>{
     // Validate every planned reserve before writing; overlapping ammo pools are merged.
-    for t in &targets{current(s,p,t.ammo)?;}
+    for t in targets{current(s,p,t.ammo)?;}
     let [a,b]=p.ped.0;
-    for t in &targets{
+    for t in targets{
         s.check_player(p)?;
         if target(s,p,t.weapon)?!=Some(*t){return Err("Owned weapon or ammo capacity changed; earlier writes may have applied.");}
         let before=current(s,p,t.ammo)?;
@@ -124,7 +130,56 @@ pub(crate) fn max_owned(s:&Session<'_>,p:Player)->Result<&'static str,&'static s
         }
     }
     s.check_player(p)?;
-    Ok("All readable owned catalog firearm reserves verified at capacity.")
+    Ok("Selected readable owned firearm reserves verified at capacity.")
+}
+#[derive(Clone,Copy,Debug)]
+enum State {Unknown,Unavailable,NotOwned,Owned,Reserve(i32,i32)}
+#[derive(Clone,Copy)]
+struct View {player:Player,states:[State;GUNS.len()],at:std::time::Instant}
+static VIEW:std::sync::Mutex<Option<View>>=std::sync::Mutex::new(None);
+fn alive(s:&Session<'_>,p:Player)->Result<(),&'static str>{
+    s.check_player(p)?;
+    let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
+    if (1..=1_000_000).contains(&health){Ok(())}else{Err("Player dead or health unavailable.")}
+}
+pub(crate) fn category_len(category:u8)->usize{GUNS.iter().filter(|w|w.category==category).count()}
+pub(crate) fn catalog_index(category:u8,ordinal:usize)->Option<u8>{
+    GUNS.iter().enumerate().filter(|(_,w)|w.category==category).nth(ordinal).map(|(i,_)|i as u8)
+}
+pub(crate) fn weapon_name(index:u8)->&'static str{GUNS.get(usize::from(index)).map_or("Unknown",|w|w.name)}
+pub(crate) fn inspect(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    s.preflight(INSPECT_REQUIRED)?;
+    alive(s,p)?;
+    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
+    let mut states=[State::Unknown;GUNS.len()];
+    for (i,w) in GUNS.iter().enumerate(){
+        s.check_player(p)?;
+        states[i]=if !s.flag(VALID,&[u64::from(w.hash)])? || !s.flag(GUN,&[u64::from(w.hash)])?{State::Unavailable}
+        else if !owned(s,p,w.hash)?{State::NotOwned}
+        else if let Some(t)=target(s,p,w.hash)?{State::Reserve(current(s,p,t.ammo)?,t.max)}
+        else{State::Owned};
+    }
+    s.check_player(p)?;
+    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(View{player:p,states,at:std::time::Instant::now()});
+    Ok("Owned firearm catalog sampled; select a firearm to refill its reserve.")
+}
+pub(crate) fn state_label(player:Option<Player>,index:u8)->String{
+    let view=(*VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|Some(v.player)==player && v.at.elapsed()<std::time::Duration::from_secs(30));
+    match view.and_then(|v|v.states.get(usize::from(index)).copied()){
+        Some(State::Unavailable)=>"Sample: unavailable in current build".into(),
+        Some(State::NotOwned)=>"Sample: not owned".into(),
+        Some(State::Owned)=>"Sample: owned; reserve unavailable".into(),
+        Some(State::Reserve(n,max))=>format!("Sample reserve: {n} / {max}"),
+        _=>"Refresh owned firearms first".into(),
+    }
+}
+pub(crate) fn max_selected(s:&Session<'_>,p:Player,index:u8)->Result<&'static str,&'static str>{
+    s.preflight(REQUIRED)?;
+    alive(s,p)?;
+    let w=GUNS.get(usize::from(index)).ok_or("Unknown firearm index.")?;
+    let t=target(s,p,w.hash)?.ok_or("Selected firearm not owned or reserve unavailable.")?;
+    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
+    apply_targets(s,p,&[t])
 }
 #[cfg(test)]
 mod tests{
@@ -138,7 +193,9 @@ mod tests{
         assert_eq!(v,vec![Target{ammo:1,max:100,weapon:11},Target{ammo:2,max:30,weapon:13}]);
     }
     #[test] fn catalog_contains_unique_nonzero_keys(){
-        assert!(GUNS.iter().all(|w|*w!=0));
-        for (i,w) in GUNS.iter().enumerate(){assert!(!GUNS[..i].contains(w));}
+        assert!(GUNS.iter().all(|w|w.hash!=0));
+        for (i,w) in GUNS.iter().enumerate(){assert!(!GUNS[..i].iter().any(|old|old.hash==w.hash));}
+        assert_eq!((0..8).map(category_len).sum::<usize>(),GUNS.len());
+        for c in 0..8{assert!(catalog_index(c,category_len(c)).is_none());}
     }
 }

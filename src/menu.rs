@@ -1,5 +1,5 @@
 //! Compact, categorized, in-process Win32 UI. Insert opens and closes it.
-use crate::{assist,cash,experiments,native,stats,teleport,trainer::Action};
+use crate::{assist,cash,equipment,experiments,native,stats,teleport,trainer::{self,Action}};
 use std::sync::Mutex;
 use std::time::{Duration,Instant};
 use windows_sys::Win32::{
@@ -17,17 +17,18 @@ const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,Assists,Statistics,Fitness,Cash,Vehicle,VehicleProtection,Teleport,Locations,Coordinates,Equipment,World,Experiments,FitnessTest }
+enum Page { Home,Player,Assists,Statistics,Fitness,Cash,Vehicle,VehicleProtection,Teleport,Locations,Coordinates,Equipment,FirearmCatalog,World,Experiments,FitnessTest,FocusTest }
 impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",
-            Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",
-            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleProtection=>"Vehicle protection",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
+            Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",Self::FocusTest=>"Special ability test",
+            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleProtection=>"Vehicle protection",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::FirearmCatalog=>"Owned firearms",Self::World=>"World"}
     }
 }
 #[derive(Clone,Copy)]
 enum Item { Page(Page),Action(Action),Rank(u8),Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,
     Slot,SlotInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,
+    FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,MaxSelectedAmmo,
     TraceToggle,TraceState,TraceLast,Replay,SampleBefore,SampleAfter,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
@@ -39,9 +40,10 @@ const ASSISTS:&[Item]=&[Item::Action(Action::EnableSurvivalAssists),Item::Action
     Item::Action(Action::ToggleAssist(assist::Mode::Vitals)),Item::Action(Action::StopAssists),Item::Back];
 const STATS:&[Item]=&[Item::Action(Action::InspectStats),Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
     Item::Action(Action::BoostCapacities(false)),Item::Action(Action::BoostCapacities(true)),Item::Page(Page::Cash),Item::Back];
-const EXPERIMENTS:&[Item]=&[Item::Page(Page::FitnessTest),Item::Page(Page::Fitness),Item::Action(Action::Focus),
+const EXPERIMENTS:&[Item]=&[Item::Page(Page::FitnessTest),Item::Page(Page::Fitness),Item::Page(Page::FocusTest),
     Item::Action(Action::Forward),Item::Action(Action::TestInfiniteClip(true)),
     Item::Action(Action::TestInfiniteClip(false)),Item::ExportLog,Item::Back];
+const FOCUS_TEST:&[Item]=&[Item::Action(Action::InspectFocus),Item::FocusInfo(0),Item::FocusInfo(1),Item::Action(Action::Focus),Item::ExportLog,Item::Back];
 const FITNESS_TEST:&[Item]=&[Item::TraceToggle,Item::TraceState,Item::TraceLast,Item::Replay,
     Item::SampleBefore,Item::SampleAfter,Item::Action(Action::InspectFitness),Item::ExportLog,Item::Back];
 const FITNESS:&[Item]=&[Item::Action(Action::InspectFitness),Item::Level(0),Item::Level(1),Item::Level(2),
@@ -61,15 +63,16 @@ const LOCATIONS:&[Item]=&[Item::Slot,Item::SlotInfo,Item::SaveSlot,Item::LoadSlo
 const COORDINATES:&[Item]=&[Item::Action(Action::InspectPosition),Item::PositionInfo,Item::CoordStep,
     Item::CoordAxis(0),Item::CoordAxis(1),Item::GoCoordinates,Item::Action(Action::CancelTeleport),Item::Back];
 const EQUIPMENT:&[Item]=&[Item::Action(Action::RefillAmmo),Item::Action(Action::MaxOwnedAmmo),
-    Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Back];
+    Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Page(Page::FirearmCatalog),Item::Back];
+const FIREARM_CATALOG:&[Item]=&[Item::Action(Action::InspectWeapons),Item::FirearmCategory,Item::FirearmChoice,Item::FirearmInfo,Item::MaxSelectedAmmo,Item::Back];
 const WORLD:&[Item]=&[Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Back];
 fn items(p:Page)->&'static [Item] {
     match p { Page::Home=>HOME,Page::Player=>PLAYER,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,Page::VehicleProtection=>VEHICLE_PROTECTION,
-        Page::Experiments=>EXPERIMENTS,Page::FitnessTest=>FITNESS_TEST,
-        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::World=>WORLD }
+        Page::Experiments=>EXPERIMENTS,Page::FitnessTest=>FITNESS_TEST,Page::FocusTest=>FOCUS_TEST,
+        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT,Page::FirearmCatalog=>FIREARM_CATALOG,Page::World=>WORLD }
 }
-struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,replay_arm:Option<(u64,Instant)>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]> }
-static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],fitness_draft:[None;3],player:None,replay_arm:None,slot:0,coord_step:2,coord_draft:None});
+struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,replay_arm:Option<(u64,Instant)>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize }
+static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],fitness_draft:[None;3],player:None,replay_arm:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0});
 impl Nav {
     fn sync(&mut self) {
         let p=native::player_snapshot();
@@ -94,6 +97,7 @@ impl Nav {
         let pair=self.stats()?.ranks[i as usize];
         Some((self.draft[i as usize].unwrap_or(pair[0].max(pair[1])),pair))
     }
+    fn selected_weapon(&self)->Option<u8>{equipment::catalog_index(self.weapon_category,self.weapon_ordinal)}
     fn xy(&self)->Option<[i32;2]> {self.coord_draft.or_else(||teleport::sampled_xy(self.player?))}
     fn move_by(&mut self,d:i32) {
         self.replay_arm=None;
@@ -116,6 +120,8 @@ impl Nav {
                     }
                 }
             },
+            Item::FirearmCategory=>{self.weapon_category=(i32::from(self.weapon_category)+d).rem_euclid(equipment::CATEGORIES.len() as i32) as u8;self.weapon_ordinal=0;},
+            Item::FirearmChoice=>{let n=equipment::category_len(self.weapon_category);if n!=0{self.weapon_ordinal=(self.weapon_ordinal as i32+d).rem_euclid(n as i32) as usize;}},
             Item::Slot=>self.slot=(i32::from(self.slot)+d).rem_euclid(i32::from(teleport::SLOT_COUNT)) as u8,
             Item::CoordStep=>self.coord_step=(self.coord_step as i32+d).rem_euclid(teleport::STEPS.len() as i32) as usize,
             Item::CoordAxis(i)=>{
@@ -131,7 +137,7 @@ impl Nav {
         }
     }
     fn back(&mut self) {
-        self.page=match self.page {Page::Assists=>Page::Player,Page::Cash=>Page::Statistics,Page::VehicleProtection=>Page::Vehicle,Page::Locations|Page::Coordinates=>Page::Teleport,Page::Fitness|Page::FitnessTest=>Page::Experiments,_=>Page::Home};
+        self.page=match self.page {Page::Assists=>Page::Player,Page::Cash=>Page::Statistics,Page::VehicleProtection=>Page::Vehicle,Page::Locations|Page::Coordinates=>Page::Teleport,Page::Fitness|Page::FitnessTest|Page::FocusTest=>Page::Experiments,Page::FirearmCatalog=>Page::Equipment,_=>Page::Home};
         self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None; self.coord_draft=None;
     }
     fn activate(&mut self) {
@@ -188,7 +194,9 @@ impl Nav {
                     native::submit(action);
                 }
             },
-            Item::Slot|Item::SlotInfo|Item::CoordStep|Item::CoordAxis(_)|Item::PositionInfo=>{},
+            Item::MaxSelectedAmmo=>{if let Some(i)=self.selected_weapon(){if self.row(Item::MaxSelectedAmmo).1{native::submit(Action::MaxSelectedAmmo(i));}}},
+            Item::Slot|Item::SlotInfo|Item::CoordStep|Item::CoordAxis(_)|Item::PositionInfo|
+            Item::FocusInfo(_)|Item::FirearmCategory|Item::FirearmChoice|Item::FirearmInfo=>{},
             Item::TraceToggle=>{
                 if experiments::capturing(){
                     experiments::stop();
@@ -246,6 +254,11 @@ impl Nav {
             },
             Item::Slot=>(format!("Location slot: {} / {}  < >",self.slot+1,teleport::SLOT_COUNT),true),
             Item::SlotInfo=>(teleport::saved_label(self.player,self.slot),false),
+            Item::FocusInfo(i)=>(trainer::focus_label(self.player,usize::from(i)),false),
+            Item::FirearmCategory=>(format!("Category: {}  < >",equipment::CATEGORIES[usize::from(self.weapon_category)]),true),
+            Item::FirearmChoice=>(format!("{} / {}: {}  < >",self.weapon_ordinal+1,equipment::category_len(self.weapon_category),self.selected_weapon().map_or("None",equipment::weapon_name)),true),
+            Item::FirearmInfo=>(self.selected_weapon().map_or("No firearm selected".into(),|i|equipment::state_label(self.player,i)),false),
+            Item::MaxSelectedAmmo=>("Max selected firearm reserve".into(),self.selected_weapon().is_some_and(|i|self.row(Item::Action(Action::MaxSelectedAmmo(i))).1)),
             Item::SaveSlot|Item::LoadSlot|Item::ClearSlot=>{
                 let (action,label)=match item {
                     Item::SaveSlot=>(Action::SavePosition(self.slot),"Save current position"),

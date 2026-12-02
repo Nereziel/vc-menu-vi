@@ -12,7 +12,8 @@ const VITAL_MAX:u64=0x9B2B5774602469A3;
 const VITAL_SET:u64=0xC3357AF4A6E5DEC9;
 const FOCUS_ENABLED:u64=0xA062B76B21937A68;
 const FOCUS_GET:u64=0xCB46515410D66217;
-const FOCUS_SET:u64=0x74C5D2DAF356C98E;
+const FOCUS_CHARGE:u64=0x8C63A2329E25363C;
+const FOCUS_ACTIVE:u64=0x82569A0F4E9DDC34;
 const WANTED_GET:u64=0xF6740262543ACD06;
 const WANTED_CLEAR:u64=0x6D738559B1B46693;
 const VEHICLE_GET:u64=0xE5D157829F6B52FE;
@@ -50,7 +51,8 @@ const CLOCK_SET:u64=0x04D21127C5AD3A60;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
-    Health,Stamina,Vitals,Focus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
+    Health,Stamina,Vitals,Focus,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
+    InspectWeapons,MaxSelectedAmmo(u8),
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
     VehicleLock(bool),ToggleTyreProtection,
     InspectStats,SetRank(u8,u8,[u8;2]),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
@@ -61,7 +63,7 @@ pub(crate) enum Action {
 }
 impl Action {
     pub(crate) fn experimental(self)->bool{
-        matches!(self,Self::Focus|Self::Forward|Self::InspectFitness|Self::SetFitness(..)|Self::MaxFitness(..)
+        matches!(self,Self::Focus|Self::InspectFocus|Self::Forward|Self::InspectFitness|Self::SetFitness(..)|Self::MaxFitness(..)
             |Self::StartFitnessTrace|Self::ReplayFitness(_)|Self::TestInfiniteClip(_))
     }
     pub(crate) fn label(self)->&'static str {
@@ -79,7 +81,10 @@ impl Action {
             Self::ServiceVehicle=>"Service vehicle (repair, clean, fuel)",
             Self::TestInfiniteClip(true)=>"No reload ON (test)",
             Self::TestInfiniteClip(false)=>"No reload OFF (test)",
-            Self::Focus=>"Refill focus (experimental)",
+            Self::Focus=>"Charge enabled ability (test)",
+            Self::InspectFocus=>"Read special ability state",
+            Self::InspectWeapons=>"Refresh owned firearm catalog",
+            Self::MaxSelectedAmmo(_)=>"Max selected firearm reserve",
             Self::ClearWanted=>"Clear wanted level",
             Self::RefillAmmo=>"Refill current ammo",
             Self::MaxOwnedAmmo=>"Max owned firearm reserves",
@@ -124,7 +129,10 @@ impl Action {
             Self::Health=>&[HEALTH_GET,HEALTH_MAX,HEALTH_SET],
             Self::Stamina=>&[STAMINA_GET,STAMINA_MAX,STAMINA_SET],
             Self::Vitals=>&[HEALTH_GET,VITAL_GET,VITAL_MAX,VITAL_SET],
-            Self::Focus=>&[FOCUS_ENABLED,FOCUS_GET,FOCUS_SET],
+            Self::Focus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET,FOCUS_CHARGE],
+            Self::InspectFocus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET],
+            Self::InspectWeapons=>equipment::INSPECT_REQUIRED,
+            Self::MaxSelectedAmmo(_)=>equipment::REQUIRED,
             Self::ClearWanted=>&[WANTED_GET,WANTED_CLEAR],
             Self::RefillAllVitals=>&[HEALTH_GET,HEALTH_MAX,HEALTH_SET,STAMINA_GET,STAMINA_MAX,STAMINA_SET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::BoostCapacities(_)=>stats::WRITE,
@@ -163,6 +171,39 @@ impl Action {
             Self::Noon|Self::Midnight=>&[CLOCK_HOUR,CLOCK_MINUTE,CLOCK_SET],
         }
     }
+}
+
+#[derive(Clone,Copy,Debug)]
+struct FocusSlot {enabled:bool,active:bool,amount:f32}
+#[derive(Clone,Copy)]
+struct FocusView {player:Player,before:[FocusSlot;2],after:Option<[FocusSlot;2]>}
+static FOCUS_VIEW:std::sync::Mutex<Option<FocusView>>=std::sync::Mutex::new(None);
+fn read_focus(s:&Session<'_>,p:Player)->Result<[FocusSlot;2],&'static str>{
+    let [a,b]=p.ped.0;
+    let mut result=[FocusSlot{enabled:false,active:false,amount:0.0};2];
+    for (i,v) in result.iter_mut().enumerate(){
+        s.check_player(p)?;
+        let args=[a,b,i as u64];
+        let enabled=s.flag(FOCUS_ENABLED,&args)?;
+        let active=s.flag(FOCUS_ACTIVE,&args)?;
+        let amount=s.float(FOCUS_GET,&args)?;
+        if !(0.0..=1_000_000.0).contains(&amount){return Err("Invalid raw ability amount.");}
+        *v=FocusSlot{enabled,active,amount};
+    }
+    s.check_player(p)?;
+    Ok(result)
+}
+fn store_focus(player:Player,before:[FocusSlot;2],after:Option<[FocusSlot;2]>){
+    *FOCUS_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(FocusView{player,before,after});
+}
+pub(crate) fn focus_label(player:Option<Player>,slot:usize)->String{
+    let view=(*FOCUS_VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|Some(v.player)==player);
+    let Some(v)=view else{return format!("Ability {slot}: sample first");};
+    let Some(b)=v.before.get(slot) else{return "Invalid ability slot".into();};
+    let state=if b.active{"active"}else if b.enabled{"enabled"}else{"disabled"};
+    if let Some(after)=v.after{
+        format!("Ability {slot} ({state}): {:.2} -> {:.2}",b.amount,after[slot].amount)
+    }else{format!("Ability {slot} ({state}): {:.2}",b.amount)}
 }
 
 pub(crate) fn vehicle(s:&Session<'_>,p:Player)->Result<Guid,&'static str> {
@@ -325,27 +366,29 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             if enable {Ok("No reload requested (unverified). Turn OFF before switching player.")}
             else {Ok("No reload OFF requested (unverified). Restart if necessary.")}
         },
-        Action::Focus=>{
-            let mut meters=[None;2];
-            for slot in 0..2 {
-                if s.flag(FOCUS_ENABLED,&[lo,hi,slot as u64])? {
-                    let v=s.float(FOCUS_GET,&[lo,hi,slot as u64])?;
-                    if !(0.0..=1.01).contains(&v) { return Err("Unsupported focus meter scale."); }
-                    meters[slot]=Some(v);
+        Action::InspectFocus|Action::Focus=>{
+            let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
+            if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
+            let before=read_focus(s,p)?;
+            experiments::note(format!("{} ability BEFORE: {:?}",p.name(),before));
+            store_focus(p,before,None);
+            if action==Action::InspectFocus{return Ok("Raw ability values sampled; units and maximum unconfirmed.");}
+            if !before.iter().any(|slot|slot.enabled){return Err("No enabled ability in slots 0 or 1.");}
+            if before.iter().any(|slot|slot.enabled && slot.active){return Err("Wait until the special ability is inactive before testing.");}
+            for (slot,v) in before.into_iter().enumerate(){
+                if !v.enabled{continue;}
+                s.check_player(p)?;
+                let args=[lo,hi,slot as u64];
+                if !s.flag(FOCUS_ENABLED,&args)? || s.flag(FOCUS_ACTIVE,&args)?{
+                    return Err("Ability state changed; an earlier charge may have applied.");
                 }
+                // Observed script-call arguments, not an assumed absolute maximum.
+                s.call(FOCUS_CHARGE,&[lo,hi,slot as u64,u64::from(1.0f32.to_bits()),0,0],0)?;
             }
-            if meters.iter().all(Option::is_none) { return Err("No enabled focus slot."); }
-            for (slot,value) in meters.into_iter().enumerate() {
-                let Some(v)=value else { continue; };
-                if v<0.99 {
-                    s.check_player(p)?;
-                    s.call(FOCUS_SET,&[lo,hi,slot as u64,u64::from(1.0f32.to_bits())],0)?;
-                    if !(0.99..=1.01).contains(&s.float(FOCUS_GET,&[lo,hi,slot as u64])?) {
-                        return Err("Focus refill not confirmed.");
-                    }
-                }
-            }
-            Ok("Enabled focus slots verified.")
+            let after=read_focus(s,p)?;
+            store_focus(p,before,Some(after));
+            experiments::note(format!("{} ability AFTER: {:?}",p.name(),after));
+            Ok("Charge requested; compare raw values and HUD. Full Focus not established.")
         },
         Action::ClearWanted=>{
             let current=s.scalar(WANTED_GET,&p.ped.0)?;
@@ -359,6 +402,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         },
         Action::RefillAmmo=>assist::refill_ammo(s,p),
         Action::MaxOwnedAmmo=>equipment::max_owned(s,p),
+        Action::InspectWeapons=>equipment::inspect(s,p),
+        Action::MaxSelectedAmmo(i)=>equipment::max_selected(s,p,i),
         Action::RepairVehicle=>{
             let v=vehicle(s,p)?;
             repair_vehicle(s,p,v,true)?;

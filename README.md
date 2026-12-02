@@ -56,10 +56,12 @@ display, controller support and DPI scaling are not implemented.
 - Equipment / Weapons: readback-checked refill of the current weapon reserve and optional automatic reserve
   ammo refill. Max owned firearm reserves uses the reported maxima of owned
   valid catalog firearms (50 conventional firearm candidates), deduplicated by ammo type.
+  Owned firearms lets you browse by category, refresh ownership/reserve samples,
+  and max the selected owned firearm's reserve without switching weapons.
   Normal reload is deliberately omitted.
 - Optional World: 12:00 / 00:00.
 - Experiments / Diagnostics: native Fitness observation and one-shot test, saved Fitness editor,
-  experimental Focus refill and 5 m forward teleport, optional diagnostic log export.
+  special ability charge and raw before/after test, 5 m forward teleport, optional diagnostic log export.
 - Automatic Lucia/Jason detection; no raw ped pointer passed as a native GUID.
 
 No permanent automatic proof/inventory flag overrides in the regular menu, vehicle spawning, arbitrary weapon grants,
@@ -145,3 +147,6 @@ Automatic assists are off on startup. They use the existing native actions, not 
 
 ### Checked vehicle maintenance and bulk ammo
 Vehicle health is normalized on Scarlett 1.0.2.1. Repair invokes the fixed native, then restores any engine/body/tank health still below 0.99 to 1.0 and verifies the three getters. Auto repair only runs when damage is observed, for the vehicle pinned when enabled; exiting or changing vehicle, invalid readback, changing protagonist or stopping assists disables the mode. It is not an invincibility flag. Lock/unlock writes states 2/1 and verifies readback; tyre protection toggles the burst flag with readback, and is one-shot. It does not repair existing punctures. Fuel and cleaning still issue requests without corresponding verified readback. The bulk ammo action uses the 50 conventional firearm candidates from gta6master, checks runtime validity and ownership, and raises only the corresponding readable ammo types to their reported capacity. Shared ammo pools are merged using the highest reported maximum. It does not change equipped weapons, give missing weapons or grant arbitrary items. A failure during either bulk operation may leave earlier writes applied. See the [Scarlett NativeDB](https://github.com/modpapi/scripthook-vi/blob/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6/nativedb/db/1794606036/natives.json) and [upstream validation trainer](https://github.com/modpapi/scripthook-vi/blob/505c54aa90cecba32b4bcf3b325e5c89a20ca0d6/samples/trainer/trainer.hpp) for ABI and in-game evidence; this Rust integration still requires gameplay testing. The collection native can replace existing inventory, and the async single-weapon/vehicle-spawn wrappers are blocked upstream after crashes, so neither is exposed here.
+
+### Special ability test and equipment browser
+The old assumed Focus setter (0x74C5D2DAF356C98E) is removed: its meaning is not established by NativeDB. The documented special ability amount getter returned 10.0 in an upstream test, not a normalized fraction. Experiments / Special ability test samples enabled/active flags and raw amounts for slots 0 and 1; Charge calls VI_CHARGE_SPECIAL_ABILITY (0x8C63A2329E25363C) once per enabled, inactive slot using the script-observed arguments 1.0, false, false. Raw before/after values are shown and exported, but do not establish a full meter; no forced ability activation or automatic recharge. The legacy Menyoo buff hashes are unnamed and have alternative interpretations in NativeDB, so no buff grant/removal is claimed. The firearm browser uses the existing 50-key catalog and explicit sample refresh (expires after 30 seconds), validates ownership/capacity again at the actual write, and does not equip or grant weapons. Shared reserve changes from this browser invalidate the cached sample. All new in-game calls still need gameplay testing.
