@@ -1,4 +1,4 @@
-//! Immutable startup settings; experimental actions remain opt-in. No game addresses.
+//! Immutable startup settings; experimental actions are available by default. No game addresses.
 use std::{ffi::OsString,fs,io::{self,Read,Write},os::windows::ffi::OsStringExt,path::{Path,PathBuf},sync::OnceLock};
 use windows_sys::Win32::{System::LibraryLoader::GetModuleFileNameW,UI::Input::KeyboardAndMouse::*};
 
@@ -57,12 +57,13 @@ pub(crate) struct Settings {
 impl Default for Settings {
     fn default()->Self{
         Self{enabled:true,capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
-            repeat_interval_ms:75,keys:DEFAULT_KEYS,fitness_saved:false,fitness_native:false,
-            focus:false,forward_teleport:true,infinite_clip:false,weapon_acquisition:false,
-            vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_radius_m:6,buffs:false,diagnostics:false}
+            repeat_interval_ms:75,keys:DEFAULT_KEYS,fitness_saved:true,fitness_native:true,
+            focus:true,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
+            vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_radius_m:6,buffs:true,diagnostics:true}
     }
 }
 impl Settings {
+    pub(crate) fn experiments_off()->Self{Self{fitness_saved:false,fitness_native:false,focus:false,infinite_clip:false,weapon_acquisition:false,buffs:false,diagnostics:false,..Self::default()}}
     pub(crate) fn any(self)->bool{
         self.fitness_saved||self.fitness_native||self.focus||
         self.infinite_clip||self.weapon_acquisition||self.buffs||self.diagnostics
@@ -75,7 +76,7 @@ pub(crate) fn warning()->Option<&'static str>{LOADED.get().and_then(|c|c.warning
 // Keep the regular polling menu available for recovery, but never install
 // keyboard capture or expose optional features/experiments when the config cannot be trusted.
 fn fail(message:impl Into<String>)->Loaded{
-    Loaded{settings:Settings{capture_keys:false,forward_teleport:false,vehicle_spawn:false,nearby_vehicle_lock:false,..Settings::default()},warning:Some(message.into())}
+    Loaded{settings:Settings{capture_keys:false,forward_teleport:false,vehicle_spawn:false,nearby_vehicle_lock:false,..Settings::experiments_off()},warning:Some(message.into())}
 }
 fn parse(data:&str)->Result<Settings,String>{
     if data.len()>LIMIT as usize{return Err("file too large".into());}
@@ -193,16 +194,17 @@ pub(crate) fn init(module:usize)->Settings{
 #[cfg(test)]
 mod tests{
     use super::*;
-    #[test] fn default_config_keeps_menu_and_capture_on_but_experiments_off(){
+    #[test] fn default_config_enables_all_experiments(){
         assert_eq!(parse(DEFAULT_FILE).unwrap(),Settings::default());
         assert_eq!(parse("").unwrap(),Settings::default());
         assert!(Settings::default().enabled&&Settings::default().capture_keys);
-        assert!(!Settings::default().any());
+        assert!(Settings::default().any());
+        assert!(!Settings::experiments_off().any());
         assert!(Settings::default().vehicle_spawn&&Settings::default().forward_teleport);
     }
     #[test] fn independent_settings_and_bom(){
         let s=parse("\u{feff};comment\r\n[experiments]\r\nfocus = true\r\nfitness_saved = false\r\n").unwrap();
-        assert_eq!(s,Settings{focus:true,..Settings::default()});
+        assert_eq!(s,Settings{fitness_saved:false,..Settings::default()});
         assert!(s.any());
         assert!(parse("[experiments]\nweapon_acquisition=true").unwrap().weapon_acquisition);
         assert!(parse("[experiments]\ndiagnostics=true").unwrap().diagnostics);
@@ -212,7 +214,7 @@ mod tests{
         let old=parse("[experiments]\nfocus=true\n").unwrap();
         assert!(old.enabled&&old.capture_keys&&old.focus);
         let polling=parse("[menu]\ncapture_keys=false\n").unwrap();
-        assert!(polling.enabled&&!polling.capture_keys&&!polling.any());
+        assert!(polling.enabled&&!polling.capture_keys&&polling.any());
         let disabled=parse("[experiments]\nvehicle_spawn=true\n[menu]\nenabled=false\ncapture_keys=false\n").unwrap();
         assert!(!disabled.enabled&&!disabled.capture_keys&&disabled.vehicle_spawn);
         let reversed=parse("[menu]\nenabled=true\n[experiments]\nfocus=true\n").unwrap();
@@ -232,9 +234,9 @@ mod tests{
     }
     #[test] fn regular_features_and_legacy_aliases(){
         let off=parse("[features]\nvehicle_spawn=false\nforward_teleport=false\n").unwrap();
-        assert!(!off.vehicle_spawn&&!off.forward_teleport&&!off.any());
+        assert!(!off.vehicle_spawn&&!off.forward_teleport&&off.any());
         let legacy=parse("[experiments]\nvehicle_spawn=false\nforward_teleport=true\n").unwrap();
-        assert!(!legacy.vehicle_spawn&&legacy.forward_teleport&&!legacy.any());
+        assert!(!legacy.vehicle_spawn&&legacy.forward_teleport&&legacy.any());
         let mixed=parse("[features]\nvehicle_spawn=true\n[experiments]\nforward_teleport=false\nfocus=true").unwrap();
         assert!(mixed.vehicle_spawn&&!mixed.forward_teleport&&mixed.any());
         assert!(parse("[features]\nvehicle_spawn=true\n[experiments]\nvehicle_spawn=false").is_err());
@@ -242,7 +244,7 @@ mod tests{
     }
     #[test] fn nearby_lock_and_buffs_settings_are_independent(){
         let defaults=Settings::default();
-        assert!(defaults.nearby_vehicle_lock&&!defaults.buffs);
+        assert!(defaults.nearby_vehicle_lock&&defaults.buffs);
         assert_eq!(defaults.nearby_vehicle_radius_m,6);
         let s=parse("[features]\nnearby_vehicle_lock=false\nnearby_vehicle_radius_m=12\n[experiments]\nbuffs=true").unwrap();
         assert!(!s.nearby_vehicle_lock&&s.buffs&&s.any());

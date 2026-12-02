@@ -198,6 +198,10 @@ pub(crate) fn inspect(s:&Session<'_>,p:Player)->Result<&'static str,&'static str
     *VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(View{player:p,states,at:std::time::Instant::now()});
     Ok("Owned firearms and shared ammo pools sampled.")
 }
+pub(crate) fn sampled_acquirable(player:Option<Player>,index:u8)->bool{
+    let view=(*VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|Some(v.player)==player&&v.at.elapsed()<std::time::Duration::from_secs(30));
+    matches!(view.and_then(|v|v.states.get(usize::from(index)).copied()),Some(State::NotOwned))
+}
 pub(crate) fn state_label(player:Option<Player>,index:u8)->String{
     let view=(*VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|Some(v.player)==player && v.at.elapsed()<std::time::Duration::from_secs(30));
     match view.and_then(|v|v.states.get(usize::from(index)).copied()){

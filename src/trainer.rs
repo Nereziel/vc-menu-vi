@@ -132,7 +132,7 @@ impl Action {
             _=>true,
         }
     }
-    pub(crate) fn experimental(self)->bool{!self.allowed(config::Settings::default())}
+    pub(crate) fn experimental(self)->bool{!self.allowed(config::Settings::experiments_off())}
     pub(crate) fn label(self)->&'static str {
         match self {
             Self::Health=>"Refill health",
@@ -1199,7 +1199,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
 mod tests{
     use super::*;
     #[test] fn config_gates_all_experimental_actions(){
-        let off=config::Settings::default();
+        let off=config::Settings::experiments_off();
         for action in [Action::InspectFitness,Action::SetFitness(0,1,0),Action::MaxFitness([0;3]),
             Action::StartFitnessTrace,Action::ReplayFitness(1),Action::Focus,Action::InspectFocus,
             Action::TestInfiniteClip(true),Action::TestInfiniteClip(false),Action::TestAcquireWeapon(0),Action::TestAllBuffs(true),Action::TestAllBuffs(false)]{
@@ -1246,7 +1246,7 @@ mod tests{
         assert!(NEARBY_LOCK_REQUIRED.contains(&CLOSEST_VEHICLE));
     }
     #[test] fn all_buffs_require_all_three_distinct_candidates(){
-        let cfg=config::Settings{buffs:true,..config::Settings::default()};
+        let cfg=config::Settings{buffs:true,..config::Settings::experiments_off()};
         assert!(Action::TestAllBuffs(true).allowed(cfg));
         assert!(Action::TestAllBuffs(false).allowed(cfg));
         assert!(!Action::Focus.allowed(cfg));

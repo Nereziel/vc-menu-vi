@@ -1,6 +1,6 @@
 //! Experimental single-weapon inventory transaction for the pinned Scarlett build.
 //! Based on oakboat/gta6master's MIT acquisition worker research (fe12580e).
-//! Opt-in only. Do not use the asynchronous VM wrapper from a synthetic context.
+//! Explicit action only. Do not use the asynchronous VM wrapper from a synthetic context.
 //! An internal worker can still crash the game: no Rust SEH recovery is claimed.
 use crate::{equipment,experiments,native::{InternalCode,Player,Session,read}};
 use std::{sync::{Mutex,OnceLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
@@ -177,6 +177,7 @@ pub(crate) fn tick(s:&Session<'_>)->Option<String>{
         }
     };
     equipment::invalidate();
+    if matches!(outcome,Ok(true)){let _=equipment::inspect(s,j.player);}
     experiments::note(&message);
     *slot=None;
     BUSY.store(false,Ordering::Release);

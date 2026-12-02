@@ -53,7 +53,7 @@ display, controller support and DPI scaling are not implemented.
 
 ## Optional configuration
 
-`vc-menu-vi.ini` is loaded once after the first successful DXGI factory call, before the trainer UI or keyboard hook starts. It is located beside the actual loaded `dxgi.dll`, regardless of the working directory. If missing, a default template is created without overwriting an existing file. The build artifact also contains the template. The normal menu works without a pre-existing INI. All experimental pages and actions are disabled by default, including the Experiments root category. Edit the file with the host closed and restart to apply changes.
+`vc-menu-vi.ini` is loaded once after the first successful DXGI factory call, before the trainer UI or keyboard hook starts. It is located beside the actual loaded `dxgi.dll`, regardless of the working directory. If missing, a default template is created without overwriting an existing file. The build artifact also contains the template. The normal menu works without a pre-existing INI. All experimental pages and actions are enabled by default; set individual INI flags to false to disable them. Edit the file with the host closed and restart to apply changes.
 
 ```ini
 [menu]
@@ -79,13 +79,13 @@ nearby_vehicle_lock = true
 nearby_vehicle_radius_m = 6
 
 [experiments]
-fitness_saved = false
-fitness_native = false
-focus = false
-buffs = false
-infinite_clip = false
-weapon_acquisition = false
-diagnostics = false
+fitness_saved = true
+fitness_native = true
+focus = true
+buffs = true
+infinite_clip = true
+weapon_acquisition = true
+diagnostics = true
 ```
 
 `enabled = false` keeps System32 DXGI forwarding but skips trainer initialization, including the UI, keyboard hook and native discovery. `capture_keys = false` keeps the menu available through polling; navigation keys are not intercepted. Both settings default to `true` when absent, including in older INI files containing only `[experiments]`. All runtime switches are configured in the INI rather than environment variables.
@@ -96,7 +96,7 @@ diagnostics = false
 
 `[features]` controls the now regular forward teleport and road vehicle spawn actions. Both default to `true`; set either to `false` to disable and hide it. Older INIs may keep `forward_teleport` and `vehicle_spawn` under `[experiments]` as legacy aliases (their explicit values are preserved). To migrate, move the keys to `[features]` and do not leave duplicate definitions. `nearby_vehicle_lock` enables the on-foot fallback for Lock/Unlock vehicle, default on. `nearby_vehicle_radius_m` is a 2–12 m integer, default 6. No config automatically executes a spawn, teleport or lock change.
 
-Set only the needed experiment flags to `true`. `fitness_saved` controls the saved level editor; `fitness_native` controls the native capture/replay page (including the saved-level readback used by that test). `focus`, `infinite_clip` and `weapon_acquisition` each enable their own test. `buffs = true` exposes Apply/Remove all buffs in Player / Health / appearance, and diagnostics export in Experiments. `diagnostics` exposes the export-only menu if no other tests are enabled; enabled test pages always retain diagnostic export. No setting starts an action automatically. Boolean values must be `true` or `false`; missing settings use their defaults (menu, capture and regular optional features on, default keys/repeat, experiments off). Unknown/duplicate settings, conflicting bindings, out-of-range values, malformed or unreadable files reject the entire configuration: the regular menu remains available in polling mode using default keys, and optional features (including nearby lock) and all experiments are disabled. A warning is shown on the root menu; the original config is preserved. No reload while the game is running.
+Set only the needed experiment flags to `true`. `fitness_saved` controls the saved level editor; `fitness_native` controls the native capture/replay page (including the saved-level readback used by that test). `focus`, `infinite_clip` and `weapon_acquisition` each enable their own test. `buffs = true` exposes Apply/Remove all buffs in Player / Health / appearance, and diagnostics export in Experiments. `diagnostics` exposes the export-only menu if no other tests are enabled; enabled test pages always retain diagnostic export. No setting starts an action automatically. Boolean values must be `true` or `false`; missing settings use their defaults (menu, capture and regular optional features on, default keys/repeat, experiments on). Unknown/duplicate settings, conflicting bindings, out-of-range values, malformed or unreadable files reject the entire configuration: the regular menu remains available in polling mode using default keys, and optional features (including nearby lock) and all experiments are disabled. A warning is shown on the root menu; the original config is preserved. No reload while the game is running.
 
 ## Initial scope
 
@@ -149,7 +149,7 @@ Waypoint and forward teleport have been reported working by the user. This does 
 roam, not missions, interiors, aircraft or boats for ground moves.
 Streaming focus is cleared on completion/cancellation; if cleanup fails,
 cancel again in gameplay or restart. No native can run while script updates
-are paused. Other unverified experimental actions remain opt-in.
+are paused. Other experimental actions remain unverified and require explicit activation.
 
 ## Design
 
@@ -228,8 +228,8 @@ Vehicle health is normalized on Scarlett 1.0.2.1. Repair invokes the fixed nativ
 ### Special ability test and equipment browser
 The old assumed Focus setter (0x74C5D2DAF356C98E) is removed: its meaning is not established by NativeDB. The documented special ability amount getter returned 10.0 in an upstream test, not a normalized fraction. Experiments / Special ability test samples enabled/active flags and raw amounts for slots 0 and 1; Charge calls VI_CHARGE_SPECIAL_ABILITY (0x8C63A2329E25363C) once per enabled, inactive slot using the script-observed arguments 1.0, false, false. Raw before/after values are shown and exported, but do not establish a full meter; no forced ability activation or automatic recharge. The legacy Menyoo buff hashes are unnamed and have alternative interpretations in NativeDB, so no buff grant/removal is claimed. The standard ammo editor now groups the existing 50-key firearm catalog by live ammo-type hash (see Shared ammo types below). Individual firearm selection is retained only for the separate opt-in acquisition test. All new in-game calls still need gameplay testing.
 
-### Experimental single-firearm acquisition (default OFF)
-Back up the game save. This is **not live-verified** in this Rust trainer. To enable it, set `weapon_acquisition = true` in `vc-menu-vi.ini` under `[experiments]`, then restart the host. Open Experiments / Weapon acquisition test, select a catalog firearm, optionally refresh ownership, then select Acquire and press Enter twice within five seconds. The selection, protagonist and worker checks are performed again on the script dispatcher. No new weapon is equipped automatically.
+### Experimental single-firearm acquisition (default ON)
+Back up the game save. This is **not live-verified** in this Rust trainer. To enable it, set `weapon_acquisition = true` in `vc-menu-vi.ini` under `[experiments]`, then restart the host. Open Equipment / Weapons / Weapon acquisition test, select a catalog firearm, optionally refresh ownership, then select Acquire and press Enter twice within five seconds. The selection, protagonist and worker checks are performed again on the script dispatcher. No new weapon is equipped automatically.
 The request uses the upstream Scarlett 1.0.2.1 internal inventory transaction worker, not a guessed async script context or a collection that can replace the existing loadout. Three documented worker RVAs and a sentinel are restricted to the already pinned PE image and checked for function-entry/fingerprint consistency. The request layout is checked at compile time. Upstream static research and its C++ implementation are linked in THIRD_PARTY.md. This Rust path has **no SEH recovery** for an engine access violation and the inventory request can still crash or change a save unexpectedly. It submits one request, polls ownership at 100 ms intervals for up to eight seconds, does not auto-retry an invalid transaction or timeout, and blocks further acquisitions until restart if ownership is unconfirmed or the player changes. Other queued native writes and assists pause while polling. An issued transaction may still settle after a timeout; check the save and inventory. No arbitrary item grants or bulk give-all. The road vehicle spawn worker is a separate configurable regular feature.
 
 ### Road vehicle spawn (user-tested, default ON)
@@ -238,7 +238,7 @@ The exact-build gta6master research documents a 0xC0-byte request, create worker
 Vehicle upright now passes the full-width model key into its boat/train checks. Saved teleport headings are validated in radians (±2π), not degrees; older files written by the trainer contain raw native headings, and manually edited invalid values are rejected without overwriting the file.
 
 ### Selected cash, shared ammo setter, seat access and clock
-Cash now accepts multiples of $100 between $100 and $1,000,000 and retains the existing $100,000 batch limit, ownership/balance checks, and no retry on uncertain reward. It is not a direct balance edit. The current-weapon manual and automatic reserve refills share the validated ownership, ammo-type, capacity and SET_PED_AMMO_BY_TYPE path used by the catalog. Upstream reported the setter only raises reserve and caps at the inventory limit; no reload, clip write, arbitrary ammo or unowned weapon grant. A current-weapon change skips that refill; an unconfirmed increase to capacity stops the mode. The automatic mode ignores unarmed/melee/incompatible weapons. Seat moves are confined to the active current vehicle while stopped on the ground, using the full model key to check seat count and both seat-free and occupant checks before the tested SET_PED_INTO_VEHICLE native; the new seat occupant is read back. No NPC is ejected. This seat-switch use case is not yet live-tested in this trainer. World clock uses the existing verified time setter with explicit hour/minute bounds and immediate readback; a sampled clock is not a continuously updating display. No weather or global time freeze added. All experimental INI flags remain default off.
+Cash now accepts multiples of $100 between $100 and $1,000,000 and retains the existing $100,000 batch limit, ownership/balance checks, and no retry on uncertain reward. It is not a direct balance edit. The current-weapon manual and automatic reserve refills share the validated ownership, ammo-type, capacity and SET_PED_AMMO_BY_TYPE path used by the catalog. Upstream reported the setter only raises reserve and caps at the inventory limit; no reload, clip write, arbitrary ammo or unowned weapon grant. A current-weapon change skips that refill; an unconfirmed increase to capacity stops the mode. The automatic mode ignores unarmed/melee/incompatible weapons. Seat moves are confined to the active current vehicle while stopped on the ground, using the full model key to check seat count and both seat-free and occupant checks before the tested SET_PED_INTO_VEHICLE native; the new seat occupant is read back. No NPC is ejected. This seat-switch use case is not yet live-tested in this trainer. World clock uses the existing verified time setter with explicit hour/minute bounds and immediate readback; a sampled clock is not a continuously updating display. No weather or global time freeze added. Experimental INI flags now default on.
 
 
 ### Native weather controls
@@ -302,3 +302,7 @@ The process-lifetime proxy starts a dedicated low-level hook message-pump thread
 Vehicle / Vehicle access / protection keeps the current occupied vehicle as the first choice. If the protagonist is on foot, Lock/Unlock can select the closest matching vehicle within the configured radius (default 6 m), with an additional 2.5 m vertical-separation guard. The lookup is performed only on action execution; the passive lock display remains a sample of the occupied vehicle. It checks the same GUID again before writing, rejects entry/exit transitions and validates the selected entity/range, then reads lock state 1 (unlocked) or 2 (locked) back from that same entity. No broad area unlock, automatic entry, or changes to occupant/owner state. The Scarlett NativeDB documents GET_CLOSEST_VEHICLE (0xC9BAE7E4AD0BA2FC), a packed Vector3, radius, 64-bit model key, flags and a two-cell Vehicle result. The filter (model 0, flags 70) is a conventional road-vehicle candidate from [GTA V native reference](https://github.com/citizenfx/natives/blob/master/VEHICLE/GetClosestVehicle.md), not a verified VI filter; some vehicle classes may be missed. Nearby selection is not gameplay-confirmed. If lookup handlers are missing, current-vehicle locking still works; disable the fallback in the INI if necessary.
 
 The optional Player / Health / appearance buff actions port the three candidate Health/Stamina/Focus calls in [the earlier MIT Menyoo implementation](https://github.com/Nereziel/menyoo-dx12/blob/fc847b043d058524bc13d91156007bf759f44518/src/native_fitness.rs). They are distinct from meter refills and from Fitness levels. Scarlett NativeDB confirms the four input cells (Ped GUID, BOOL, BOOL) and void return, but the three names and effects are still unconfirmed. Apply uses (true, true), Remove uses (false, true), both as one serialized job with preflight of all three handlers and player checks before every call. No automatic reapplication, invented duration or guaranteed removal. Partial results may have applied if a later call fails. The UI reports calls issued, not verified buffs; inspect the HUD and export diagnostics from Experiments. Enable `buffs = true` only for testing on a backup save.
+
+
+### Experiment defaults and equipment navigation
+All seven experimental flags default to true in new or missing INI settings. Existing explicit false values are preserved; update the existing INI if desired. Invalid configuration disables experiments. Opening the menu does not execute experimental writes. Weapon acquisition and no-reload tests are grouped under Equipment / Weapons, not duplicated in Experiments. Entering acquisition samples ownership; only a fresh not-owned catalog entry can be confirmed. Successful acquisition attempts to refresh ownership and shared ammo samples. No bulk acquisition, new native hashes or real-world weapon functionality.
