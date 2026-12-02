@@ -1,5 +1,5 @@
 //! Compact, categorized, in-process Win32 UI. Insert opens and closes it.
-use crate::{cash,experiments,native,stats,teleport,trainer::Action};
+use crate::{assist,cash,experiments,native,stats,teleport,trainer::Action};
 use std::sync::Mutex;
 use std::time::{Duration,Instant};
 use windows_sys::Win32::{
@@ -17,11 +17,11 @@ const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,Statistics,Fitness,Cash,Vehicle,Teleport,Equipment,World,Experiments,FitnessTest }
+enum Page { Home,Player,Assists,Statistics,Fitness,Cash,Vehicle,Teleport,Equipment,World,Experiments,FitnessTest }
 impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",
-            Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",
+            Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FitnessTest=>"Fitness native test",
             Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::Teleport=>"Teleport",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
     }
 }
@@ -30,10 +30,14 @@ enum Item { Page(Page),Action(Action),Rank(u8),Level(u8),MaxFitness,FitnessWarni
     TraceToggle,TraceState,TraceLast,Replay,SampleBefore,SampleAfter,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
-const PLAYER:&[Item]=&[Item::Action(Action::Health),Item::Action(Action::Stamina),
-    Item::Action(Action::TogglePlayerInvincible),Item::Action(Action::ClearWanted),Item::Back];
+const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),Item::Action(Action::Health),Item::Action(Action::Stamina),
+    Item::Action(Action::Vitals),Item::Action(Action::TogglePlayerInvincible),Item::Action(Action::ClearWanted),
+    Item::Page(Page::Assists),Item::Back];
+const ASSISTS:&[Item]=&[Item::Action(Action::ToggleAssist(assist::Mode::Health)),
+    Item::Action(Action::ToggleAssist(assist::Mode::Stamina)),Item::Action(Action::ToggleAssist(assist::Mode::Wanted)),
+    Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Action(Action::StopAssists),Item::Back];
 const STATS:&[Item]=&[Item::Action(Action::InspectStats),Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
-    Item::Page(Page::Cash),Item::Back];
+    Item::Action(Action::BoostCapacities(false)),Item::Action(Action::BoostCapacities(true)),Item::Page(Page::Cash),Item::Back];
 const EXPERIMENTS:&[Item]=&[Item::Page(Page::FitnessTest),Item::Page(Page::Fitness),Item::Action(Action::Focus),
     Item::Action(Action::Forward),Item::ExportLog,Item::Back];
 const FITNESS_TEST:&[Item]=&[Item::TraceToggle,Item::TraceState,Item::TraceLast,Item::Replay,
@@ -45,13 +49,14 @@ const CASH:&[Item]=&[Item::CashBalance,Item::CashState,Item::Action(Action::Insp
     Item::Action(Action::GrantCash(cash::AMOUNTS[2])),Item::Action(Action::GrantCash(cash::AMOUNTS[3])),
     Item::Action(Action::GrantCash(cash::AMOUNTS[4])),Item::Back];
 const VEHICLE:&[Item]=&[Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
-    Item::Action(Action::StartEngine),Item::Action(Action::RefillFuel),Item::Action(Action::ToggleVehicleInvincible),Item::Back];
+    Item::Action(Action::StartEngine),Item::Action(Action::RefillFuel),Item::Action(Action::UprightVehicle),Item::Action(Action::ToggleVehicleInvincible),Item::Back];
 const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Action(Action::SavePosition),
     Item::Action(Action::ReturnPosition),Item::Action(Action::CancelTeleport),Item::Back];
-const EQUIPMENT:&[Item]=&[Item::Action(Action::Armor),Item::Action(Action::RefillAmmo),Item::Back];
+const EQUIPMENT:&[Item]=&[Item::Action(Action::RefillAmmo),Item::Action(Action::ReloadWeapon),
+    Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Back];
 const WORLD:&[Item]=&[Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Back];
 fn items(p:Page)->&'static [Item] {
-    match p { Page::Home=>HOME,Page::Player=>PLAYER,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,
+    match p { Page::Home=>HOME,Page::Player=>PLAYER,Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,
         Page::Experiments=>EXPERIMENTS,Page::FitnessTest=>FITNESS_TEST,
         Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Equipment=>EQUIPMENT,Page::World=>WORLD }
 }
@@ -106,7 +111,7 @@ impl Nav {
         }
     }
     fn back(&mut self) {
-        self.page=match self.page {Page::Cash=>Page::Statistics,Page::Fitness|Page::FitnessTest=>Page::Experiments,_=>Page::Home};
+        self.page=match self.page {Page::Assists=>Page::Player,Page::Cash=>Page::Statistics,Page::Fitness|Page::FitnessTest=>Page::Experiments,_=>Page::Home};
         self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3]; self.replay_arm=None;
     }
     fn activate(&mut self) {
@@ -118,7 +123,7 @@ impl Nav {
             },
             Item::Back=>self.back(),
             Item::Action(a)=>{
-                if a==Action::InspectStats { self.draft=[None;4]; }
+                if a==Action::InspectStats || matches!(a,Action::BoostCapacities(_)) { self.draft=[None;4]; }
                 if a==Action::InspectFitness { self.fitness_draft=[None;3]; }
                 native::submit(a);
             },
@@ -184,9 +189,15 @@ impl Nav {
                 } else {
                     self.player.is_some() && !teleport::busy() && !cash::busy() && !experiments::busy()
                         && (a!=Action::ReturnPosition || self.player.is_some_and(teleport::has_saved))
-                        && match a {Action::InspectCash=>cash::available(),Action::GrantCash(_)=>cash::can_grant(),_=>true}
+                        && match a {Action::InspectCash=>cash::available(),Action::GrantCash(_)=>cash::can_grant(),
+                            Action::ToggleAssist(mode)=>assist::enabled(self.player,mode)||!experiments::capturing(),
+                            Action::StopAssists=>assist::any(),_=>true}
                 };
-                (a.label().into(),available)
+                let label=match a {
+                    Action::ToggleAssist(mode)=>format!("{}: {}",mode.label(),if assist::enabled(self.player,mode){"ON"}else{"OFF"}),
+                    _=>a.label().into(),
+                };
+                (label,available)
             },
             Item::Rank(i)=>{
                 let value=self.rank(i).map_or("refresh first".into(),|(v,pair)| {

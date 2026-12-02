@@ -1,5 +1,5 @@
 //! Deliberately small, native-first set of Story Mode actions.
-use crate::{cash,experiments,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
+use crate::{assist,cash,experiments,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
 const HEALTH_MAX:u64=0x17CDB10CB8FF5BE9;
@@ -7,19 +7,29 @@ const HEALTH_SET:u64=0x742054EA53D89812;
 const STAMINA_GET:u64=0x76C5574A88A5E358;
 const STAMINA_MAX:u64=0x49EC11AA34BD501D;
 const STAMINA_SET:u64=0x76405DE098A97F2F;
-const ARMOR_GET:u64=0x8A0D044446E8FB87;
-const ARMOR_MAX:u64=0x9B2B5774602469A3;
-const ARMOR_SET:u64=0xC3357AF4A6E5DEC9;
+const VITAL_GET:u64=0x8A0D044446E8FB87;
+const VITAL_MAX:u64=0x9B2B5774602469A3;
+const VITAL_SET:u64=0xC3357AF4A6E5DEC9;
 const FOCUS_ENABLED:u64=0xA062B76B21937A68;
 const FOCUS_GET:u64=0xCB46515410D66217;
 const FOCUS_SET:u64=0x74C5D2DAF356C98E;
-const WANTED_SET:u64=0x88C97E5E37D82C5F;
+const WANTED_GET:u64=0xF6740262543ACD06;
+const WANTED_CLEAR:u64=0x6D738559B1B46693;
 const AMMO_REFILL:u64=0x543FAA0BF5D54848;
 const VEHICLE_GET:u64=0xE5D157829F6B52FE;
 const VEHICLE_REPAIR:u64=0x562E51A9867EED7D;
 const VEHICLE_DIRT:u64=0x116EA2F58A73CB9F;
 const VEHICLE_ENGINE:u64=0x3465D18749B305EB;
 const VEHICLE_FUEL:u64=0x27AF2B2CB362AC7B;
+const ROTATION_GET:u64=0x3CD34B701F635079;
+const ROTATION_SET:u64=0x0121BBE16337CEB2;
+const UPRIGHT:u64=0x2B04D9A709095027;
+const SPEED:u64=0x5ACC207E04945AEF;
+const IN_AIR:u64=0xB68DFF497791C813;
+const MODEL_GET:u64=0x6DEF2C9A2589560C;
+const MODEL_BOAT:u64=0xA48BC4EA86630383;
+const MODEL_TRAIN:u64=0x3E120E8B03F73707;
+const RELOAD:u64=0x008104EC861E1AEE;
 const INVINCIBLE_SET:u64=0x3BD903475A3C78C9;
 const CAN_DAMAGE:u64=0x0D0FFA028A20618C;
 const CLOCK_HOUR:u64=0x3D4E6E6637D30DF7;
@@ -28,11 +38,12 @@ const CLOCK_SET:u64=0x04D21127C5AD3A60;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
-    Health,Stamina,Armor,Focus,ClearWanted,RefillAmmo,
+    Health,Stamina,Vitals,Focus,ClearWanted,RefillAmmo,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
     InspectStats,SetRank(u8,u8,[u8;2]),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,Forward,SavePosition,ReturnPosition,CancelTeleport,Noon,Midnight,
     StartFitnessTrace,ReplayFitness(u64),
+    RefillAllVitals,BoostCapacities(bool),ToggleAssist(assist::Mode),StopAssists,UprightVehicle,ReloadWeapon,
 }
 impl Action {
     pub(crate) fn experimental(self)->bool{
@@ -43,7 +54,14 @@ impl Action {
         match self {
             Self::Health=>"Refill health",
             Self::Stamina=>"Refill stamina",
-            Self::Armor=>"Refill equipped armor",
+            Self::Vitals=>"Refill body vitals",
+            Self::RefillAllVitals=>"Refill health, stamina & vitals",
+            Self::BoostCapacities(false)=>"Boost all capacities +10",
+            Self::BoostCapacities(true)=>"Max all capacities",
+            Self::ToggleAssist(mode)=>mode.label(),
+            Self::StopAssists=>"Disable all auto assists",
+            Self::UprightVehicle=>"Upright stopped vehicle",
+            Self::ReloadWeapon=>"Reload current weapon",
             Self::Focus=>"Refill focus (experimental)",
             Self::ClearWanted=>"Clear wanted level",
             Self::RefillAmmo=>"Refill current ammo",
@@ -80,9 +98,15 @@ impl Action {
         match self {
             Self::Health=>&[HEALTH_GET,HEALTH_MAX,HEALTH_SET],
             Self::Stamina=>&[STAMINA_GET,STAMINA_MAX,STAMINA_SET],
-            Self::Armor=>&[ARMOR_GET,ARMOR_MAX,ARMOR_SET],
+            Self::Vitals=>&[HEALTH_GET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::Focus=>&[FOCUS_ENABLED,FOCUS_GET,FOCUS_SET],
-            Self::ClearWanted=>&[WANTED_SET],
+            Self::ClearWanted=>&[WANTED_GET,WANTED_CLEAR],
+            Self::RefillAllVitals=>&[HEALTH_GET,HEALTH_MAX,HEALTH_SET,STAMINA_GET,STAMINA_MAX,STAMINA_SET,VITAL_GET,VITAL_MAX,VITAL_SET],
+            Self::BoostCapacities(_)=>stats::WRITE,
+            Self::ToggleAssist(mode)=>mode.required(),
+            Self::StopAssists=>&[],
+            Self::UprightVehicle=>&[VEHICLE_GET,ROTATION_GET,ROTATION_SET,UPRIGHT,SPEED,IN_AIR,MODEL_GET,MODEL_BOAT,MODEL_TRAIN],
+            Self::ReloadWeapon=>&[RELOAD],
             Self::RefillAmmo=>&[AMMO_REFILL],
             Self::RepairVehicle=>&[VEHICLE_GET,VEHICLE_REPAIR],
             Self::CleanVehicle=>&[VEHICLE_GET,VEHICLE_DIRT],
@@ -112,6 +136,60 @@ fn vehicle(s:&Session<'_>,p:Player)->Result<Guid,&'static str> {
     let [lo,hi]=p.ped.0;
     s.guid(VEHICLE_GET,&[lo,hi,0]).map_err(|_|"Enter a current vehicle first.")
 }
+// NativeDB identifies these as six per-ped vital records, not an armor item.
+// The game's own restore script reads each max and writes it through the setter.
+fn refill_vitals(s:&Session<'_>,p:Player)->Result<bool,&'static str>{
+    let [lo,hi]=p.ped.0;
+    let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
+    if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
+    let mut parts=[None;6];
+    for (part,out) in parts.iter_mut().enumerate(){
+        let max=s.float(VITAL_MAX,&[lo,hi,part as u64])?;
+        let current=s.float(VITAL_GET,&[lo,hi,part as u64])?;
+        // Negative sentinel values indicate an absent record.
+        if max<0.0 || current<0.0 || max==0.0{continue;}
+        if max>100_000.0 || current>100_000.0 {return Err("Body vital out of range.");}
+        *out=Some((max,current));
+    }
+    if parts.iter().all(Option::is_none){return Ok(false);}
+    for (part,value) in parts.into_iter().enumerate(){
+        let Some((max,current))=value else{continue;};
+        let tolerance=(max*0.01).max(0.01);
+        if current<max-tolerance{
+            s.check_player(p)?;
+            s.call(VITAL_SET,&[lo,hi,u64::from(max.to_bits()),part as u64],0)?;
+            if s.float(VITAL_GET,&[lo,hi,part as u64])?<max-tolerance{
+                return Err("Vital readback failed; earlier refills may have applied.");
+            }
+        }
+    }
+    Ok(true)
+}
+fn upright(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    let v=vehicle(s,p)?;
+    let [a,b]=v.0;
+    let model=s.scalar(MODEL_GET,&v.0)?;
+    if model==0 || s.flag(MODEL_BOAT,&[u64::from(model)])? || s.flag(MODEL_TRAIN,&[u64::from(model)])?{
+        return Err("Upright is for stopped road vehicles, not boats or trains.");
+    }
+    if s.flag(IN_AIR,&v.0)? || !(0.0..=2.0).contains(&s.float(SPEED,&v.0)?){
+        return Err("Stop the vehicle on the ground first.");
+    }
+    let tolerance=u64::from(5.0f32.to_bits());
+    if s.flag(UPRIGHT,&[a,b,tolerance])?{return Ok("Vehicle is already upright.");}
+    let r=s.call(ROTATION_GET,&[a,b,2],2)?;
+    let angles=[f32::from_bits(r[0] as u32),f32::from_bits((r[0]>>32) as u32),f32::from_bits(r[1] as u32)];
+    if !angles.iter().all(|v|v.is_finite() && v.abs()<=360.0){return Err("Invalid rotation vector.");}
+    s.check_player(p)?;
+    if vehicle(s,p)?!=v || s.flag(IN_AIR,&v.0)? || !(0.0..=2.0).contains(&s.float(SPEED,&v.0)?){
+        return Err("Vehicle changed or moved.");
+    }
+    // Vector3 occupies two cells: (x,y) and (z,padding).
+    s.call(ROTATION_SET,&[a,b,0,u64::from(angles[2].to_bits()),2,1],0)?;
+    if s.flag(UPRIGHT,&[a,b,tolerance])?{Ok("Vehicle upright verified.")}
+    else{Ok("Upright request issued; immediate readback differs.")}
+}
+
 pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static str,&'static str> {
     s.preflight(action.required())?;
     s.check_player(p)?;
@@ -139,26 +217,26 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             }
             Ok("Stamina verified.")
         },
-        Action::Armor=>{
-            let mut parts=[None;6];
-            for part in 0..6 {
-                let max=s.float(ARMOR_MAX,&[lo,hi,part as u64])?;
-                let current=s.float(ARMOR_GET,&[lo,hi,part as u64])?;
-                if max>0.0 && max<=100_000.0 && current>=0.0 { parts[part]=Some((max,current)); }
+        Action::Vitals=>{
+            if refill_vitals(s,p)?{Ok("Body vitals verified.")}
+            else{Err("No readable active body vitals.")}
+        },
+        Action::RefillAllVitals=>{
+            execute(s,p,Action::Health)?;
+            execute(s,p,Action::Stamina).map_err(|_|"Health refilled; stamina could not be confirmed.")?;
+            match refill_vitals(s,p){
+                Ok(true)=>Ok("Health, stamina and body vitals verified."),
+                Ok(false)=>Ok("Health and stamina verified; no active body vitals."),
+                Err(_)=>Err("Health and stamina refilled; body vitals unconfirmed."),
             }
-            if parts.iter().all(Option::is_none) { return Err("No equipped armor; equip a vest first."); }
-            for (part,value) in parts.into_iter().enumerate() {
-                let Some((max,current))=value else { continue; };
-                let tolerance=(max*0.01).max(0.01);
-                if current<max-tolerance {
-                    s.check_player(p)?;
-                    s.call(ARMOR_SET,&[lo,hi,u64::from(max.to_bits()),part as u64],0)?;
-                    if s.float(ARMOR_GET,&[lo,hi,part as u64])?<max-tolerance {
-                        return Err("Armor readback failed; earlier parts may have changed.");
-                    }
-                }
-            }
-            Ok("Equipped armor verified.")
+        },
+        Action::BoostCapacities(max)=>stats::boost_all(s,p,max),
+        Action::ToggleAssist(mode)=>assist::toggle(s,p,mode),
+        Action::StopAssists=>assist::stop_all(),
+        Action::UprightVehicle=>upright(s,p),
+        Action::ReloadWeapon=>{
+            if s.flag(RELOAD,&p.ped.0)?{Ok("Reload request accepted.")}
+            else{Err("Reload unavailable; check current weapon.")}
         },
         Action::Focus=>{
             let mut meters=[None;2];
@@ -183,8 +261,14 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             Ok("Enabled focus slots verified.")
         },
         Action::ClearWanted=>{
-            s.call(WANTED_SET,&[lo,hi,0],0)?;
-            Ok("Clear wanted request issued.")
+            let current=s.scalar(WANTED_GET,&p.ped.0)?;
+            if current>6{return Err("Wanted level outside documented range.");}
+            if current!=0{
+                s.check_player(p)?;
+                s.call(WANTED_CLEAR,&p.ped.0,0)?;
+                if s.scalar(WANTED_GET,&p.ped.0)?!=0{return Err("Clear wanted not confirmed.");}
+            }
+            Ok("Wanted level 0 verified.")
         },
         Action::RefillAmmo=>{
             if s.flag(AMMO_REFILL,&p.ped.0)? { Ok("Ammo refill returned success.") }

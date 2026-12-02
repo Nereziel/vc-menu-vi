@@ -71,34 +71,73 @@ pub(crate) fn set_rank(s:&Session<'_>,p:Player,i:u8,value:u8,expected:[u8;2])
     ->Result<&'static str,&'static str>
 {
     let i=i as usize;
-    if i>=ITEMS.len() || value>100 { return Err("Invalid capacity edit."); }
+    if i>=ITEMS.len() || value>100 {return Err("Invalid capacity edit.");}
+    let mut edits=[None;4];edits[i]=Some((value,expected));
+    apply_ranks(s,p,edits)
+}
+fn boosted(pair:[u8;2],max:bool)->u8 {
+    if max{100}else{pair[0].max(pair[1]).saturating_add(10).min(100)}
+}
+pub(crate) fn boost_all(s:&Session<'_>,p:Player,max:bool)->Result<&'static str,&'static str>{
+    s.preflight(WRITE)?;
+    let data=collect(s,p)?;
+    apply_ranks(s,p,std::array::from_fn(|i|Some((boosted(data.ranks[i],max),data.ranks[i]))))
+}
+fn apply_ranks(s:&Session<'_>,p:Player,edits:[Option<(u8,[u8;2])>;4])
+    ->Result<&'static str,&'static str>
+{
     s.preflight(WRITE)?;
     s.check_player(p)?;
-    let scope=scope(p)?;
-    if pair(s,p,i)?!=expected { return Err("Rank changed since selection; refresh statistics."); }
-    // Both persistent values must be readable before making any change.
-    let ids=KINDS.map(|kind|StatId {kind,item:ITEMS[i],scope,index:-1});
-    for id in &ids {
-        if !(0..=100).contains(&saved(s,id)?) { return Err("Save-stat capacity outside 0-100."); }
+    let owner=scope(p)?;
+    if edits.iter().all(Option::is_none){return Err("No capacity selected.");}
+    // Check ALL selected runtime pairs and both persistent fields before the
+    // first write, including the bulk actions. Never invent missing fields.
+    for (i,e) in edits.iter().copied().enumerate(){
+        let Some((value,expected))=e else{continue;};
+        if value>100 || expected.iter().any(|&v|v>100){return Err("Invalid capacity value.");}
+        if pair(s,p,i)?!=expected{return Err("Rank changed since selection; refresh statistics.");}
+        for kind in KINDS{
+            let id=StatId{kind,item:ITEMS[i],scope:owner,index:-1};
+            if !(0..=100).contains(&saved(s,&id)?){return Err("Save-stat capacity outside 0-100.");}
+        }
     }
     *SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner())=None;
-    for slot in [i as u32,i as u32+30] {
+    for (i,e) in edits.iter().copied().enumerate(){
+        let Some((value,expected))=e else{continue;};
         s.check_player(p)?;
-        s.call(RANK_SET,&[p.character as u64,slot as u64,value as u64],0)?;
-        if rank(s,p,slot)?!=value { return Err("Rank readback mismatch; earlier writes may have applied."); }
-    }
-    for id in &ids {
-        s.check_player(p)?;
-        if !s.flag(SAVE_SET,&[id as *const StatId as u64,value as u64])?
-            || saved(s,id)?!=value as i32
-        { return Err("Save-stat write/readback failed; earlier writes may have applied."); }
+        if pair(s,p,i)?!=expected{return Err("Capacity changed; earlier writes may have applied.");}
+        for slot in [i as u32,i as u32+30]{
+            s.check_player(p)?;
+            if rank(s,p,slot)?!=value {
+                s.call(RANK_SET,&[p.character as u64,slot as u64,u64::from(value)],0)?;
+                if rank(s,p,slot)?!=value{return Err("Rank readback mismatch; earlier writes may have applied.");}
+            }
+        }
+        for kind in KINDS{
+            s.check_player(p)?;
+            let id=StatId{kind,item:ITEMS[i],scope:owner,index:-1};
+            let before=saved(s,&id)?;
+            if !(0..=100).contains(&before){return Err("Save-stat changed; earlier writes may have applied.");}
+            if before!=i32::from(value) && (!s.flag(SAVE_SET,&[&id as *const StatId as u64,u64::from(value)])?
+                || saved(s,&id)?!=i32::from(value)){
+                return Err("Save-stat write/readback failed; earlier writes may have applied.");
+            }
+        }
     }
     let data=collect(s,p)?;
-    if data.ranks[i]!=[value,value] { return Err("Final capacity readback mismatch."); }
+    for (i,e) in edits.iter().copied().enumerate(){
+        if let Some((value,_))=e{
+            if data.ranks[i]!=[value,value]{return Err("Final capacity readback mismatch.");}
+            for kind in KINDS{
+                let id=StatId{kind,item:ITEMS[i],scope:owner,index:-1};
+                if saved(s,&id)?!=i32::from(value){return Err("Final saved capacity readback mismatch.");}
+            }
+        }
+    }
+    s.check_player(p)?;
     *SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner())=Some(data);
-    Ok("Capacity rank and paired save values verified.")
+    Ok("Selected capacities and paired save values verified.")
 }
-
 
 // Save Garage's independently documented save research confirms currentlevel
 // and a separate ScriptCharacterPhysique record with level/points fields.
@@ -205,6 +244,12 @@ fn apply_fitness(s:&Session<'_>,p:Player,edits:[Option<(u8,u8)>;3])
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn capacity_boost_never_reduces_the_higher_pair(){
+        assert_eq!(boosted([15,40],false),50);
+        assert_eq!(boosted([98,90],false),100);
+        assert_eq!(boosted([100,0],false),100);
+        assert_eq!(boosted([0,5],true),100);
+    }
     #[test] fn fitness_ranges_are_independent(){
         assert_eq!(LEVEL_MAX,[4,3,3]);
         assert!(valid_level_edit(0,4,0));

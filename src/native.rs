@@ -446,6 +446,7 @@ extern "system" fn update_detour(collection:*mut c_void) {
         }
     }
     let request=PENDING.try_lock().ok().and_then(|mut p|p.take());
+    let had_request=request.is_some();
     if let Some(r)=request {
         let outcome=if crate::experiments::busy() {
             Err("Fitness test readback pending.")
@@ -467,4 +468,9 @@ extern "system" fn update_detour(collection:*mut c_void) {
     if let Some(message)=crate::teleport::tick(&session) { status(message); }
     if let Some(message)=crate::cash::tick(&session) { status(message); }
     if let Some(message)=crate::experiments::tick(&session) { status(message); }
+    // Do not maintain resources during queued actions, streaming jobs, cash
+    // transactions, or Fitness diagnostics. No competing native writes.
+    let pending=PENDING.try_lock().map_or(true,|p|p.is_some());
+    let foreground=had_request || pending || crate::teleport::busy() || crate::cash::busy() || crate::experiments::busy();
+    if let Some(message)=crate::assist::tick(&session,foreground){status(message);}
 }
