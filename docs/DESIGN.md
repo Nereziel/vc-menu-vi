@@ -76,3 +76,7 @@ original trampolines. No online-mode or anti-cheat bypass support.
 ## Implemented after review
 
 Menu categories, Insert, active-player capacity drafts, one-shot damage-flag toggles, fuel and native collision-streamed teleports are implemented on the feature branch. Weapon acquisition and vehicle spawning remain deferred: the examined trainers often use build-specific inventory transactions, model-pool operations or async script task APIs. These should not be replaced by invented synchronous native signatures. No complete source import from the reviewed trainers was made.
+
+## Cash transaction exception
+
+The user requested the proven Menyoo cash transaction path in the small trainer. `cash.rs` isolates the known-build inventory getter, balance getter and game-owned reward submit worker, using the MIT research from Menyoo and gta6master. This is intentionally not a guessed native hash or a general RVA editor. Preserve one in-flight job, exact readback, identity checks, bounded amounts and no automatic retries. Optional initialization refuses incompatible mappings while leaving native-only functions available. The Cash Transaction submenu is under Statistics. Direct cash writes remain excluded.

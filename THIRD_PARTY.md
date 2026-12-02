@@ -18,3 +18,5 @@ This project is distributed under MIT. The small Rust implementation draws on:
 No upstream game's binaries, assets, dump or complete native database is
 distributed. Individual native hashes are used to identify handlers, not
 hardcoded per-function RVAs.
+
+The Cash Transaction backend uses the documented reward-request ABI and worker addresses from `oakboat/gta6master/src/player_progress.cpp` and the earlier Rust port in `Nereziel/menyoo-dx12/src/native_fitness.rs`, at the pinned revisions above. The original MIT copyright notices are retained.

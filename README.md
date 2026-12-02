@@ -34,6 +34,9 @@ display, controller support and DPI scaling are not implemented.
   invincibility toggle with damage-flag readback.
 - Statistics: refresh current/paired capacity ranks, draft and apply a 0–100
   value to one capacity, read-only strength/cardio/focus levels.
+- Statistics / Cash Transaction: read the active character's balance and add
+  $100, $1,000, $10,000, $100,000 or $1,000,000 using the game-owned reward
+  transaction worker (not a direct cash write).
 - Vehicle: repair, clean, start engine, refill fuel, one-shot invincibility.
 - Teleport: waypoint, experimental 5 m forward move, save/return one position
   for the active character (process lifetime), cancel. Collision streaming,
@@ -42,7 +45,7 @@ display, controller support and DPI scaling are not implemented.
 - Optional World: 12:00 / 00:00.
 - Automatic Lucia/Jason detection; no raw ped pointer passed as a native GUID.
 
-No continuous overrides, cash, vehicle spawning, arbitrary weapon grants,
+No continuous overrides, vehicle spawning, arbitrary weapon grants,
 model changer, GPU sculptor, graphics effects, memory editor or script loader.
 Invincibility changes one flag on the selected entity; it is not automatically
 reapplied or restored on protagonist/vehicle changes. Toggle back if needed.
@@ -64,6 +67,7 @@ src/native.rs     exact-build detection, dynamic hash cache, native call frame,
                   MinHook script UpdateAll dispatcher, single bounded mailbox
 src/trainer.rs    small typed action set
 src/stats.rs      active-character rank and save-stat readback
+src/cash.rs       isolated Scarlett reward transaction backend
 src/teleport.rs   bounded native streaming job, saved position
 ```
 
@@ -89,3 +93,7 @@ trampoline stay resident until process exit. Do not unload the DLL live.
 The resolver tests use synthetic PE-stub data; they do not prove live behavior.
 
 Sources and licensing: [THIRD_PARTY.md](THIRD_PARTY.md).
+
+### Cash transaction exception
+
+Cash is deliberately not advertised as a pure native implementation. It ports the previously working Menyoo/gta6master reward submission path for Scarlett 1.0.2.1, with three pinned internal workers and two data RVAs isolated in `cash.rs`. They are validated against the title image, executable pages, PE unwind entries (leaf exception only for the two getters), entry fingerprints, vtable and transaction sentinel. Optional worker validation failure disables cash without disabling normal natives. No RVA file is needed. The reward request is 0x40 bytes and the game worker is documented to copy its payload. The trainer binds the request to the current protagonist and inventory, submits at most $100,000 per batch, waits for exact balance readback before the next batch, and never retries an unconfirmed reward. A timeout or character/inventory change stops further submission and starts a ten-second cooldown; the previous engine-owned reward may still complete. Balance readback is not a direct transaction-status query. Other trainer actions are suspended while cash is pending. No direct cash setter or arbitrary inventory editor is included. This port requires a fresh in-game test; address and layout checks cannot prove native/internal ABI safety.

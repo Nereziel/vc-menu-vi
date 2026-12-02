@@ -1,5 +1,5 @@
-//! Deliberately small, native-only set of Story Mode actions.
-use crate::{native::{Guid,Player,Session},stats,teleport::{self,Destination}};
+//! Deliberately small, native-first set of Story Mode actions.
+use crate::{cash,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
 const HEALTH_MAX:u64=0x17CDB10CB8FF5BE9;
@@ -30,7 +30,7 @@ const CLOCK_SET:u64=0x04D21127C5AD3A60;
 pub(crate) enum Action {
     Health,Stamina,Armor,Focus,ClearWanted,RefillAmmo,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerInvincible,ToggleVehicleInvincible,
-    InspectStats,SetRank(u8,u8,[u8;2]),
+    InspectStats,SetRank(u8,u8,[u8;2]),InspectCash,GrantCash(u32),
     Waypoint,Forward,SavePosition,ReturnPosition,CancelTeleport,Noon,Midnight,
 }
 impl Action {
@@ -50,6 +50,13 @@ impl Action {
             Self::ToggleVehicleInvincible=>"Toggle vehicle invincibility",
             Self::InspectStats=>"Refresh statistics",
             Self::SetRank(..)=>"Apply capacity rank",
+            Self::InspectCash=>"Refresh cash balance",
+            Self::GrantCash(100)=>"Add $100 (transaction)",
+            Self::GrantCash(1_000)=>"Add $1,000 (transaction)",
+            Self::GrantCash(10_000)=>"Add $10,000 (transaction)",
+            Self::GrantCash(100_000)=>"Add $100,000 (transaction)",
+            Self::GrantCash(1_000_000)=>"Add $1,000,000 (transaction)",
+            Self::GrantCash(_)=>"Invalid cash amount",
             Self::Waypoint=>"Teleport to map waypoint",
             Self::Forward=>"Forward 5 m (experimental)",
             Self::SavePosition=>"Save current position",
@@ -75,6 +82,7 @@ impl Action {
             Self::ToggleVehicleInvincible=>&[VEHICLE_GET,INVINCIBLE_SET,CAN_DAMAGE],
             Self::InspectStats=>stats::READ,
             Self::SetRank(..)=>stats::WRITE,
+            Self::InspectCash|Self::GrantCash(_)=>&[], // pinned internal worker checks in cash.rs
             Self::Waypoint=>teleport::WAYPOINT_REQUIRED,
             Self::Forward=>teleport::FORWARD_REQUIRED,
             Self::SavePosition=>teleport::SAVE_REQUIRED,
@@ -182,6 +190,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         },
         Action::InspectStats=>stats::refresh(s,p),
         Action::SetRank(i,value,expected)=>stats::set_rank(s,p,i,value,expected),
+        Action::InspectCash=>cash::refresh(s,p),
+        Action::GrantCash(amount)=>cash::grant(s,p,amount),
         Action::Waypoint=>teleport::begin(s,p,Destination::Waypoint),
         Action::Forward=>teleport::begin(s,p,Destination::Forward),
         Action::SavePosition=>teleport::save(s,p),

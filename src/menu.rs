@@ -1,5 +1,5 @@
 //! Compact, categorized, in-process Win32 UI. Insert opens and closes it.
-use crate::{native,stats,teleport,trainer::Action};
+use crate::{cash,native,stats,teleport,trainer::Action};
 use std::sync::Mutex;
 use std::time::Duration;
 use windows_sys::Win32::{
@@ -17,21 +17,25 @@ const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,Statistics,Vehicle,Teleport,Equipment,World }
+enum Page { Home,Player,Statistics,Cash,Vehicle,Teleport,Equipment,World }
 impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",
-            Self::Vehicle=>"Vehicle",Self::Teleport=>"Teleport",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
+            Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::Teleport=>"Teleport",Self::Equipment=>"Equipment / Weapons",Self::World=>"World"}
     }
 }
 #[derive(Clone,Copy)]
-enum Item { Page(Page),Action(Action),Rank(u8),Levels,Back }
+enum Item { Page(Page),Action(Action),Rank(u8),Levels,CashBalance,CashState,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World)];
 const PLAYER:&[Item]=&[Item::Action(Action::Health),Item::Action(Action::Stamina),Item::Action(Action::Focus),
     Item::Action(Action::TogglePlayerInvincible),Item::Action(Action::ClearWanted),Item::Back];
 const STATS:&[Item]=&[Item::Action(Action::InspectStats),Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
-    Item::Levels,Item::Back];
+    Item::Levels,Item::Page(Page::Cash),Item::Back];
+const CASH:&[Item]=&[Item::CashBalance,Item::CashState,Item::Action(Action::InspectCash),
+    Item::Action(Action::GrantCash(cash::AMOUNTS[0])),Item::Action(Action::GrantCash(cash::AMOUNTS[1])),
+    Item::Action(Action::GrantCash(cash::AMOUNTS[2])),Item::Action(Action::GrantCash(cash::AMOUNTS[3])),
+    Item::Action(Action::GrantCash(cash::AMOUNTS[4])),Item::Back];
 const VEHICLE:&[Item]=&[Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
     Item::Action(Action::StartEngine),Item::Action(Action::RefillFuel),Item::Action(Action::ToggleVehicleInvincible),Item::Back];
 const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Action(Action::Forward),Item::Action(Action::SavePosition),
@@ -40,7 +44,7 @@ const EQUIPMENT:&[Item]=&[Item::Action(Action::Armor),Item::Action(Action::Refil
 const WORLD:&[Item]=&[Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Back];
 fn items(p:Page)->&'static [Item] {
     match p { Page::Home=>HOME,Page::Player=>PLAYER,Page::Statistics=>STATS,Page::Vehicle=>VEHICLE,
-        Page::Teleport=>TELEPORT,Page::Equipment=>EQUIPMENT,Page::World=>WORLD }
+        Page::Cash=>CASH,Page::Teleport=>TELEPORT,Page::Equipment=>EQUIPMENT,Page::World=>WORLD }
 }
 struct Nav { page:Page,selected:usize,draft:[Option<u8>;4],player:Option<native::Player> }
 static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],player:None});
@@ -67,7 +71,7 @@ impl Nav {
         }
     }
     fn back(&mut self) {
-        self.page=Page::Home; self.selected=0; self.draft=[None;4];
+        self.page=if self.page==Page::Cash {Page::Statistics} else {Page::Home}; self.selected=0; self.draft=[None;4];
     }
     fn activate(&mut self) {
         self.sync();
@@ -86,7 +90,7 @@ impl Nav {
                     }
                 }
             },
-            Item::Levels=>{},
+            Item::Levels|Item::CashBalance|Item::CashState=>{},
         }
     }
     fn row(&self,item:Item)->(String,bool) {
@@ -97,8 +101,9 @@ impl Nav {
                 let available=native::has_all(a.required()) && if a==Action::CancelTeleport {
                     teleport::busy()
                 } else {
-                    self.player.is_some() && !teleport::busy()
+                    self.player.is_some() && !teleport::busy() && !cash::busy()
                         && (a!=Action::ReturnPosition || self.player.is_some_and(teleport::has_saved))
+                        && match a {Action::InspectCash=>cash::available(),Action::GrantCash(_)=>cash::can_grant(),_=>true}
                 };
                 (a.label().into(),available)
             },
@@ -108,8 +113,10 @@ impl Nav {
                     else { format!("{}/{}",pair[0],pair[1]) }
                 });
                 (format!("{}: {}",stats::NAMES[i as usize],value),
-                    native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy())
+                    native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy() && !cash::busy())
             },
+            Item::CashBalance=>(cash::balance_label(self.player),false),
+            Item::CashState=>(cash::transaction_label(self.player),false),
             Item::Levels=>{
                 let levels=self.stats().map_or([None;3],|v|v.levels);
                 let label=|i:usize| levels[i].map_or("?".into(),|v|v.to_string());

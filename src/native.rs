@@ -44,7 +44,7 @@ fn read_raw(address:usize, out:*mut c_void, size:usize)->bool {
     }
 }
 // Only integer and byte-array types are read here, for which every bit pattern is valid.
-fn read<T:Copy>(address:usize)->Option<T> {
+pub(crate) fn read<T:Copy>(address:usize)->Option<T> {
     let mut v=MaybeUninit::<T>::uninit();
     if read_raw(address,v.as_mut_ptr().cast(),size_of::<T>()) {
         Some(unsafe { v.assume_init() })
@@ -55,6 +55,9 @@ fn read_vec(address:usize,size:usize)->Option<Vec<u8>> {
     let mut bytes=vec![0u8;size];
     read_raw(address,bytes.as_mut_ptr().cast(),size).then_some(bytes)
 }
+
+#[derive(Clone,Copy)]
+pub(crate) struct InternalCode { pub(crate) address:usize, fingerprint:[u8;16] }
 
 #[derive(Clone,Copy)]
 struct Image { base:usize,text:u32,text_size:u32,pdata:u32,pdata_size:u32 }
@@ -203,6 +206,8 @@ fn install()->Result<(),&'static str> {
     if !CORE.iter().all(|h|runtime.handlers.get(h).is_some_and(|v|runtime.address(*v).is_some())) {
         return Err("Core native fingerprint validation failed.");
     }
+    // Optional internal reward workers must not prevent ordinary native initialization.
+    crate::cash::prepare(&Session {runtime:&runtime});
     status(format!("Resolved {} unique handlers; {} ambiguous hashes excluded.",runtime.handlers.len(),resolved.ambiguous));
     RUNTIME.set(runtime).map_err(|_|"Native runtime already installed.")?;
     let target=address as *mut c_void;
@@ -239,6 +244,66 @@ struct Aligned<const N:usize>([u64;N]);
 // Construction stays private to the script-update callback.
 pub(crate) struct Session<'a> { runtime:&'a Runtime }
 impl Session<'_> {
+    // Restrict internal workers to the pinned PE image, including manually
+    // mapped titles whose allocation type is not MEM_IMAGE. Never accept
+    // executable memory from some unrelated allocation.
+    fn image_page(&self,address:usize,len:usize,exec:bool)->bool {
+        let image=self.runtime.image;
+        let Some(end)=address.checked_add(len) else {return false;};
+        let Some(image_end)=image.base.checked_add(IMAGE_SIZE as usize) else {return false;};
+        if len==0 || address<image.base || end>image_end { return false; }
+        let mut mbi=MEMORY_BASIC_INFORMATION::default();
+        if unsafe {VirtualQuery(address as *const c_void,&mut mbi,size_of::<MEMORY_BASIC_INFORMATION>())}==0
+            || mbi.AllocationBase as usize!=image.base || mbi.State!=MEM_COMMIT
+            || mbi.Protect&(PAGE_NOACCESS|PAGE_GUARD)!=0
+            || (exec && mbi.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY)==0)
+        { return false; }
+        (mbi.BaseAddress as usize).checked_add(mbi.RegionSize).is_some_and(|v|end<=v)
+    }
+    pub(crate) fn image_data(&self,rva:u32,len:usize)->Option<usize>{
+        let address=self.runtime.image.base.checked_add(rva as usize)?;
+        self.image_page(address,len,false).then_some(address)
+    }
+    pub(crate) fn image_executable(&self,address:usize)->bool{
+        let image=self.runtime.image;
+        let Some(offset)=address.checked_sub(image.base) else {return false;};
+        offset>=image.text as usize
+            && offset<(image.text as usize+image.text_size as usize)
+            && self.image_page(address,1,true)
+    }
+    pub(crate) fn internal_entry(&self,rva:u32,allow_leaf:bool)->Result<InternalCode,&'static str>{
+        let image=self.runtime.image;
+        let address=image.base.checked_add(rva as usize).ok_or("Internal worker address overflow.")?;
+        if !self.image_executable(address) || !self.image_executable(address.checked_add(15).ok_or("Internal address overflow.")?)
+            || !self.image_page(address,16,true) { return Err("Internal worker not executable in the title image."); }
+        // Windows x64 leaf getters may lack unwind records; the submit worker
+        // must be a true function entry. Reject addresses inside another record.
+        let mut lo=0usize;
+        let mut hi=(image.pdata_size/12) as usize;
+        let mut entry=false;
+        while lo<hi {
+            let mid=lo+(hi-lo)/2;
+            let at=image.base+image.pdata as usize+mid*12;
+            let [start,end,_]=read::<[u32;3]>(at).ok_or("Cash unwind record unreadable.")?;
+            if end<=start || end>IMAGE_SIZE { return Err("Malformed cash unwind record."); }
+            if start==rva {
+                if start<image.text || end>image.text+image.text_size { return Err("Invalid cash function extent."); }
+                entry=true;break;
+            }
+            if start<rva {
+                if rva<end { return Err("Cash worker points inside another function."); }
+                lo=mid+1;
+            } else { hi=mid; }
+        }
+        if !entry && !allow_leaf { return Err("Cash reward worker has no matching unwind entry."); }
+        let fingerprint=read::<[u8;16]>(address).ok_or("Cash worker fingerprint unreadable.")?;
+        if fingerprint==[0;16] || fingerprint==[0xCC;16] {return Err("Cash worker entry invalid.");}
+        Ok(InternalCode{address,fingerprint})
+    }
+    pub(crate) fn internal_current(&self,code:InternalCode)->bool{
+        self.image_page(code.address,16,true) && self.image_executable(code.address)
+            && read::<[u8;16]>(code.address)==Some(code.fingerprint)
+    }
     pub(crate) fn preflight(&self,hashes:&[u64])->Result<(),&'static str> {
         if hashes.iter().all(|h| self.runtime.handlers.get(h)
             .is_some_and(|v|self.runtime.address(*v).is_some())) { Ok(()) }
@@ -293,6 +358,13 @@ impl Session<'_> {
 
 pub(crate) fn submit(action:Action) {
     if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
+    if crate::cash::busy() { return; } // preserve the in-flight reward status
+    if matches!(action,Action::InspectCash|Action::GrantCash(_)) && !crate::cash::available() {
+        status(crate::cash::unavailable_reason());return;
+    }
+    if matches!(action,Action::GrantCash(_)) && !crate::cash::can_grant() {
+        status("Previous cash reward unconfirmed; refresh after cooldown.");return;
+    }
     if crate::teleport::busy() && action!=Action::CancelTeleport {
         status("Teleport pending; wait or select Cancel teleport."); return;
     }
@@ -352,7 +424,9 @@ extern "system" fn update_detour(collection:*mut c_void) {
     }
     let request=PENDING.try_lock().ok().and_then(|mut p|p.take());
     if let Some(r)=request {
-        let outcome=if r.action==Action::CancelTeleport {
+        let outcome=if crate::cash::busy() {
+            Err("Cash reward pending; no additional action issued.")
+        } else if r.action==Action::CancelTeleport {
             crate::teleport::cancel(&session)
         } else if r.queued.elapsed()>Duration::from_secs(2) {
             Err("Queued action expired; retry in gameplay.")
@@ -364,4 +438,5 @@ extern "system" fn update_detour(collection:*mut c_void) {
         status(match outcome { Ok(s)=>s.to_owned(),Err(e)=>format!("Action refused/failed: {e}") });
     }
     if let Some(message)=crate::teleport::tick(&session) { status(message); }
+    if let Some(message)=crate::cash::tick(&session) { status(message); }
 }
