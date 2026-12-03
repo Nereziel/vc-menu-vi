@@ -100,7 +100,7 @@ const VEHICLE:&[Item]=&[Item::Action(Action::ServiceVehicle),Item::Page(Page::Ve
 const VEHICLE_MAINTENANCE:&[Item]=&[Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
     Item::Action(Action::RefillFuel),Item::Back];
 const VEHICLE_PROTECTION:&[Item]=&[Item::Action(Action::ToggleVehicleDamageProtection),Item::Action(Action::ToggleTyreProtection),
-    Item::Action(Action::VehicleLock(false)),Item::Action(Action::VehicleLock(true)),
+    Item::Action(Action::VehicleLock(false,None)),Item::Action(Action::VehicleLock(true,None)),
     Item::Page(Page::VehicleSeats),Item::Action(Action::StopEngine),Item::Action(Action::CloseVehicleDoors),Item::Page(Page::VehicleStatus),Item::Back];
 const VEHICLE_STATUS:&[Item]=&[Item::Action(Action::InspectVehicleStatus),Item::VehicleModelInfo,
     Item::VehicleHealthInfo(0),Item::VehicleHealthInfo(1),Item::VehicleHealthInfo(2),Item::VehicleSpeedInfo,
@@ -215,14 +215,14 @@ impl SeatSelection{
         (self.painted==Some(action)).then_some(action)
     }
 }
-struct Nav { page:Page,selected:usize,draft:stats::RankEdits,rank_step:usize,fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,confirmation:Confirmation,vehicle_category:u8,vehicle_ordinal:usize,spawn_distance:usize,cash_amount:u32,cash_step:usize,clock_draft:Option<[u8;2]>,health_draft:Option<(u32,u32)>,pool_choice:Option<u32>,reserve_draft:Option<(u32,i32,i32)>,seats:SeatSelection }
-static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],rank_step:1,fitness_draft:[None;3],player:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,confirmation:Confirmation::new(),vehicle_category:0,vehicle_ordinal:0,spawn_distance:1,cash_amount:1000,cash_step:1,clock_draft:None,health_draft:None,pool_choice:None,reserve_draft:None,seats:SeatSelection::new()});
+struct Nav { page:Page,selected:usize,draft:stats::RankEdits,rank_step:usize,fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,confirmation:Confirmation,vehicle_category:u8,vehicle_ordinal:usize,spawn_distance:usize,cash_amount:u32,cash_step:usize,clock_draft:Option<[u8;2]>,health_draft:Option<(u32,u32)>,pool_choice:Option<u32>,reserve_draft:Option<(u32,i32,i32)>,seats:SeatSelection,lock_shown:Option<trainer::ProtectionSample> }
+static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],rank_step:1,fitness_draft:[None;3],player:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,confirmation:Confirmation::new(),vehicle_category:0,vehicle_ordinal:0,spawn_distance:1,cash_amount:1000,cash_step:1,clock_draft:None,health_draft:None,pool_choice:None,reserve_draft:None,seats:SeatSelection::new(),lock_shown:None});
 impl Nav {
     fn sync(&mut self) {
         if !page_allowed(self.page,config::get()){self.page=Page::Home;self.selected=0;self.confirmation.clear();}
         self.selected=self.selected.min(items(self.page).len()-1);
         let p=native::player_snapshot();
-        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.confirmation.clear(); self.coord_draft=None; self.slot=0; self.clock_draft=None; self.health_draft=None; self.pool_choice=None; self.reserve_draft=None; self.seats=SeatSelection::new(); }
+        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.confirmation.clear(); self.coord_draft=None; self.slot=0; self.clock_draft=None; self.health_draft=None; self.pool_choice=None; self.reserve_draft=None; self.seats=SeatSelection::new(); self.lock_shown=None; }
         self.confirmation.expire(Instant::now(),config::get().confirmation_timeout());
         if self.confirmation.pending.is_some()&&!self.row(items(self.page)[self.selected]).1{self.confirmation.clear();}
         if self.health_draft.is_some_and(|(_,expected)|trainer::sampled_health(self.player).map(|v|v[1])!=Some(expected)){
@@ -369,6 +369,7 @@ impl Nav {
         if !matches!(items(self.page)[self.selected],Item::AcquireWeapon|Item::SpawnVehicle){self.confirmation.clear();}
         match items(self.page)[self.selected] {
             Item::Page(p)=>{ if !page_allowed(p,config::get()){return;} self.page=p; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
+                self.lock_shown=None;
                 if p==Page::VehicleSeats {self.seats=SeatSelection::new();}
                 if p==Page::AmmoPools {self.reserve_draft=None;}
                 if p==Page::HealthEditor {self.health_draft=None;}
@@ -377,6 +378,23 @@ impl Nav {
                 if p==Page::World {self.clock_draft=None;}
             },
             Item::Back=>self.back(),
+            Item::Action(Action::VehicleLock(lock,_))=>{
+                // Only act on the target actually painted, not a new nearest
+                // car which may have appeared since the user's last frame.
+                let current=trainer::sampled_protection(self.player,trainer::ProtectionScope::Vehicle);
+                let Some(shown)=self.lock_shown else{
+                    native::status("Waiting for vehicle preview; try again.");return;
+                };
+                let Some(target)=shown.target else{
+                    native::status(shown.target_error.unwrap_or("No confirmed vehicle nearby."));return;
+                };
+                if current.and_then(|sample|sample.target)!=Some(target){
+                    native::status("Vehicle preview changed; confirm again.");return;
+                }
+                if let Some(p)=self.player{
+                    native::submit_for_player(Action::VehicleLock(lock,Some(target)),p);
+                }
+            },
             Item::Action(a)=>{
                 if a==Action::InspectStats || matches!(a,Action::BoostCapacities(_)) { self.draft=[None;4]; }
                 if a==Action::InspectFitness { self.fitness_draft=[None;3]; }
@@ -528,7 +546,8 @@ impl Nav {
                             Action::AcquireWeapon(index)=>acquisition::can_acquire(self.player,index),
                             Action::SpawnVehicle(..)=>spawn::available(),
                             Action::RecheckSpawn=>spawn::can_recheck(self.player),
-                            Action::ToggleAssist(_)|Action::EnableSurvivalAssists=>!native::assist_stop_pending(),_=>true}
+                            Action::ToggleAssist(_)|Action::EnableSurvivalAssists=>!native::assist_stop_pending(),
+                            Action::VehicleLock(..)=>self.lock_shown.is_some_and(|s|s.target.is_some()),_=>true}
                 }};
                 let label=match a {
                     Action::StopAssists if native::assist_stop_pending()=>"Stopping automatic assists...".into(),
@@ -539,17 +558,10 @@ impl Nav {
                         trainer::sampled_protection(self.player,trainer::ProtectionScope::Vehicle).and_then(|v|v.damage_protected))),
                     Action::ToggleTyreProtection=>format!("Tyre protection: {}",trainer::protection_label(
                         trainer::sampled_protection(self.player,trainer::ProtectionScope::Vehicle).and_then(|v|v.tyres_protected))),
-                    Action::VehicleLock(lock)=>{
+                    Action::VehicleLock(lock,_)=>self.lock_shown.map_or_else(||{
                         let verb=if lock{"Lock"}else{"Unlock"};
-                        let current=trainer::sampled_protection(self.player,trainer::ProtectionScope::Vehicle).and_then(|v|v.lock);
-                        if let Some(value)=current{
-                            format!("{verb} current vehicle [{}]",trainer::sampled_lock_label(Some(value)))
-                        }else if trainer::nearby_lock_available(){
-                            format!("{verb} current / nearby vehicle")
-                        }else{
-                            format!("{verb} current vehicle [?]")
-                        }
-                    },
+                        format!("{verb}: waiting for {}vehicle",if trainer::nearby_lock_available(){"current / nearby "}else{"current "})
+                    },|sample|sample.lock_label(lock)),
                     Action::GrantCash(amount)=>format!("Add {} (transaction)",cash::amount_label(amount)),
                     _=>a.label().into(),
                 };
@@ -740,6 +752,9 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
                     let sample=trainer::sampled_seats(n.player);
                     n.seats.show(sample);
                 }
+                n.lock_shown=if n.page==Page::VehicleProtection{
+                    trainer::sampled_protection(n.player,trainer::ProtectionScope::Vehicle)
+                }else{None};
                 paint_rect(dc,RECT {left:0,top:0,right:WIDTH,bottom:HEIGHT},rgb(22,25,32));
                 paint_rect(dc,RECT {left:0,top:0,right:WIDTH,bottom:4},rgb(74,164,217));
                 let font=unsafe { GetStockObject(DEFAULT_GUI_FONT) };
@@ -747,7 +762,9 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
                 unsafe { SetBkMode(dc,TRANSPARENT as i32); }
                 text(dc,14,13,"VC MENU VI   /   NATIVE TRAINER",rgb(239,244,251));
                 text(dc,14,37,&native::state(),rgb(151,187,209));
-                let subtitle=if n.page==Page::Home {config::warning().map(str::to_owned)}else{None};
+                let subtitle=if n.page==Page::Home {config::warning().map(str::to_owned)}
+                    else if n.page==Page::VehicleProtection{n.lock_shown.map(|v|v.target_label())}
+                    else{None};
                 text(dc,14,62,&subtitle.unwrap_or_else(||format!("{}   |   Story Mode",n.page.name())),rgb(151,187,209));
                 for (i,item) in items(n.page).iter().copied().enumerate() {
                     let y=FIRST+i as i32*ROW;
@@ -843,7 +860,7 @@ pub(crate) fn run(module:usize) {
         if !same_host{
             MOUSE_HOST.with(|v|v.set(0));
             let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
-            n.confirmation.clear();n.seats=SeatSelection::new();
+            n.confirmation.clear();n.seats=SeatSelection::new();n.lock_shown=None;
         }
         let mut poll_modified=false;
         if let Some(capture)=capture.as_ref().filter(|c|c.available()){
@@ -872,7 +889,7 @@ pub(crate) fn run(module:usize) {
         if foreground.is_some() {
             if edges[0] {
                 open=!open;
-                {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.confirmation.clear();n.seats=SeatSelection::new();}
+                {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.confirmation.clear();n.seats=SeatSelection::new();n.lock_shown=None;}
                 if open { native::request_init(); }
             }
             if open {

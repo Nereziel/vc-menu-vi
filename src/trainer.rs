@@ -35,7 +35,9 @@ const ENTITY_COORDS:u64=0x6C660BB25792A0F9;
 // Scarlett NativeDB: Vector3 (two cells), float radius, model key, int flags;
 // returns a two-cell Vehicle GUID. Filter flags are a cross-title hypothesis.
 const CLOSEST_VEHICLE:u64=0xC9BAE7E4AD0BA2FC;
-const CLOSEST_ROAD_FLAGS:u64=70;
+// Candidate flags from the GTA V native reference; VI semantics are still
+// unverified. Only the closest independently validated return is eligible.
+const CLOSEST_FLAGS:[u64;3]=[70,127,0];
 const NEARBY_VEHICLE_REQUIRED:&[u64]=&[ANY_VEHICLE,ON_FOOT,IS_ENTITY_VEHICLE,ENTITY_COORDS,CLOSEST_VEHICLE,crate::native::EXISTS];
 const SEAT_COUNT:u64=0x00C5E83C65A878C9;
 const MAX_PASSENGERS:u64=0xEA19D1F9563AA0E3;
@@ -109,7 +111,7 @@ pub(crate) enum Action {
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
-    VehicleLock(bool),ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
+    VehicleLock(bool,Option<VehicleTarget>),ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
@@ -167,8 +169,8 @@ impl Action {
             Self::ClearWanted=>"Clear wanted level",
             Self::RefillAmmo=>"Refill current ammo type",
             Self::MaxOwnedAmmo=>"Max all owned ammo types",
-            Self::VehicleLock(false)=>"Unlock vehicle",
-            Self::VehicleLock(true)=>"Lock vehicle",
+            Self::VehicleLock(false,_)=>"Unlock vehicle",
+            Self::VehicleLock(true,_)=>"Lock vehicle",
             Self::ToggleTyreProtection=>"Toggle tyre protection",
             Self::InspectSeats=>"Refresh vehicle seats",
             Self::MoveSeat(..)=>"Move to selected free seat",
@@ -246,7 +248,7 @@ impl Action {
             Self::RefillAmmo=>assist::Mode::Ammo.required(),
             Self::RepairVehicle=>REPAIR_REQUIRED,
             Self::MaxOwnedAmmo=>equipment::REQUIRED,
-            Self::VehicleLock(_)=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,LOCK_GET,LOCK_SET],
+            Self::VehicleLock(..)=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,LOCK_GET,LOCK_SET],
             Self::ToggleTyreProtection=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,TYRES_BURST_GET,TYRES_BURST_SET],
             Self::InspectSeats=>SEAT_READ,
             Self::MoveSeat(..)|Self::EnterSeat(..)=>SEAT_WRITE,
@@ -354,10 +356,29 @@ pub(crate) fn nearby_lock_available()->bool{
     config::get().nearby_vehicle_lock&&crate::native::has_all(NEARBY_VEHICLE_REQUIRED)
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct VehicleTarget{vehicle:Guid,nearby:bool}
-fn closest_vehicle_args(position:teleport::Vec3,radius:u8)->[u64;5]{
+pub(crate) struct VehicleTarget{vehicle:Guid,nearby:bool}
+fn closest_vehicle_args(position:teleport::Vec3,radius:u8,flags:u64)->[u64;5]{
     let [xy,z]=position.slots();
-    [xy,z,u64::from(f32::from(radius).to_bits()),0,CLOSEST_ROAD_FLAGS]
+    [xy,z,u64::from(f32::from(radius).to_bits()),0,flags]
+}
+fn raw_candidate(cells:[u64;2])->Option<Guid>{
+    (cells!=[0,0]&&!cells.contains(&u64::MAX)).then_some(Guid(cells))
+}
+fn vehicle_candidate(s:&Session<'_>,hash:u64,args:&[u64])->Result<Option<Guid>,&'static str>{
+    let cells=s.call(hash,args,2)?;
+    let Some(v)=raw_candidate([cells[0],cells[1]])else{return Ok(None);};
+    if s.flag(crate::native::EXISTS,&v.0)?{Ok(Some(v))}else{Ok(None)}
+}
+// A lingering association after exit is not proof of actual occupancy.
+fn occupied_target(s:&Session<'_>,p:Player)->Result<Option<VehicleTarget>,&'static str>{
+    s.check_player(p)?;
+    if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?){return Err("Player dead or health unavailable.");}
+    let [a,b]=p.ped.0;
+    let Some(v)=vehicle_candidate(s,VEHICLE_GET,&[a,b,0])?else{return Ok(None);};
+    let [lo,hi]=v.0;
+    if !s.flag(IN_VEHICLE,&[a,b,lo,hi,0,0,0])?{return Ok(None);}
+    s.check_player(p)?;
+    Ok(Some(VehicleTarget{vehicle:v,nearby:false}))
 }
 fn nearby_position_ok(origin:teleport::Vec3,target:teleport::Vec3,radius:u8)->bool{
     origin.valid()&&target.valid()&&(2..=12).contains(&radius)
@@ -367,9 +388,9 @@ fn check_on_foot(s:&Session<'_>,p:Player)->Result<(),&'static str>{
     s.check_player(p)?;
     let [a,b]=p.ped.0;
     if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?)
-        ||s.optional_guid(VEHICLE_GET,&[a,b,0])?.is_some()
         ||s.flag(ANY_VEHICLE,&[a,b,0,0,1])?
-        ||!s.flag(ON_FOOT,&p.ped.0)?{
+        ||!s.flag(ON_FOOT,&p.ped.0)?
+        ||occupied_target(s,p)?.is_some(){
         return Err("Stand on foot beside the vehicle; wait for entry/exit to finish.");
     }
     Ok(())
@@ -385,16 +406,7 @@ fn check_nearby_target(s:&Session<'_>,p:Player,v:Guid,radius:u8)->Result<(),&'st
     s.check_player(p)
 }
 fn lock_target(s:&Session<'_>,p:Player,cfg:config::Settings)->Result<VehicleTarget,&'static str>{
-    s.check_player(p)?;
-    if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?){
-        return Err("Player dead or health unavailable.");
-    }
-    let [a,b]=p.ped.0;
-    if let Some(v)=s.optional_guid(VEHICLE_GET,&[a,b,0])?{
-        // Never fall back to another car during an ambiguous transition.
-        check_vehicle(s,p,v)?;
-        return Ok(VehicleTarget{vehicle:v,nearby:false});
-    }
+    if let Some(target)=occupied_target(s,p)?{return Ok(target);}
     if !cfg.nearby_vehicle_lock{return Err("Enter a current vehicle; nearby lookup disabled in INI.");}
     find_nearby_vehicle(s,p,cfg.nearby_vehicle_radius_m)
 }
@@ -402,8 +414,20 @@ fn find_nearby_vehicle(s:&Session<'_>,p:Player,radius:u8)->Result<VehicleTarget,
     s.preflight(NEARBY_VEHICLE_REQUIRED).map_err(|_|"Nearby vehicle lookup unavailable.")?;
     check_on_foot(s,p)?;
     let origin=teleport::coords(s,p.ped)?;
-    let v=s.optional_guid(CLOSEST_VEHICLE,&closest_vehicle_args(origin,radius))?
-        .ok_or("No matching vehicle nearby; stand closer.")?;
+    let mut best:Option<(Guid,f32)>=None;
+    let mut seen=[None;CLOSEST_FLAGS.len()];
+    for (i,flags) in CLOSEST_FLAGS.into_iter().enumerate(){
+        s.check_player(p)?;
+        let Some(v)=vehicle_candidate(s,CLOSEST_VEHICLE,&closest_vehicle_args(origin,radius,flags))?else{continue;};
+        if seen[..i].contains(&Some(v)){continue;}
+        seen[i]=Some(v);
+        if !s.flag(IS_ENTITY_VEHICLE,&v.0)?{continue;}
+        let position=teleport::coords(s,v)?;
+        if !nearby_position_ok(origin,position,radius){continue;}
+        let distance=origin.distance(position);
+        if best.is_none_or(|(_,old)|distance<old){best=Some((v,distance));}
+    }
+    let (v,_)=best.ok_or("No valid nearby vehicle (filters 70/127/0); stand closer.")?;
     check_nearby_target(s,p,v,radius)?;
     Ok(VehicleTarget{vehicle:v,nearby:true})
 }
@@ -411,19 +435,16 @@ pub(crate) fn nearby_entry_available()->bool{
     config::get().nearby_vehicle_entry&&crate::native::has_all(NEARBY_VEHICLE_REQUIRED)
 }
 fn seat_target(s:&Session<'_>,p:Player)->Result<VehicleTarget,&'static str>{
-    s.check_player(p)?;
-    let [a,b]=p.ped.0;
-    if let Some(v)=s.optional_guid(VEHICLE_GET,&[a,b,0])?{
-        check_vehicle(s,p,v)?;
-        return Ok(VehicleTarget{vehicle:v,nearby:false});
-    }
+    if let Some(target)=occupied_target(s,p)?{return Ok(target);}
     let cfg=config::get();
     if !cfg.nearby_vehicle_entry{return Err("Enter a current vehicle; nearby entry disabled in INI.");}
     find_nearby_vehicle(s,p,cfg.nearby_vehicle_radius_m)
 }
-fn set_vehicle_lock(s:&Session<'_>,p:Player,lock:bool)->Result<&'static str,&'static str>{
+fn set_vehicle_lock(s:&Session<'_>,p:Player,lock:bool,expected:Option<VehicleTarget>)->Result<&'static str,&'static str>{
     let cfg=config::get();
+    let expected=expected.ok_or("Wait for a vehicle preview before locking/unlocking.")?;
     let target=lock_target(s,p,cfg)?;
+    if target!=expected{return Err("Displayed vehicle changed; confirm the new target again.");}
     let v=target.vehicle;
     let wanted=if lock{2}else{1};
     let before=s.scalar(LOCK_GET,&v.0)?;
@@ -479,6 +500,25 @@ pub(crate) enum ProtectionScope { Player,Vehicle }
 pub(crate) struct ProtectionSample{
     player:Player,scope:ProtectionScope,at:std::time::Instant,
     pub damage_protected:Option<bool>,pub tyres_protected:Option<bool>,pub lock:Option<u32>,
+    pub target:Option<VehicleTarget>,pub target_error:Option<&'static str>,
+    model:Option<u64>,distance:Option<f32>,
+}
+impl ProtectionSample{
+    pub(crate) fn target_label(self)->String{
+        let Some(target)=self.target else{return if self.target_error.is_some(){"No confirmed vehicle".into()}else{"Waiting for vehicle".into()};};
+        let prefix=if target.nearby{"Nearby"}else{"Current"};
+        let name=self.model.map_or("vehicle".into(),|model|
+            crate::vehicle_catalog::name_for_model(model).map_or_else(||format!("{model:016X}"),str::to_owned));
+        if let Some(distance)=self.distance{format!("{prefix}: {name} ({distance:.1} m)")}
+        else{format!("{prefix}: {name}")}
+    }
+    pub(crate) fn lock_label(self,lock:bool)->String{
+        let verb=if lock{"Lock"}else{"Unlock"};
+        match self.target{
+            Some(target)=>format!("{verb} {} vehicle [{}]",if target.nearby{"nearby"}else{"current"},sampled_lock_label(self.lock)),
+            None=>format!("{verb}: no confirmed vehicle"),
+        }
+    }
 }
 #[derive(Default)]
 struct ProtectionView{
@@ -532,22 +572,35 @@ fn read_protection(s:&Session<'_>,p:Player,scope:ProtectionScope)->Result<Protec
     s.preflight(&[HEALTH_GET])?;
     s.check_player(p)?;
     if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?){return Err("Player unavailable.");}
-    let entity=match scope{
-        ProtectionScope::Player=>p.ped,
-        ProtectionScope::Vehicle=>{
-            s.preflight(&[VEHICLE_GET,IN_VEHICLE])?;
-            vehicle(s,p)?
-        }
+    let mut sample=ProtectionSample{player:p,scope,at:std::time::Instant::now(),
+        damage_protected:None,tyres_protected:None,lock:None,target:None,target_error:None,model:None,distance:None};
+    if scope==ProtectionScope::Player{
+        sample.damage_protected=s.preflight(&[CAN_DAMAGE]).and_then(|_|s.flag(CAN_DAMAGE,&p.ped.0)).ok().map(|v|!v);
+        s.check_player(p)?;
+        return Ok(sample);
+    }
+    s.preflight(&[VEHICLE_GET,IN_VEHICLE])?;
+    let cfg=config::get();
+    let target=match lock_target(s,p,cfg){
+        Ok(target)=>target,
+        Err(e)=>{s.check_player(p)?;sample.target_error=Some(e);return Ok(sample);}
     };
-    let damage_protected=s.preflight(&[CAN_DAMAGE]).and_then(|_|s.flag(CAN_DAMAGE,&entity.0)).ok().map(|v|!v);
-    let (tyres_protected,lock)=if scope==ProtectionScope::Vehicle{
-        // Tyre getter is already used by the manual toggle; it is less
-        // strongly identified in NativeDB than the damage and lock getters.
-        (s.preflight(&[TYRES_BURST_GET]).and_then(|_|s.flag(TYRES_BURST_GET,&entity.0)).ok().map(|v|!v),
-         s.preflight(&[LOCK_GET]).and_then(|_|s.scalar(LOCK_GET,&entity.0)).ok())
-    }else{(None,None)};
-    if scope==ProtectionScope::Vehicle{check_vehicle(s,p,entity)?;}else{s.check_player(p)?;}
-    Ok(ProtectionSample{player:p,scope,at:std::time::Instant::now(),damage_protected,tyres_protected,lock})
+    let v=target.vehicle;
+    sample.lock=s.preflight(&[LOCK_GET]).and_then(|_|s.scalar(LOCK_GET,&v.0)).ok();
+    sample.model=s.preflight(&[MODEL_GET]).and_then(|_|s.call(MODEL_GET,&v.0,1))
+        .ok().map(|r|r[0]).filter(|model|*model!=0&&*model!=u64::MAX);
+    if target.nearby{
+        // Preview only lock state. Do not expose nearby tyre/damage toggles.
+        sample.distance=Some(teleport::coords(s,p.ped)?.distance(teleport::coords(s,v)?));
+        check_nearby_target(s,p,v,cfg.nearby_vehicle_radius_m)?;
+    }else{
+        sample.damage_protected=s.preflight(&[CAN_DAMAGE]).and_then(|_|s.flag(CAN_DAMAGE,&v.0)).ok().map(|v|!v);
+        sample.tyres_protected=s.preflight(&[TYRES_BURST_GET]).and_then(|_|s.flag(TYRES_BURST_GET,&v.0)).ok().map(|v|!v);
+        check_vehicle(s,p,v)?;
+    }
+    sample.target=Some(target);
+    sample.at=std::time::Instant::now();
+    Ok(sample)
 }
 pub(crate) fn tick_protection(s:&Session<'_>,paused:bool){
     if paused{
@@ -1133,13 +1186,13 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
     s.check_player(p)?;
     let [lo,hi]=p.ped.0;
     if matches!(action,Action::TogglePlayerDamageProtection|Action::ToggleVehicleDamageProtection|
-        Action::ToggleTyreProtection|Action::VehicleLock(_)){
+        Action::ToggleTyreProtection|Action::VehicleLock(..)){
         invalidate_protection();
     }
     // Never present a stale status sample after a manual vehicle mutation.
     if matches!(action,Action::ServiceVehicle|Action::RepairVehicle|Action::CleanVehicle|
         Action::StartEngine|Action::StopEngine|Action::CloseVehicleDoors|Action::RefillFuel|
-        Action::VehicleLock(_)|Action::ToggleTyreProtection|Action::ToggleVehicleDamageProtection|
+        Action::VehicleLock(..)|Action::ToggleTyreProtection|Action::ToggleVehicleDamageProtection|
         Action::UprightVehicle|Action::MoveSeat(..)|Action::EnterSeat(..)){
         invalidate_vehicle_status();
     }
@@ -1257,7 +1310,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             repair_vehicle(s,p,v,true)?;
             Ok("Engine, body and tank health verified at full.")
         },
-        Action::VehicleLock(lock)=>set_vehicle_lock(s,p,lock),
+        Action::VehicleLock(lock,expected)=>set_vehicle_lock(s,p,lock,expected),
         Action::TestAllBuffs(enable)=>set_all_buffs(s,p,enable),
         Action::InspectSeats=>inspect_seats(s,p),
         Action::MoveSeat(binding,slot)=>move_seat(s,p,binding,slot,false),
@@ -1389,12 +1442,16 @@ mod tests{
     #[test] fn closest_vehicle_abi_and_nearby_distance_guard(){
         let p=teleport::Vec3::new(1.0,2.0,3.0);
         let [a,b]=p.slots();
-        assert_eq!(closest_vehicle_args(p,6),[a,b,u64::from(6.0f32.to_bits()),0,70]);
+        assert_eq!(CLOSEST_FLAGS,[70,127,0]);
+        for flags in CLOSEST_FLAGS{assert_eq!(closest_vehicle_args(p,6,flags),[a,b,u64::from(6.0f32.to_bits()),0,flags]);}
+        assert_eq!(raw_candidate([0,0]),None);
+        assert_eq!(raw_candidate([u64::MAX,0]),None);
+        assert_eq!(raw_candidate([12,34]),Some(Guid([12,34])));
         assert!(nearby_position_ok(p,teleport::Vec3::new(4.0,6.0,3.0),6));
         assert!(!nearby_position_ok(p,teleport::Vec3::new(8.0,2.0,3.0),6));
         assert!(!nearby_position_ok(p,teleport::Vec3::new(1.0,2.0,6.0),6));
         assert!(!nearby_position_ok(p,teleport::Vec3::new(f32::NAN,0.0,0.0),6));
-        assert!(!Action::VehicleLock(false).required().contains(&CLOSEST_VEHICLE));
+        assert!(!Action::VehicleLock(false,None).required().contains(&CLOSEST_VEHICLE));
         assert!(NEARBY_VEHICLE_REQUIRED.contains(&CLOSEST_VEHICLE));
     }
     #[test] fn all_buffs_require_all_three_distinct_candidates(){
@@ -1475,7 +1532,8 @@ mod tests{
         let mut view=ProtectionView::default();
         view.interest(Some(ProtectionScope::Vehicle),now);
         view.sample=Some(ProtectionSample{player,scope:ProtectionScope::Vehicle,at:now,
-            damage_protected:Some(true),tyres_protected:None,lock:Some(2)});
+            damage_protected:Some(true),tyres_protected:None,lock:Some(2),
+            target:Some(VehicleTarget{vehicle:Guid([5,6]),nearby:false}),target_error:None,model:None,distance:None});
         assert_eq!(view.sampled(Some(player),ProtectionScope::Vehicle,now).unwrap().damage_protected,Some(true));
         assert!(view.sampled(Some(other),ProtectionScope::Vehicle,now).is_none());
         assert!(view.sampled(Some(player),ProtectionScope::Player,now).is_none());
