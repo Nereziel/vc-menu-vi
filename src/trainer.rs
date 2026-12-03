@@ -126,7 +126,7 @@ pub(crate) enum Action {
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
     VehicleLock(bool,Option<VehicleTarget>),ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
-    InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
+    InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,CaptureFitnessProgress,CompareFitnessProgress,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,WaypointAt(teleport::WaypointKey),InspectWaypoint,ClearWaypoint(teleport::WaypointKey),ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
     InspectWeather,SetWeather(Weather),TestWeather(ExtraWeather),ClearWeather,
@@ -135,7 +135,7 @@ pub(crate) enum Action {
 impl Action {
     pub(crate) fn allowed(self,cfg:config::Settings)->bool{
         match self {
-            Self::InspectFitness=>cfg.fitness_saved,
+            Self::InspectFitness|Self::CaptureFitnessProgress|Self::CompareFitnessProgress=>cfg.fitness_saved,
             Self::SetFitness(..)|Self::MaxFitness(..)=>cfg.fitness_saved,
             Self::InspectFocus=>cfg.focus,
             Self::TestAllBuffs(_)=>cfg.buffs,
@@ -199,7 +199,9 @@ impl Action {
             Self::InspectVehicleStatus=>"Refresh current vehicle status",
             Self::InspectStats=>"Refresh statistics",
             Self::ApplyRanks(_)=>"Apply capacity drafts",
-            Self::InspectFitness=>"Refresh Fitness",
+            Self::InspectFitness=>"Refresh saved Fitness",
+            Self::CaptureFitnessProgress=>"Capture progress baseline",
+            Self::CompareFitnessProgress=>"Compare after activity",
             Self::SetFitness(..)=>"Apply saved Fitness level",
             Self::MaxFitness(..)=>"Max all Fitness levels (experimental)",
             Self::InspectCash=>"Refresh cash balance",
@@ -280,6 +282,7 @@ impl Action {
             Self::InspectStats=>stats::READ,
             Self::ApplyRanks(_)=>stats::WRITE,
             Self::InspectFitness=>stats::FITNESS_READ,
+            Self::CaptureFitnessProgress|Self::CompareFitnessProgress=>stats::READ,
             Self::SetFitness(..)|Self::MaxFitness(..)=>stats::FITNESS_WRITE,
             Self::InspectCash|Self::GrantCash(_)=>&[], // pinned internal worker checks in cash.rs
             Self::Waypoint|Self::WaypointAt(_)=>teleport::WAYPOINT_REQUIRED,
@@ -1388,6 +1391,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::InspectStats=>stats::refresh(s,p),
         Action::ApplyRanks(edits)=>stats::apply_drafts(s,p,edits),
         Action::InspectFitness=>stats::refresh_fitness(s,p),
+        Action::CaptureFitnessProgress=>stats::capture_progress(s,p),
+        Action::CompareFitnessProgress=>stats::compare_progress(s,p),
         Action::SetFitness(i,value,expected)=>stats::set_level(s,p,i,value,expected),
         Action::MaxFitness(expected)=>stats::max_fitness(s,p,expected),
         Action::InspectCash=>cash::refresh(s,p),
@@ -1450,7 +1455,7 @@ mod tests{
     use super::*;
     #[test] fn config_gates_all_experimental_actions(){
         let off=config::Settings::experiments_off();
-        for action in [Action::InspectFitness,Action::SetFitness(0,1,0),Action::MaxFitness([0;3]),
+        for action in [Action::InspectFitness,Action::CaptureFitnessProgress,Action::CompareFitnessProgress,Action::SetFitness(0,1,0),Action::MaxFitness([0;3]),
             Action::InspectFocus,
             Action::TestInfiniteClip(true),Action::TestInfiniteClip(false),Action::TestAllBuffs(true),Action::TestAllBuffs(false)]{
             assert!(action.experimental());
@@ -1464,6 +1469,10 @@ mod tests{
         let saved=config::Settings{fitness_saved:true,..off};
         assert!(Action::SetFitness(0,1,0).allowed(saved));
         assert!(Action::InspectFitness.allowed(saved));
+        for action in [Action::CaptureFitnessProgress,Action::CompareFitnessProgress]{
+            assert!(action.allowed(saved));
+            assert_eq!(action.required(),stats::READ);
+        }
         let no_acquire=config::Settings{weapon_acquisition:false,..off};
         assert!(!Action::AcquireWeapon(0).allowed(no_acquire));
         assert!(Action::EquipWeapon(0).allowed(no_acquire));

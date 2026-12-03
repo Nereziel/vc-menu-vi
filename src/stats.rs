@@ -19,6 +19,11 @@ pub(crate) const LEVEL_MAX:[u8;3]=[4,3,3];
 pub(crate) const LEVEL_NAMES:[&str;3]=["Strength","Cardio","Focus"];
 pub(crate) const FITNESS_READ:&[u64]=&[SAVE_GET];
 pub(crate) const FITNESS_WRITE:&[u64]=&[SAVE_GET,SAVE_SET];
+// JOAAT of the observed saved-stat kind names, not runtime physique offsets.
+const FITNESS_KINDS:[u32;3]=[LEVEL_KIND,0x6A2101EE,0xBC5BFE69];
+const FITNESS_KIND_NAMES:[&str;3]=["currentlevel","numlevelups","numleveldowns"];
+const CHARACTER_SLOT_COUNT:usize=37;
+const PROGRESS_WINDOW:Duration=Duration::from_secs(30*60);
 pub(crate) const NAMES:[&str;4]=["Health capacity","Stamina capacity","Melee stamina capacity","Focus capacity"];
 
 // Collapse matching values without hiding mismatches or missing save data.
@@ -348,6 +353,92 @@ pub(crate) fn refresh_fitness(s:&Session<'_>,p:Player)->Result<&'static str,&'st
     Ok("Saved fitness levels read; live physique is separate.")
 }
 
+// Manual read-only comparison across a real workout. RAGE.Tools identifies
+// RANK_GET as an indexed 37-int character record, not a physique accessor.
+// Keep raw signed values and explicit gaps: the 0..100 capacity guard does
+// not apply to unidentified indices. Do not assign names to changed slots.
+#[derive(Clone,Copy,Debug)]
+struct ProgressSample{
+    player:Player,at:Instant,
+    slots:[Option<i32>;CHARACTER_SLOT_COUNT],
+    stats:[[Option<i32>;3];3],
+}
+impl ProgressSample{
+    fn matches(self,player:Player,now:Instant)->bool{
+        self.player==player&&now.saturating_duration_since(self.at)<PROGRESS_WINDOW
+    }
+}
+static PROGRESS_BASELINE:Mutex<Option<ProgressSample>>=Mutex::new(None);
+fn progress_baseline(player:Player,now:Instant)->Option<ProgressSample>{
+    (*PROGRESS_BASELINE.lock().unwrap_or_else(|e|e.into_inner())).filter(|sample|sample.matches(player,now))
+}
+pub(crate) fn progress_ready(player:Option<Player>)->bool{
+    player.is_some_and(|p|progress_baseline(p,Instant::now()).is_some())
+}
+fn sample_progress(s:&Session<'_>,p:Player)->Result<ProgressSample,&'static str>{
+    s.preflight(READ)?;
+    s.check_player(p)?;
+    let owner=scope(p)?;
+    let mut slots=[None;CHARACTER_SLOT_COUNT];
+    for (i,v) in slots.iter_mut().enumerate(){
+        if i%8==0{s.check_player(p)?;}
+        *v=s.scalar(RANK_GET,&[u64::from(p.character),i as u64]).ok().map(|x|x as i32);
+    }
+    let mut stats=[[None;3];3];
+    for (k,&kind) in FITNESS_KINDS.iter().enumerate(){
+        s.check_player(p)?;
+        for (i,&item) in LEVEL_ITEMS.iter().enumerate(){
+            stats[k][i]=saved(s,&StatId{kind,item,scope:owner,index:-1}).ok();
+        }
+    }
+    s.check_player(p)?;
+    if slots.iter().all(Option::is_none)&&stats.iter().flatten().all(Option::is_none){
+        return Err("No readable progression candidates.");
+    }
+    Ok(ProgressSample{player:p,at:Instant::now(),slots,stats})
+}
+fn deltas<const N:usize>(before:[Option<i32>;N],after:[Option<i32>;N])->(Vec<(usize,i32,i32)>,usize){
+    let mut changes=Vec::new();
+    let mut comparable=0;
+    for (i,(a,b)) in before.into_iter().zip(after).enumerate(){
+        if let (Some(a),Some(b))=(a,b){
+            comparable+=1;
+            if a!=b{changes.push((i,a,b));}
+        }
+    }
+    (changes,comparable)
+}
+fn progress_detail(sample:ProgressSample)->String{
+    format!("{} character={:08X}; slots[0..36]={:?}; currentlevel={:?}; numlevelups={:?}; numleveldowns={:?}",
+        sample.player.name(),sample.player.character,sample.slots,sample.stats[0],sample.stats[1],sample.stats[2])
+}
+pub(crate) fn capture_progress(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    *PROGRESS_BASELINE.lock().unwrap_or_else(|e|e.into_inner())=None;
+    let sample=sample_progress(s,p)?;
+    crate::experiments::note(format!("Fitness baseline (read-only): {}",progress_detail(sample)));
+    *PROGRESS_BASELINE.lock().unwrap_or_else(|e|e.into_inner())=Some(sample);
+    Ok("Baseline captured; complete one activity, then compare.")
+}
+pub(crate) fn compare_progress(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    let baseline=progress_baseline(p,Instant::now()).ok_or("Capture a baseline for this player first.")?;
+    let after=sample_progress(s,p)?;
+    let (slot_changes,slot_count)=deltas(baseline.slots,after.slots);
+    let mut changes=slot_changes.len();
+    let mut comparable=slot_count;
+    let mut report=format!("Fitness compare (read-only, elapsed {} s)\nBEFORE: {}\nAFTER: {}\nSlots compared {slot_count}/{CHARACTER_SLOT_COUNT}; changes (index, old, new): {slot_changes:?}",
+        after.at.saturating_duration_since(baseline.at).as_secs(),progress_detail(baseline),progress_detail(after));
+    for (i,name) in FITNESS_KIND_NAMES.iter().enumerate(){
+        let (items,count)=deltas(baseline.stats[i],after.stats[i]);
+        changes+=items.len();comparable+=count;
+        report.push_str(&format!("\n{name}: {count}/3 compared; changes (Strength/Cardio/Focus index, old, new): {items:?}"));
+    }
+    report.push_str("\nCorrelation only; ScriptCharacterPhysique itself is not sampled.");
+    crate::experiments::note(report);
+    if comparable==0{return Err("No shared readable values; export diagnostics.");}
+    Ok(if changes==0{"No changes in comparable values; export diagnostics."}
+        else{"Candidate changes recorded; export diagnostics."})
+}
+
 fn valid_level_edit(i:usize,value:u8,expected:u8)->bool{
     LEVEL_MAX.get(i).is_some_and(|&m|value<=m && expected<=m)
 }
@@ -482,6 +573,24 @@ mod tests {
         assert_eq!(data.baseline(0),Some(CapacityBaseline{live:[20,30],saved:[40,50]}));
         assert_eq!(data.baseline(1),None);
         assert_eq!(data.baseline(4),None);
+    }
+    #[test] fn progress_deltas_keep_raw_values_and_ignore_unreadable_pairs(){
+        let (changes,count)=deltas([Some(5),None,Some(-7),Some(100),Some(2)],
+            [Some(8),Some(0),Some(-7),None,Some(300)]);
+        assert_eq!(changes,vec![(0,5,8),(4,2,300)]);
+        assert_eq!(count,3);
+        assert_eq!(deltas([None],[Some(0)]),(vec![],0));
+        assert_eq!(CHARACTER_SLOT_COUNT,37);
+        assert_eq!(FITNESS_KINDS,[0x29BF0DEE,0x6A2101EE,0xBC5BFE69]);
+    }
+    #[test] fn progress_baseline_is_exact_player_bound_and_expires(){
+        let now=Instant::now();
+        let p=Player{ped:crate::native::Guid([1,2]),index:0,character:0x2FE5AF54};
+        let sample=ProgressSample{player:p,at:now,slots:[None;37],stats:[[None;3];3]};
+        assert!(sample.matches(p,now+Duration::from_secs(120)));
+        assert!(!sample.matches(p,now+PROGRESS_WINDOW));
+        assert!(!sample.matches(Player{character:0x257E5BAC,..p},now));
+        assert!(!sample.matches(Player{ped:crate::native::Guid([3,4]),..p},now));
     }
     #[test] fn fitness_ranges_are_independent(){
         assert_eq!(LEVEL_MAX,[4,3,3]);

@@ -241,6 +241,17 @@ Section key `0x46F14889`; character record keys `0x149F1B42` (Lucia) and `0x6E3C
 
 For an offline alternative, [Save Garage](https://github.com/NotHGM/save-garage#other-platforms-experimental) offers World / Fitness level edits that synchronize the serialized record with the stats and related progress. Its VIctory and Whiplash save support and Fitness edits are marked experimental upstream; use a copy of the save with the game closed, verify the in-game Fitness display after loading and retain the original. This is a separate tool, not a feature or dependency of this trainer.
 
+### Manual before/after Fitness research
+
+A newer [RAGE.Tools native database](https://github.com/ragetools/vi-natives/tree/7ff7e0fe131ff87fedc069024ea58b18fb07161b/natives/PLAYER) identifies the existing 0x5BEA2E0B99571F5A getter and 0xC9441974E6FA0BD7 setter as accessing a 37-integer character record. The named Fitness getters (e.g. 0x55413AD8FBD994C2 and 0x5E40D52A15D002D1) have low-confidence names and appear to read configuration/threshold tables rather than the live script-owned progress. The telemetry events are not progression setters. None of those new functions is called. The evidence points to the gamemodes script; inspecting a decompilation from an owned game build is the next static research route. No copyrighted game scripts are included.
+
+Statistics / Fitness levels (saved) / Fitness progress research is an explicit, read-only comparison, independent of the retired capture hook:
+1. Capture progress baseline immediately before one normal workout/activity.
+2. Close the menu, finish the activity with the same protagonist, let its result settle, and compare within 30 minutes.
+3. Export diagnostics directly from this page. The log contains both snapshots, all comparable slot deltas, and currentlevel/numlevelups/numleveldowns deltas for Strength, Cardio and Focus in that order. Unavailable reads stay missing; a changed slot is a candidate, not an identified Fitness point field.
+
+The baseline is tied to the exact player GUID/character/index; replacement of the baseline is explicit. At most 37 character-slot and nine generic save-stat reads plus identity checks per requested sample, no continuous polling, new hooks, memory scan, native hashes, RVAs, or writes. The existing saved-level editor remains explicitly labeled saved-only; comparison neither verifies nor changes ScriptCharacterPhysique. Gameplay validation is still required.
+
 ### Removed Fitness native capture/replay (2026-12-02)
 
 A user reported a whole-PC crash when starting Fitness native capture. The actual OS-level cause is not established. The prior implementation installed a second runtime MinHook detour on a game native and retained the patch even after stopping capture. This code, the original-trampoline replay helper, the UI actions, and the capture-specific dispatch scheduling have been removed from the current source, not merely hidden. The legacy `fitness_native` INI key is ignored even when true. The saved Fitness stat editor is independent and remains available through `fitness_saved`; live progression and persistence still require separate validation. The diagnostic log continues to record bounded events from explicitly executed actions, with no additional Fitness detour. Do not retry capture in an older DLL. Rebuild and replace the old proxy with the game closed; if the host remains unstable, remove the proxy and investigate the Windows system crash independently.
