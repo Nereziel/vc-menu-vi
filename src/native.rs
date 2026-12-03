@@ -161,7 +161,7 @@ fn discard_queued_assist(pending:&mut Option<Request>){
 }
 pub(crate) fn assist_stop_pending()->bool{STOP_ASSISTS.load(Ordering::Acquire)}
 pub(crate) fn can_stop_assists()->bool{
-    assist_stop_pending()||crate::assist::any()||
+    assist_stop_pending()||crate::assist::any()||crate::config::selected_assists()!=0||
         PENDING.try_lock().is_ok_and(|p|p.as_ref().is_some_and(|r|is_assist_change(r.action)))
 }
 fn request_stop_assists(){
@@ -173,8 +173,10 @@ fn request_stop_assists(){
 }
 fn process_stop_assists(){
     if STOP_ASSISTS.swap(false,Ordering::AcqRel){
-        let _=crate::assist::stop_all();
-        status("Automatic assists disabled. No persistent mode flags were changed.");
+        let _=crate::assist::stop_requested();
+        status(if crate::config::auto_sync()&&crate::config::profile_writable(){
+            "Automatic assists disabled. Auto sync saves OFF preferences."
+        }else{"Automatic assists disabled. Save toggles to keep OFF."});
     }
 }
 thread_local! {

@@ -118,7 +118,7 @@ impl Page {
 enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,WeatherMetrics,WeatherRaw,HealthInfo,HealthTarget,ApplyHealth,SeatCurrent,SeatChoice,SeatInfo,ApplySeat,VehicleModelInfo,VehicleHealthInfo(u8),VehicleSpeedInfo,VehicleLockInfo,VehicleDamageInfo,
     Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,WaypointInfo,WaypointDistance,GoWaypoint,ClearWaypoint,
     FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,AmmoPoolChoice,AmmoPoolInfo,ReserveTarget,ApplyReserve,MaxSelectedPool,AcquireWeapon,EquipWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
-    ExportLog,Back }
+    SaveToggles,AutoSync,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
 const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),Item::Action(Action::Health),Item::Action(Action::Stamina),
@@ -129,7 +129,8 @@ const HEALTH_EDITOR:&[Item]=&[Item::Action(Action::InspectHealth),Item::HealthIn
     Item::Action(Action::TestAllBuffs(false)),Item::Back];
 const ASSISTS:&[Item]=&[Item::Action(Action::EnableSurvivalAssists),Item::Action(Action::ToggleAssist(assist::Mode::Health)),
     Item::Action(Action::ToggleAssist(assist::Mode::Stamina)),Item::Action(Action::ToggleAssist(assist::Mode::Wanted)),
-    Item::Action(Action::ToggleAssist(assist::Mode::Vitals)),Item::Action(Action::StopAssists),Item::Back];
+    Item::Action(Action::ToggleAssist(assist::Mode::Vitals)),Item::Action(Action::StopAssists),
+    Item::SaveToggles,Item::AutoSync,Item::Back];
 const STATS:&[Item]=&[Item::Action(Action::InspectStats),Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
     Item::ApplyRanks,Item::Page(Page::CapacityTools),Item::Page(Page::Cash),Item::Back];
 const CAPACITY_TOOLS:&[Item]=&[Item::RankStep,Item::Action(Action::BoostCapacities(false)),Item::Action(Action::BoostCapacities(true)),Item::Back];
@@ -418,8 +419,8 @@ impl Nav {
         self.sync();
         // Stopping local assists is safe even if the protagonist changed.
         let same_row=(self.page,self.selected)==(before.0,before.1);
-        let stopping=same_row&&matches!(items(self.page)[self.selected],Item::Action(Action::StopAssists));
-        if !same_row||(!stopping&&self.player!=before.2){
+        let local=same_row&&matches!(items(self.page)[self.selected],Item::Action(Action::StopAssists)|Item::SaveToggles|Item::AutoSync);
+        if !same_row||(!local&&self.player!=before.2){
             self.confirmation.clear();
             native::status("Menu target changed; confirm again.");
             return;
@@ -591,6 +592,8 @@ impl Nav {
             },
             Item::Slot|Item::SlotInfo|Item::StorageInfo|Item::CoordStep|Item::CoordAxis(_)|Item::PositionInfo|Item::WaypointInfo|Item::WaypointDistance|
             Item::FocusInfo(_)|Item::FirearmCategory|Item::FirearmChoice|Item::FirearmInfo=>{},
+            Item::SaveToggles=>native::status(config::save_toggles()),
+            Item::AutoSync=>native::status(config::toggle_auto_sync()),
             Item::ExportLog=>{
                 native::status(match experiments::export(){Ok(p)=>format!("Diagnostics saved: {}",p.display()),Err(e)=>e});
             },
@@ -620,7 +623,8 @@ impl Nav {
                 }};
                 let label=match a {
                     Action::StopAssists if native::assist_stop_pending()=>"Stopping automatic assists...".into(),
-                    Action::ToggleAssist(mode)=>format!("{}: {}",mode.label(),if assist::enabled(self.player,mode){"ON"}else{"OFF"}),
+                    Action::ToggleAssist(mode)=>format!("{}: {}",mode.label(),if assist::enabled(self.player,mode){"ON"}
+                        else if assist::preferred(mode){"OFF / pref ON"}else{"OFF"}),
                     Action::TogglePlayerDamageProtection=>format!("Player damage protection: {}",trainer::protection_label(
                         trainer::sampled_protection(self.player,trainer::ProtectionScope::Player).and_then(|v|v.damage_protected))),
                     Action::ToggleVehicleDamageProtection=>format!("Vehicle damage protection: {}",trainer::protection_label(
@@ -763,6 +767,8 @@ impl Nav {
             },
             Item::MaxFitness=>("Max all Fitness levels".into(),
                 native::has_all(stats::FITNESS_WRITE) && self.all_levels().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy()),
+            Item::SaveToggles=>(format!("Save toggles [{}]",config::profile_label()),config::profile_writable()),
+            Item::AutoSync=>(format!("Auto sync: {}",if config::auto_sync(){"ON"}else{"OFF"}),config::profile_writable()),
             Item::ExportLog=>("Export diagnostics log".into(),true),
             Item::FitnessWarning=>("Saved stats only; live levels may differ".into(),false),
         }
@@ -878,7 +884,7 @@ fn row_kind(item:Item)->RowKind{
     match item{
         Item::Page(_)=>RowKind::Page,
         Item::Back=>RowKind::Back,
-        Item::Action(Action::ToggleAssist(_)|Action::TogglePlayerDamageProtection|
+        Item::AutoSync|Item::Action(Action::ToggleAssist(_)|Action::TogglePlayerDamageProtection|
             Action::ToggleVehicleDamageProtection|Action::ToggleTyreProtection)=>RowKind::Toggle,
         Item::Rank(_)|Item::RankStep|Item::Level(_)|Item::HealthTarget|Item::CashStep|Item::CashAmount|
         Item::ClockHour|Item::ClockMinute|Item::SeatChoice|Item::VehicleCategory|Item::VehicleChoice|
@@ -1129,6 +1135,7 @@ pub(crate) fn run(module:usize) {
         std::ptr::null_mut(),std::ptr::null_mut(),module as _,std::ptr::null()) };
     if hwnd.is_null() { return; }
     let mut location_file=teleport::LocationFile::load();
+    let mut profile_file=config::ProfileFile::load(module);
     let capture=input::KeyboardCapture::start(module);
     let mut using_capture=capture.as_ref().is_some_and(|c|c.available());
     let mut down=[false;7];
@@ -1142,7 +1149,7 @@ pub(crate) fn run(module:usize) {
     loop {
         let mut msg=MSG::default();
         while unsafe { PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE) }!=0 {
-            if msg.message==WM_QUIT { MOUSE_HOST.with(|v|v.set(0));trainer::protection_interest(None);acquisition::browser_interest(None);equipment::ammo_interest(None);stats::read_interest(None);if let Some(file)=location_file.as_mut(){file.flush();} return; }
+            if msg.message==WM_QUIT { MOUSE_HOST.with(|v|v.set(0));trainer::protection_interest(None);acquisition::browser_interest(None);equipment::ammo_interest(None);stats::read_interest(None);if let Some(file)=location_file.as_mut(){file.flush();} if let Some(file)=profile_file.as_mut(){file.flush();} return; }
             unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
         let foreground=foreground_game(hwnd);
@@ -1241,6 +1248,7 @@ pub(crate) fn run(module:usize) {
             unsafe { ShowWindow(hwnd,SW_HIDE); } shown=false;
         }
         if let Some(file)=location_file.as_mut(){file.flush();}
+        if let Some(file)=profile_file.as_mut(){file.flush();}
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1439,6 +1447,10 @@ mod config_menu_tests{
         assert_eq!(row_kind(Item::Rank(0)),RowKind::Adjust);
         assert_eq!(row_kind(Item::WeatherInfo),RowKind::Info);
         assert_eq!(row_kind(Item::Action(Action::ToggleAssist(assist::Mode::Ammo))),RowKind::Toggle);
+        assert_eq!(row_kind(Item::AutoSync),RowKind::Toggle);
+        assert_eq!(row_kind(Item::SaveToggles),RowKind::Action);
+        assert!(ASSISTS.iter().any(|i|matches!(i,Item::SaveToggles)));
+        assert!(ASSISTS.iter().any(|i|matches!(i,Item::AutoSync)));
         assert_eq!(row_parts(RowKind::Page,"Player  >"),("Player".into(),None));
         assert_eq!(row_parts(RowKind::Adjust,"Amount step: $100  < >"),("Amount step".into(),Some("$100".into())));
         assert_eq!(row_parts(RowKind::Adjust,"1 / 4: Driver  < > / OK select"),("1 / 4".into(),Some("Driver / OK select".into())));
@@ -1447,7 +1459,7 @@ mod config_menu_tests{
         assert_eq!(row_parts(RowKind::Info,"No active map waypoint"),("No active map waypoint".into(),None));
     }
     #[test] fn basic_pages_fit_window(){
-        for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WAYPOINT_MANAGER,WORLD,WEATHER,WEATHER_TEST]{
+        for page in [PLAYER,HEALTH_EDITOR,ASSISTS,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WAYPOINT_MANAGER,WORLD,WEATHER,WEATHER_TEST]{
             assert!(page.len()<=MAX_ROWS);
         }
         assert!(page_allowed(Page::HealthEditor,config::Settings::default()));

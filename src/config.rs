@@ -1,5 +1,5 @@
-//! Immutable startup settings; experimental actions are available by default. No game addresses.
-use std::{ffi::OsString,fs,io::{self,Read,Write},os::windows::ffi::OsStringExt,path::{Path,PathBuf},sync::OnceLock};
+//! Immutable startup settings and explicitly saved assist preferences. No game addresses.
+use std::{ffi::OsString,fs,io::{self,Read,Write},os::windows::ffi::OsStringExt,path::{Path,PathBuf},sync::{Mutex,OnceLock}};
 use windows_sys::Win32::{System::LibraryLoader::GetModuleFileNameW,UI::Input::KeyboardAndMouse::*};
 
 pub(crate) const FILE_NAME:&str="vc-menu-vi.ini";
@@ -39,12 +39,26 @@ pub(crate) enum Theme{Vice,Midnight,Classic}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Anchor{Left,Right}
 
+// The first five Mode indices are persistable. The mapping is tested in
+// assist.rs. Do not serialize vehicle GUIDs or persistent native flags.
+pub(crate) const ASSIST_KEYS:[&str;5]=["health","stamina","wanted","ammo","vitals"];
+pub(crate) const ASSIST_MASK:u8=(1<<ASSIST_KEYS.len())-1;
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) struct AssistProfile{pub mask:u8,pub auto_sync:bool}
+impl AssistProfile{
+    fn set(&mut self,mask:u8,on:bool){
+        let mask=mask&ASSIST_MASK;
+        if on{self.mask|=mask;}else{self.mask&=!mask;}
+    }
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct Settings {
     pub enabled:bool,
     pub theme:Theme,
     pub scale_percent:u16,
     pub anchor:Anchor,
+    pub assists:AssistProfile,
     pub capture_keys:bool,
     pub repeat_navigation:bool,
     pub repeat_delay_ms:u16,
@@ -68,7 +82,7 @@ pub(crate) struct Settings {
 }
 impl Default for Settings {
     fn default()->Self{
-        Self{enabled:true,theme:Theme::Vice,scale_percent:100,anchor:Anchor::Left,
+        Self{enabled:true,theme:Theme::Vice,scale_percent:100,anchor:Anchor::Left,assists:AssistProfile::default(),
             capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
             repeat_interval_ms:75,double_confirm_weapon:true,double_confirm_spawn:true,confirmation_timeout_ms:5000,keys:DEFAULT_KEYS,fitness_saved:true,
             focus:true,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
@@ -99,17 +113,17 @@ fn parse(data:&str)->Result<Settings,String>{
     let mut settings=Settings::default();
     let mut section=0u8;
     let mut sections=0u8;
-    let mut seen=0u32;
+    let mut seen=0u64;
     for (i,line) in data.trim_start_matches('\u{feff}').lines().enumerate(){
         let line=line.trim();
         let err=|why:&str|format!("line {}: {why}",i+1);
         if line.is_empty()||line.starts_with(';')||line.starts_with('#'){continue;}
         if line.starts_with('['){
-            section=match line{"[experiments]"=>1,"[menu]"=>2,"[keys]"=>4,"[features]"=>8,_=>return Err(err("unknown section"))};
+            section=match line{"[experiments]"=>1,"[menu]"=>2,"[keys]"=>4,"[features]"=>8,"[assists]"=>16,_=>return Err(err("unknown section"))};
             if sections&section!=0{return Err(err("duplicate section"));}
             sections|=section;continue;
         }
-        if section==0{return Err(err("expected [menu], [keys], [features] or [experiments]"));}
+        if section==0{return Err(err("expected [menu], [keys], [features], [experiments] or [assists]"));}
         let (key,value)=line.split_once('=').ok_or_else(||err("expected key = value"))?;
         let key=key.trim();
         let value=value.trim();
@@ -126,9 +140,11 @@ fn parse(data:&str)->Result<Settings,String>{
             (8,"nearby_vehicle_entry")=>23,
             (2,"double_confirm_weapon")=>24,(2,"double_confirm_spawn")=>25,(2,"confirmation_timeout_ms")=>26,(1,"weather_extra")=>27,
             (2,"theme")=>28,(2,"scale_percent")=>29,(2,"anchor")=>30,
+            (16,"auto_sync")=>31,
+            (16,name)=>32+ASSIST_KEYS.iter().position(|&k|k==name).ok_or_else(||err("unknown saved assist"))?,
             _=>return Err(err("unknown setting")),
         };
-        let bit=1u32<<slot;
+        let bit=1u64<<slot;
         if seen&bit!=0{return Err(err("duplicate setting"));}
         seen|=bit;
         let boolean=||match value{"true"=>Ok(true),"false"=>Ok(false),_=>Err(err("expected true or false"))};
@@ -169,6 +185,8 @@ fn parse(data:&str)->Result<Settings,String>{
             30=>settings.anchor=match value.to_ascii_lowercase().as_str(){
                 "left"=>Anchor::Left,"right"=>Anchor::Right,_=>return Err(err("anchor must be left or right")),
             },
+            31=>settings.assists.auto_sync=boolean()?,
+            32..=36=>settings.assists.set(1u8<<(slot-32),boolean()?),
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -227,6 +245,196 @@ pub(crate) fn init(module:usize)->Settings{
         None=>fail("Config proxy path unavailable; capture/optional features OFF"),
     }).settings
 }
+// Only explicit successful choices update selected. Safety stops and
+// failed native operations never erase the launch profile.
+struct ProfileState{
+    selected:AssistProfile,saved:AssistProfile,pending:Option<AssistProfile>,
+    writable:bool,status:&'static str,
+}
+impl ProfileState{
+    fn new(profile:AssistProfile)->Self{
+        Self{selected:profile,saved:profile,pending:None,writable:false,status:"Storage unavailable"}
+    }
+    fn queue(&mut self){
+        if self.writable{self.pending=Some(self.selected);self.status="Saving";}
+    }
+    fn change(&mut self,mask:u8,on:bool){
+        let old=self.selected;
+        self.selected.set(mask,on);
+        if self.selected!=old&&self.selected.auto_sync{self.queue();}
+    }
+}
+static PROFILE:OnceLock<Mutex<ProfileState>>=OnceLock::new();
+fn profile()->&'static Mutex<ProfileState>{
+    PROFILE.get_or_init(||Mutex::new(ProfileState::new(get().assists)))
+}
+pub(crate) fn select_assists(mask:u8,on:bool){
+    profile().lock().unwrap_or_else(|e|e.into_inner()).change(mask,on);
+}
+pub(crate) fn selected_assists()->u8{
+    profile().lock().unwrap_or_else(|e|e.into_inner()).selected.mask
+}
+pub(crate) fn profile_writable()->bool{
+    profile().lock().unwrap_or_else(|e|e.into_inner()).writable
+}
+pub(crate) fn auto_sync()->bool{
+    profile().lock().unwrap_or_else(|e|e.into_inner()).selected.auto_sync
+}
+pub(crate) fn save_toggles()->&'static str{
+    let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
+    if !state.writable{return "Toggle storage unavailable; check INI.";}
+    state.queue();
+    "Saving toggle preferences to INI..."
+}
+pub(crate) fn toggle_auto_sync()->&'static str{
+    let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
+    if !state.writable{return "Toggle storage unavailable; check INI.";}
+    state.selected.auto_sync=!state.selected.auto_sync;
+    // Persist the sync switch itself on either transition.
+    state.queue();
+    if state.selected.auto_sync{"Auto sync enabled; saving preferences."}
+    else{"Auto sync disabled; saving preferences."}
+}
+pub(crate) fn profile_label()->String{
+    let state=profile().lock().unwrap_or_else(|e|e.into_inner());
+    let status=if !state.writable||state.status=="Save failed"{state.status}
+        else if state.pending.is_some(){"Saving"}
+        else if state.selected!=state.saved{"Unsaved"}
+        else{state.status};
+    format!("{}/{} {}",state.selected.mask.count_ones(),ASSIST_KEYS.len(),status)
+}
+
+fn read_profile_file(path:&Path)->io::Result<String>{
+    let mut data=String::new();
+    fs::File::open(path)?.take(LIMIT+1).read_to_string(&mut data)?;
+    if data.len()>LIMIT as usize{return Err(io::Error::new(io::ErrorKind::InvalidData,"INI too large"));}
+    Ok(data)
+}
+fn profile_field(name:&str)->Option<usize>{
+    if name=="auto_sync"{Some(0)}
+    else{ASSIST_KEYS.iter().position(|&key|key==name).map(|i|i+1)}
+}
+fn profile_value(profile:AssistProfile,index:usize)->bool{
+    if index==0{profile.auto_sync}else{profile.mask&(1u8<<(index-1))!=0}
+}
+fn append_profile_fields(out:&mut String,seen:u8,profile:AssistProfile,newline:&str){
+    for (i,key) in std::iter::once("auto_sync").chain(ASSIST_KEYS).enumerate(){
+        if seen&(1u8<<i)!=0{continue;}
+        if !out.is_empty()&&!out.ends_with('\n'){out.push_str(newline);}
+        out.push_str(&format!("{key} = {}{newline}",profile_value(profile,i)));
+    }
+}
+// Change only the six managed key lines. Preserve all unrelated sections,
+// comments, BOM and existing line endings. Validate both input and output.
+fn rewrite_profile(data:&str,profile:AssistProfile)->Result<String,String>{
+    let settings=parse(data)?;
+    let newline=if data.contains("\r\n"){"\r\n"}else{"\n"};
+    let mut out=String::new();
+    let data=if let Some(rest)=data.strip_prefix('\u{feff}'){out.push('\u{feff}');rest}else{data};
+    let mut in_assists=false;
+    let mut found=false;
+    let mut seen=0u8;
+    for line in data.split_inclusive('\n'){
+        let trimmed=line.trim();
+        if trimmed.starts_with('['){
+            if in_assists{append_profile_fields(&mut out,seen,profile,newline);}
+            in_assists=trimmed=="[assists]";
+            found|=in_assists;
+        }
+        if in_assists{
+            if let Some(index)=trimmed.split_once('=').and_then(|(key,_)|profile_field(key.trim())){
+                let ending=if line.ends_with("\r\n"){"\r\n"}else if line.ends_with('\n'){"\n"}else{""};
+                let (prefix,_)=line.split_once('=').expect("parsed key");
+                // Leave already-correct lines byte-for-byte unchanged.
+                let current=trimmed.split_once('=').map(|(_,value)|value.trim());
+                let value=if profile_value(profile,index){"true"}else{"false"};
+                if current==Some(value){out.push_str(line);}
+                else{out.push_str(prefix);out.push_str(&format!("= {value}{ending}"));}
+                seen|=1u8<<index;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    if in_assists{append_profile_fields(&mut out,seen,profile,newline);}
+    if !found{
+        if !out.is_empty()&&out!="\u{feff}"{
+            if !out.ends_with('\n'){out.push_str(newline);}
+            out.push_str(newline);
+        }
+        out.push_str("[assists]");
+        out.push_str(newline);
+        append_profile_fields(&mut out,0,profile,newline);
+    }
+    if parse(&out)?!=(Settings{assists:profile,..settings}){
+        return Err("Profile rewrite changed unrelated settings".into());
+    }
+    Ok(out)
+}
+fn write_profile_file(path:&Path,baseline:&str,data:&str)->io::Result<()>{
+    let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos();
+    let tmp=path.with_extension(format!("ini.tmp-{}-{nonce}",std::process::id()));
+    let mut file=fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written=file.write_all(data.as_bytes()).and_then(|_|file.sync_all());
+    drop(file);
+    let result=written.and_then(|_|{
+        // Recheck the file after flushing the temporary file. Do not
+        // knowingly overwrite external edits or an invalid config.
+        if read_profile_file(path)?!=baseline{
+            return Err(io::Error::new(io::ErrorKind::WouldBlock,"INI changed"));
+        }
+        fs::rename(&tmp,path)
+    });
+    if result.is_err(){let _=fs::remove_file(&tmp);}
+    result
+}
+// The UI thread owns the file. The script dispatcher only updates the
+// small preference mutex; no disk I/O or native calls under that mutex.
+pub(crate) struct ProfileFile{path:PathBuf,baseline:String}
+impl ProfileFile{
+    pub(crate) fn load(module:usize)->Option<Self>{
+        if warning().is_some(){return None;}
+        let path=config_path(module)?;
+        let baseline=read_profile_file(&path).ok()?;
+        if parse(&baseline).ok()!=Some(get()){return None;}
+        let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
+        state.writable=true;
+        state.status="Saved";
+        Some(Self{path,baseline})
+    }
+    pub(crate) fn flush(&mut self){
+        let requested={
+            let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
+            if !state.writable{return;}
+            state.pending.take()
+        };
+        let Some(requested)=requested else{return;};
+        let current=read_profile_file(&self.path);
+        if current.as_deref().ok()!=Some(self.baseline.as_str()){
+            let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
+            state.writable=false;state.pending=None;
+            state.status="INI changed; restart";
+            return;
+        }
+        let result=rewrite_profile(&self.baseline,requested)
+            .map_err(|why|io::Error::new(io::ErrorKind::InvalidData,why))
+            .and_then(|data|{
+                if data!=self.baseline{write_profile_file(&self.path,&self.baseline,&data)?;}
+                self.baseline=data;
+                Ok(())
+            });
+        let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
+        match result{
+            Ok(())=>{state.saved=requested;state.status=if state.pending.is_some(){"Saving"}else{"Saved"};},
+            Err(e)=>{
+                state.status="Save failed";
+                if e.kind()==io::ErrorKind::WouldBlock{state.writable=false;state.pending=None;state.status="INI changed; restart";}
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -237,6 +445,55 @@ mod tests{
         assert!(Settings::default().any());
         assert!(!Settings::experiments_off().any());
         assert!(Settings::default().vehicle_spawn&&Settings::default().forward_teleport);
+    }
+    #[test] fn saved_assists_parse_and_preserve_unrelated_ini(){
+        let original="\u{feff}; keep me\r\n[menu]\r\ntheme=classic\r\n[assists]\r\n; keep this too\r\nhealth=false\r\n[features]\r\nvehicle_spawn=false";
+        let wanted=AssistProfile{mask:0b01001,auto_sync:true};
+        let data=rewrite_profile(original,wanted).unwrap();
+        assert!(data.starts_with("\u{feff}; keep me\r\n[menu]\r\ntheme=classic\r\n"));
+        assert!(data.contains("; keep this too\r\nhealth= true\r\n"));
+        assert!(data.ends_with("[features]\r\nvehicle_spawn=false"));
+        assert_eq!(parse(&data).unwrap(),Settings{theme:Theme::Classic,vehicle_spawn:false,assists:wanted,..Settings::default()});
+        assert_eq!(rewrite_profile(&data,wanted).unwrap(),data);
+        for old in ["","[keys]\ntoggle=F8","[assists]\nhealth=false","\u{feff}"]{
+            assert_eq!(parse(&rewrite_profile(old,wanted).unwrap()).unwrap().assists,wanted);
+        }
+        assert!(rewrite_profile("[assists]\nhealth=bad",wanted).is_err());
+        assert!(parse("[assists]\nhealth=true\nhealth=false").is_err());
+        assert!(parse("[assists]\nvehicle_repair=true").is_err());
+        assert_eq!(fail("bad").settings.assists,AssistProfile::default());
+    }
+    #[test] fn profile_sync_tracks_explicit_choices_only(){
+        let mut state=ProfileState::new(AssistProfile::default());
+        state.writable=true;
+        state.change(1,true);
+        assert_eq!(state.selected.mask,1);
+        assert_eq!(state.saved.mask,0);
+        assert!(state.pending.is_none());
+        state.queue();
+        assert_eq!(state.pending.unwrap().mask,1);
+        state.selected.auto_sync=true;
+        state.change(8,true);
+        assert_eq!(state.pending.unwrap().mask,9);
+        state.change(32,true); // vehicle repair is not persisted.
+        assert_eq!(state.selected.mask,9);
+        state.change(ASSIST_MASK,false);
+        assert_eq!(state.pending.unwrap().mask,0);
+    }
+    #[test] fn profile_write_refuses_external_changes(){
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("vc-menu-vi-profile-{}-{nonce}",std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path=dir.join(FILE_NAME);
+        let old="[menu]\ntheme=vice\n";
+        let data=rewrite_profile(old,AssistProfile{mask:1,auto_sync:false}).unwrap();
+        fs::write(&path,old).unwrap();
+        write_profile_file(&path,old,&data).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(),data);
+        fs::write(&path,"[menu]\ntheme=classic\n").unwrap();
+        assert!(write_profile_file(&path,&data,old).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(),"[menu]\ntheme=classic\n");
+        fs::remove_dir_all(&dir).unwrap();
     }
     #[test] fn appearance_defaults_and_validation(){
         let defaults=Settings::default();

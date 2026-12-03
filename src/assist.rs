@@ -1,7 +1,8 @@
 //! Optional, protagonist-scoped resource maintenance using existing natives.
 //! No permanent proof flags, inventory patches, or global wanted-level edits.
-//! All modes start OFF and stop on loss of player identity or readback failure.
-use crate::{equipment,native::{Guid,Player,Session},trainer::{self,Action}};
+//! Modes stop on loss of player identity or readback failure. An opt-in
+//! launch profile can restore five resource modes for the first stable player.
+use crate::{config,equipment,native::{Guid,Player,Session},trainer::{self,Action}};
 use std::{sync::Mutex,time::{Duration,Instant}};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
@@ -109,7 +110,13 @@ pub(crate) fn enabled(p:Option<Player>,mode:Mode)->bool{
 pub(crate) fn any()->bool{
     STATE.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|a|a.mask!=0)
 }
+// Explicit stop changes the preferences; automatic safety stops do not.
+pub(crate) fn stop_requested()->Result<&'static str,&'static str>{
+    config::select_assists(config::ASSIST_MASK,false);
+    stop_all()
+}
 pub(crate) fn stop_all()->Result<&'static str,&'static str>{
+    cancel_restore(config::ASSIST_MASK);
     *STATE.lock().unwrap_or_else(|e|e.into_inner())=None;
     Ok("Automatic assists disabled. No persistent mode flags were changed.")
 }
@@ -133,15 +140,26 @@ fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>)->Result<(),&
         Mode::VehicleRepair=>trainer::repair_vehicle(s,p,vehicle.ok_or("No pinned vehicle.")?,false),
     }
 }
+pub(crate) fn preferred(mode:Mode)->bool{
+    config::selected_assists()&mode.bit()!=0
+}
 pub(crate) fn toggle(s:&Session<'_>,p:Player,mode:Mode)->Result<&'static str,&'static str>{
+    cancel_restore(mode.bit());
     {
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
         if let Some(a)=state.as_mut().filter(|a|a.player==p && a.mask&mode.bit()!=0){
             a.disable(mode);
             if a.mask==0||a.stale(Instant::now(),Some(p)){*state=None;}
+            drop(state);
+            config::select_assists(mode.bit(),false);
             return Ok("Automatic assist disabled.");
         }
     }
+    enable_mode(s,p,mode)?;
+    config::select_assists(mode.bit(),true);
+    Ok("Automatic assist enabled for this player.")
+}
+fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     clear_stale(Instant::now(),Some(p));
     s.preflight(mode.required())?;
     alive(s,p)?;
@@ -157,7 +175,7 @@ pub(crate) fn toggle(s:&Session<'_>,p:Player,mode:Mode)->Result<&'static str,&'s
     if mode==Mode::VehicleRepair{a.vehicle=vehicle;}
     a.last_tick=now;
     a.schedule.enabled(mode.bit(),now);
-    Ok("Automatic assist enabled for this player.")
+    Ok(())
 }
 fn check_stop()->Result<(),&'static str>{
     if crate::native::assist_stop_pending(){Err("Automatic assist request cancelled.")}else{Ok(())}
@@ -167,6 +185,8 @@ fn clear_stale(now:Instant,p:Option<Player>){
     if state.as_ref().is_some_and(|a|a.stale(now,p)){*state=None;}
 }
 pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    let mask=Mode::Health.bit()|Mode::Stamina.bit()|Mode::Vitals.bit();
+    cancel_restore(mask);
     clear_stale(Instant::now(),Some(p));
     s.preflight(Action::RefillAllVitals.required())?;
     alive(s,p)?;
@@ -181,11 +201,94 @@ pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'st
     let now=Instant::now();
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let active=state.get_or_insert_with(||Active::new(p,now));
-    let mask=Mode::Health.bit()|Mode::Stamina.bit()|Mode::Vitals.bit();
     active.mask|=mask;
     active.last_tick=now;
     active.schedule.enabled(mask,now);
+    drop(state);
+    config::select_assists(mask,true);
     Ok("Health, stamina and body vital assists enabled.")
+}
+
+// Consume the launch profile once, after normal native initialization.
+// The first player must remain stable for 600 ms. Manual changes suppress
+// the corresponding pending mode; a stop or a changed bound player cancels
+// the remainder. Nothing is rearmed after death or protagonist changes.
+const RESTORE_STABLE:Duration=Duration::from_millis(600);
+#[derive(Default)]
+struct Restore{
+    initialized:bool,remaining:u8,candidate:Option<(Player,Instant)>,
+    bound:Option<Player>,last_tick:Option<Instant>,next:Option<Instant>,
+}
+impl Restore{
+    const fn new()->Self{
+        Self{initialized:false,remaining:0,candidate:None,bound:None,last_tick:None,next:None}
+    }
+    fn initialize(&mut self,mask:u8){
+        if !self.initialized{self.initialized=true;self.remaining=mask&config::ASSIST_MASK;}
+    }
+    fn suppress(&mut self,launch:u8,mask:u8){
+        self.initialize(launch);
+        self.remaining&=!mask;
+    }
+    fn plan(&mut self,launch:u8,p:Option<Player>,now:Instant,paused:bool)->Option<(Player,Mode)>{
+        self.initialize(launch);
+        if self.remaining==0{return None;}
+        let stalled=self.last_tick.is_some_and(|at|now.saturating_duration_since(at)>STALL_LIMIT);
+        if let Some(bound)=self.bound{
+            if p!=Some(bound)||stalled{self.remaining=0;return None;}
+        }else if stalled{
+            self.candidate=None;
+        }
+        self.last_tick=Some(now);
+        let Some(p)=p else{self.candidate=None;return None;};
+        if self.candidate.is_none_or(|(old,_)|old!=p){
+            self.candidate=Some((p,now));
+            return None;
+        }
+        if self.candidate.is_some_and(|(_,at)|now.saturating_duration_since(at)<RESTORE_STABLE){return None;}
+        if paused{self.defer_until(now+MIN_SPACING);return None;}
+        if self.next.is_some_and(|at|now<at){return None;}
+        let mode=MODES.into_iter().find(|mode|self.remaining&mode.bit()!=0)?;
+        self.bound=Some(p);
+        self.remaining&=!mode.bit();
+        Some((p,mode))
+    }
+    fn defer_until(&mut self,at:Instant){
+        self.next=Some(self.next.map_or(at,|previous|previous.max(at)));
+    }
+    fn completed(&mut self,now:Instant){self.defer_until(now+MIN_SPACING);}
+}
+static RESTORE:Mutex<Restore>=Mutex::new(Restore::new());
+fn cancel_restore(mask:u8){
+    RESTORE.lock().unwrap_or_else(|e|e.into_inner()).suppress(config::get().assists.mask,mask);
+}
+fn restore_step(s:&Session<'_>,p:Option<Player>,now:Instant,paused:bool)->Option<String>{
+    // Restoration and ordinary maintenance share the same native-work
+    // budget, including when a manually enabled mode is already active.
+    let earliest=STATE.lock().unwrap_or_else(|e|e.into_inner()).as_ref().map(|a|a.schedule.not_before);
+    let job={
+        let mut restore=RESTORE.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(at)=earliest{restore.defer_until(at);}
+        restore.plan(config::get().assists.mask,p,now,paused)
+    };
+    let (p,mode)=job?;
+    // Validate life/identity before each restoration, even if an earlier
+    // mode succeeded. Failure here cancels all remaining restoration.
+    if let Err(e)=alive(s,p){
+        let _=stop_all();
+        return Some(format!("Saved assists stopped: {e}"));
+    }
+    let result=enable_mode(s,p,mode);
+    let completed=Instant::now();
+    RESTORE.lock().unwrap_or_else(|e|e.into_inner()).completed(completed);
+    if let Some(active)=STATE.lock().unwrap_or_else(|e|e.into_inner()).as_mut(){
+        active.schedule.not_before=active.schedule.not_before.max(completed+MIN_SPACING);
+        active.last_tick=completed;
+    }
+    Some(match result{
+        Ok(())=>format!("Restored saved assist: {}",mode.label()),
+        Err(e)=>format!("Saved {} not enabled: {e}",mode.label()),
+    })
 }
 
 // did_work tells the dispatcher to defer passive menu sampling for just
@@ -195,13 +298,20 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
     // Do not hold a Rust lock during native engine calls.
     if crate::native::assist_stop_pending(){return (false,None);}
     let now=Instant::now();
+    let player=crate::native::player_snapshot();
+    // Invalidate stale active state before attempting another saved mode.
+    let stale={
+        let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+        state.as_ref().is_some_and(|a|a.stale(now,player))
+    };
+    if stale{
+        let _=stop_all();
+        return (false,Some("Automatic assists stopped: player changed or script updates paused.".into()));
+    }
+    if let Some(message)=restore_step(s,player,now,foreground_job){return (true,Some(message));}
     let (p,work,vehicle)={
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
         let Some(a)=state.as_mut()else{return (false,None);};
-        if a.stale(now,crate::native::player_snapshot()){
-            *state=None;
-            return (false,Some("Automatic assists stopped: player changed or script updates paused.".into()));
-        }
         a.last_tick=now;
         let Some(work)=a.schedule.plan(a.mask,now,foreground_job)else{return (false,None);};
         (a.player,work,a.vehicle)
@@ -232,6 +342,61 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
 mod tests{
     use super::*;
     fn ms(n:u64)->Duration{Duration::from_millis(n)}
+    #[test] fn persisted_mode_mapping_excludes_vehicle_repair(){
+        for (i,mode) in [Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals].into_iter().enumerate(){
+            assert_eq!(mode.bit(),1u8<<i);
+            assert_ne!(mode.bit()&config::ASSIST_MASK,0);
+        }
+        assert_eq!(Mode::VehicleRepair.bit()&config::ASSIST_MASK,0);
+    }
+    #[test] fn launch_restore_waits_and_consumes_each_mode_once(){
+        let now=Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:1};
+        let mask=Mode::Health.bit()|Mode::Ammo.bit();
+        let mut restore=Restore::new();
+        assert_eq!(restore.plan(mask,None,now,false),None);
+        assert_eq!(restore.plan(mask,Some(p),now,false),None);
+        assert_eq!(restore.plan(mask,Some(p),now+ms(599),false),None);
+        assert_eq!(restore.plan(mask,Some(p),now+ms(600),true),None);
+        assert_eq!(restore.plan(mask,Some(p),now+ms(849),false),None);
+        assert_eq!(restore.plan(mask,Some(p),now+ms(850),false),Some((p,Mode::Health)));
+        restore.completed(now+ms(850));
+        assert_eq!(restore.plan(mask,Some(p),now+ms(1099),false),None);
+        assert_eq!(restore.plan(mask,Some(p),now+ms(1100),false),Some((p,Mode::Ammo)));
+        restore.completed(now+ms(1100));
+        assert_eq!(restore.plan(mask,Some(p),now+ms(2000),false),None);
+    }
+    #[test] fn restoration_respects_shared_native_slot_and_stall(){
+        let now=Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:1};
+        let mask=Mode::Health.bit()|Mode::Ammo.bit();
+        let mut restore=Restore::new();
+        assert_eq!(restore.plan(mask,Some(p),now,false),None);
+        restore.defer_until(now+ms(800));
+        assert_eq!(restore.plan(mask,Some(p),now+ms(600),false),None);
+        assert_eq!(restore.plan(mask,Some(p),now+ms(799),false),None);
+        assert_eq!(restore.plan(mask,Some(p),now+ms(800),false),Some((p,Mode::Health)));
+        restore.completed(now+ms(800));
+        assert_eq!(restore.plan(mask,Some(p),now+ms(5801),false),None);
+        assert_eq!(restore.plan(mask,Some(p),now+ms(7000),false),None);
+    }
+    #[test] fn launch_restore_respects_manual_stop_and_player_change(){
+        let now=Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:1};
+        let other=Player{character:2,..p};
+        let mask=Mode::Health.bit()|Mode::Ammo.bit()|Mode::Vitals.bit();
+        let mut restore=Restore::new();
+        restore.suppress(mask,Mode::Health.bit());
+        assert_eq!(restore.plan(mask,Some(p),now,false),None);
+        assert_eq!(restore.plan(mask,Some(p),now+ms(600),false),Some((p,Mode::Ammo)));
+        restore.completed(now+ms(600));
+        assert_eq!(restore.plan(mask,Some(other),now+ms(900),false),None);
+        assert_eq!(restore.plan(mask,Some(p),now+ms(1800),false),None);
+        let mut stopped=Restore::new();
+        stopped.suppress(mask,config::ASSIST_MASK);
+        assert_eq!(stopped.plan(mask,Some(p),now,false),None);
+        assert_eq!(stopped.plan(mask,Some(p),now+ms(900),false),None);
+    }
     #[test] fn mode_deadlines_skip_not_due_and_disabled_modes(){
         let now=Instant::now();
         let mask=Mode::Health.bit()|Mode::Ammo.bit();
