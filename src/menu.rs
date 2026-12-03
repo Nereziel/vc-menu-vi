@@ -156,10 +156,11 @@ const CASH:&[Item]=&[Item::CashBalance,Item::CashState,Item::Action(Action::Insp
     Item::CashStep,Item::CashAmount,Item::GrantCashDraft,Item::Back];
 const VEHICLE:&[Item]=&[Item::Action(Action::ServiceVehicle),Item::Page(Page::VehicleMaintenance),
     Item::Action(Action::StartEngine),Item::Action(Action::UprightVehicle),
-    Item::Action(Action::ToggleAssist(assist::Mode::VehicleRepair)),Item::Page(Page::VehicleProtection),
+    Item::Action(Action::ToggleAssist(assist::Mode::VehicleUnlock)),Item::Page(Page::VehicleProtection),
     Item::Page(Page::VehicleSpawn),Item::Page(Page::VehicleStatus),Item::Back];
 const VEHICLE_MAINTENANCE:&[Item]=&[Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
-    Item::Action(Action::RefillFuel),Item::Action(Action::StopEngine),Item::Action(Action::CloseVehicleDoors),Item::Back];
+    Item::Action(Action::RefillFuel),Item::Action(Action::StopEngine),Item::Action(Action::CloseVehicleDoors),
+    Item::Action(Action::ToggleAssist(assist::Mode::VehicleRepair)),Item::Back];
 const VEHICLE_PROTECTION:&[Item]=&[Item::Action(Action::ToggleVehicleDamageProtection),Item::Action(Action::ToggleTyreProtection),
     Item::Action(Action::SelectVehicleAhead),Item::Action(Action::ClearVehicleSelection),
     Item::Action(Action::VehicleLock(false,None)),Item::Action(Action::VehicleLock(true,None)),
@@ -1379,6 +1380,8 @@ mod config_menu_tests{
         assert_eq!(return_selection(VEHICLE_PROTECTION,Page::VehicleSeats),7);
         assert!(matches!(VEHICLE_PROTECTION[6],Item::Action(Action::SuppressVehicleAlarm(None))));
         assert_eq!(VEHICLE.len(),MAX_ROWS);
+        assert!(VEHICLE.iter().any(|i|matches!(i,Item::Action(Action::ToggleAssist(assist::Mode::VehicleUnlock)))));
+        assert!(VEHICLE_MAINTENANCE.iter().any(|i|matches!(i,Item::Action(Action::ToggleAssist(assist::Mode::VehicleRepair)))));
         assert_eq!(VEHICLE_PROTECTION.len(),MAX_ROWS);
         assert!(VEHICLE_MAINTENANCE.iter().any(|i|matches!(i,Item::Action(Action::StopEngine))));
         assert!(VEHICLE_MAINTENANCE.iter().any(|i|matches!(i,Item::Action(Action::CloseVehicleDoors))));

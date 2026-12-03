@@ -73,6 +73,13 @@ const LOCK_SET:u64=0xF8A2AA2669087595;
 const ALARM_GET:u64=0xBADBA0A62170658B;
 const ALARM_SET:u64=0xAF1B44ADE11A2AB3;
 const ALARM_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,crate::native::EXISTS,ALARM_GET,ALARM_SET];
+// Corroborated Xbox Scarlett / PS5 native signatures. The entry task owns
+// the target; no nearest-car search or physics probe in this assist.
+const TRY_LOCKED_VEHICLE:u64=0x201A0973BB2D72A2;
+const ENTERING_VEHICLE:u64=0x27C85A0306D96E51;
+pub(crate) const AUTO_UNLOCK_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,
+    crate::native::EXISTS,IS_ENTITY_VEHICLE,ENTITY_COORDS,TRY_LOCKED_VEHICLE,
+    ENTERING_VEHICLE,LOCK_GET,LOCK_SET];
 const TYRES_BURST_GET:u64=0x04A118052839F2CC;
 const TYRES_BURST_SET:u64=0xCAEF901A142F5B16;
 const REPAIR_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_REPAIR,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,ENGINE_HEALTH_SET,BODY_HEALTH_SET,TANK_HEALTH_SET];
@@ -159,7 +166,7 @@ impl Action {
             Self::TestInfiniteClip(_)=>cfg.infinite_clip,
             Self::AcquireWeapon(_)=>cfg.weapon_acquisition,
             Self::EnterSeat(..)=>cfg.nearby_vehicle_entry,
-            Self::SelectVehicleAhead|Self::ClearVehicleSelection=>cfg.nearby_vehicle_lock,
+            Self::SelectVehicleAhead|Self::ClearVehicleSelection|Self::ToggleAssist(assist::Mode::VehicleUnlock)=>cfg.nearby_vehicle_lock,
             Self::SpawnVehicle(..)|Self::CancelSpawn|Self::RecheckSpawn=>cfg.vehicle_spawn,
             _=>true,
         }
@@ -598,6 +605,72 @@ fn set_vehicle_lock(s:&Session<'_>,p:Player,lock:bool,expected:Option<VehicleTar
         (true,true)=>"Nearby vehicle locked (state 2).",
         (true,false)=>"Nearby vehicle unlocked (state 1).",
     })
+}
+// Bound each automatic write to the real entry task and debounce its GUID
+// until the attempt ends. A missing target must never select a different car.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) enum UnlockAttempt{
+    #[default] Idle,
+    Unresolved,
+    Handled(Guid),
+}
+impl UnlockAttempt{
+    fn unresolved(self,p:Player)->Self{
+        if self==Self::Idle{
+            crate::experiments::note(format!("Auto unlock: {} tried a locked vehicle but no valid entry target was available.",p.name()));
+            Self::Unresolved
+        }else{self}
+    }
+    fn handled(self,v:Guid)->bool{self==Self::Handled(v)}
+}
+fn entry_vehicle_args(p:Player)->[u64;3]{
+    let [a,b]=p.ped.0;
+    [a,b,0]
+}
+fn entry_vehicle_in_range(s:&Session<'_>,p:Player,v:Guid,radius:u8)->Result<bool,&'static str>{
+    if !s.flag(crate::native::EXISTS,&v.0)?||!s.flag(IS_ENTITY_VEHICLE,&v.0)?{return Ok(false);}
+    Ok(nearby_position_ok(teleport::coords_with_alive(s,p.ped,false)?,
+        teleport::coords_with_alive(s,v,false)?,radius))
+}
+pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)->Result<UnlockAttempt,&'static str>{
+    s.preflight(AUTO_UNLOCK_REQUIRED)?;
+    s.check_player(p)?;
+    if !config::get().nearby_vehicle_lock{return Err("Nearby vehicle locking disabled in INI.");}
+    if !s.flag(TRY_LOCKED_VEHICLE,&p.ped.0)?{return Ok(UnlockAttempt::Idle);}
+    // Unlike the manual lock action, an actual entry transition is expected.
+    // Still refuse an already occupied vehicle or a dead/changed protagonist.
+    if occupied_target(s,p)?.is_some(){return Ok(UnlockAttempt::Idle);}
+    let Some(v)=vehicle_candidate(s,ENTERING_VEHICLE,&entry_vehicle_args(p))?
+        else{return Ok(attempt.unresolved(p));};
+    if attempt.handled(v){return Ok(attempt);}
+    let radius=config::get().nearby_vehicle_radius_m;
+    if !entry_vehicle_in_range(s,p,v,radius)?{return Ok(attempt.unresolved(p));}
+    let before=s.scalar(LOCK_GET,&v.0)?;
+    if before==1{return Ok(UnlockAttempt::Handled(v));}
+    s.check_player(p)?;
+    if !s.flag(TRY_LOCKED_VEHICLE,&p.ped.0)?||occupied_target(s,p)?.is_some(){
+        return Ok(UnlockAttempt::Idle);
+    }
+    if vehicle_candidate(s,ENTERING_VEHICLE,&entry_vehicle_args(p))?!=Some(v)
+        ||!entry_vehicle_in_range(s,p,v,radius)?{
+        return Ok(attempt.unresolved(p));
+    }
+    s.check_player(p)?;
+    if crate::native::assist_stop_pending(){return Ok(attempt);}
+    let [a,b]=v.0;
+    s.call(LOCK_SET,&[a,b,1],0)?;
+    // The entry task may disappear as soon as the door is unlocked; do not
+    // require it to remain active during readback.
+    s.check_player(p)?;
+    if !entry_vehicle_in_range(s,p,v,radius)?{
+        return Err("Auto unlock issued; entry vehicle no longer confirmed.");
+    }
+    let after=s.scalar(LOCK_GET,&v.0)?;
+    crate::experiments::note(format!("Auto unlock: {} entry target {:?} lock {before} -> {after}",p.name(),v));
+    if after!=1{return Err("Automatic door unlock readback differs.");}
+    invalidate_protection();
+    invalidate_vehicle_status();
+    Ok(UnlockAttempt::Handled(v))
 }
 fn alarm_disarm_args(v:Guid)->[u64;3]{
     let [a,b]=v.0;
@@ -1671,6 +1744,26 @@ mod tests{
         assert!(!nearby_position_ok(p,teleport::Vec3::new(f32::NAN,0.0,0.0),6));
         assert!(!Action::VehicleLock(false,None).required().contains(&CLOSEST_VEHICLE));
         assert!(NEARBY_VEHICLE_REQUIRED.contains(&CLOSEST_VEHICLE));
+    }
+    #[test] fn auto_unlock_is_bound_to_attempt_and_entry_guid(){
+        let p=Player{ped:Guid([12,34]),index:0,character:0x2FE5AF54};
+        let v=Guid([56,78]);
+        assert_eq!(entry_vehicle_args(p),[12,34,0]);
+        assert_eq!(UnlockAttempt::default(),UnlockAttempt::Idle);
+        assert!(UnlockAttempt::Handled(v).handled(v));
+        assert!(!UnlockAttempt::Handled(v).handled(Guid([90,12])));
+        assert!(!UnlockAttempt::Idle.handled(v));
+        assert_eq!(UnlockAttempt::Handled(v).unresolved(p),UnlockAttempt::Handled(v));
+        assert_eq!(UnlockAttempt::Unresolved.unresolved(p),UnlockAttempt::Unresolved);
+        assert!(AUTO_UNLOCK_REQUIRED.contains(&TRY_LOCKED_VEHICLE));
+        assert!(AUTO_UNLOCK_REQUIRED.contains(&ENTERING_VEHICLE));
+        assert!(AUTO_UNLOCK_REQUIRED.contains(&LOCK_GET));
+        assert!(AUTO_UNLOCK_REQUIRED.contains(&LOCK_SET));
+        assert!(!AUTO_UNLOCK_REQUIRED.contains(&CLOSEST_VEHICLE));
+        assert!(!AUTO_UNLOCK_REQUIRED.contains(&VEHICLE_RAY_START));
+        assert!(!AUTO_UNLOCK_REQUIRED.contains(&ALARM_SET));
+        let cfg=config::Settings{nearby_vehicle_lock:false,..config::Settings::default()};
+        assert!(!Action::ToggleAssist(assist::Mode::VehicleUnlock).allowed(cfg));
     }
     #[test] fn alarm_disarm_is_one_shot_with_pinned_guid_and_readback(){
         assert_eq!(alarm_disarm_args(Guid([12,34])),[12,34,0]);

@@ -11,8 +11,8 @@ const ALIVE_INTERVAL:Duration=Duration::from_secs(1);
 const STALL_LIMIT:Duration=Duration::from_secs(5);
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Mode { Health,Stamina,Wanted,Ammo,Vitals,VehicleRepair }
-const MODES:[Mode;6]=[Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals,Mode::VehicleRepair];
+pub(crate) enum Mode { Health,Stamina,Wanted,Ammo,Vitals,VehicleRepair,VehicleUnlock }
+const MODES:[Mode;7]=[Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals,Mode::VehicleRepair,Mode::VehicleUnlock];
 impl Mode {
     fn index(self)->usize{self as usize}
     fn bit(self)->u8 {1u8<<self.index()}
@@ -22,13 +22,15 @@ impl Mode {
             Self::Stamina|Self::Ammo=>750,
             Self::Wanted=>1500,
             Self::VehicleRepair=>2000,
+            Self::VehicleUnlock=>250,
             Self::Vitals=>4000,
         })
     }
     pub(crate) fn label(self)->&'static str {
         match self {Self::Health=>"Auto refill health",Self::Stamina=>"Auto refill stamina",
             Self::Wanted=>"Auto clear wanted",Self::Ammo=>"Auto refill reserve ammo",
-            Self::Vitals=>"Auto refill body vitals",Self::VehicleRepair=>"Auto repair current vehicle"}
+            Self::Vitals=>"Auto refill body vitals",Self::VehicleRepair=>"Auto repair current vehicle",
+            Self::VehicleUnlock=>"Auto unlock on entry (test)"}
     }
     pub(crate) fn required(self)->&'static [u64] {
         match self {
@@ -38,6 +40,7 @@ impl Mode {
             Self::Ammo=>equipment::CURRENT_REQUIRED,
             Self::Vitals=>Action::Vitals.required(),
             Self::VehicleRepair=>Action::RepairVehicle.required(),
+            Self::VehicleUnlock=>trainer::AUTO_UNLOCK_REQUIRED,
         }
     }
 }
@@ -90,14 +93,16 @@ impl Schedule{
 #[derive(Clone,Copy)]
 struct Active {
     player:Player,mask:u8,schedule:Schedule,last_tick:Instant,vehicle:Option<Guid>,
+    unlock_attempt:trainer::UnlockAttempt,
 }
 impl Active{
     fn new(player:Player,now:Instant)->Self{
-        Self{player,mask:0,schedule:Schedule::new(now),last_tick:now,vehicle:None}
+        Self{player,mask:0,schedule:Schedule::new(now),last_tick:now,vehicle:None,unlock_attempt:trainer::UnlockAttempt::Idle}
     }
     fn disable(&mut self,mode:Mode){
         self.mask&=!mode.bit();
         if mode==Mode::VehicleRepair{self.vehicle=None;}
+        if mode==Mode::VehicleUnlock{self.unlock_attempt=trainer::UnlockAttempt::Idle;}
     }
     fn stale(&self,now:Instant,p:Option<Player>)->bool{
         now.saturating_duration_since(self.last_tick)>STALL_LIMIT||p!=Some(self.player)
@@ -130,7 +135,7 @@ pub(crate) fn refill_ammo(s:&Session<'_>,p:Player)->Result<&'static str,&'static
     if equipment::refill_current(s,p)?{Ok("Current owned firearm reserve verified at capacity.")}
     else{Err("Equip an owned firearm with readable ammo capacity first.")}
 }
-fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>)->Result<(),&'static str>{
+fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>,unlock_attempt:&mut trainer::UnlockAttempt)->Result<(),&'static str>{
     match mode {
         Mode::Health=>trainer::execute(s,p,Action::Health).map(|_|()),
         Mode::Stamina=>trainer::execute(s,p,Action::Stamina).map(|_|()),
@@ -138,6 +143,10 @@ fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>)->Result<(),&
         Mode::Ammo=>equipment::refill_current(s,p).map(|_|()),
         Mode::Vitals=>trainer::execute(s,p,Action::Vitals).map(|_|()),
         Mode::VehicleRepair=>trainer::repair_vehicle(s,p,vehicle.ok_or("No pinned vehicle.")?,false),
+        Mode::VehicleUnlock=>{
+            *unlock_attempt=trainer::auto_unlock_attempt(s,p,*unlock_attempt)?;
+            Ok(())
+        },
     }
 }
 pub(crate) fn preferred(mode:Mode)->bool{
@@ -206,7 +215,11 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     alive(s,p)?;
     let vehicle=if mode==Mode::VehicleRepair{Some(trainer::vehicle(s,p)?)}else{None};
     check_stop()?;
-    maintain(s,p,mode,vehicle)?;
+    // Enabling the entry assist changes local state only. The first
+    // actual locked-door observation runs on a later scheduled tick.
+    if mode!=Mode::VehicleUnlock{
+        maintain(s,p,mode,vehicle,&mut trainer::UnlockAttempt::Idle)?;
+    }
     s.check_player(p)?;
     check_stop()?;
     let now=Instant::now();
@@ -214,6 +227,7 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     let a=state.get_or_insert_with(||Active::new(p,now));
     a.mask|=mode.bit();
     if mode==Mode::VehicleRepair{a.vehicle=vehicle;}
+    if mode==Mode::VehicleUnlock{a.unlock_attempt=trainer::UnlockAttempt::Idle;}
     a.last_tick=now;
     a.schedule.enabled(mode.bit(),now);
     Ok(())
@@ -232,11 +246,11 @@ pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'st
     s.preflight(Action::RefillAllVitals.required())?;
     alive(s,p)?;
     check_stop()?;
-    maintain(s,p,Mode::Health,None)?;
+    maintain(s,p,Mode::Health,None,&mut trainer::UnlockAttempt::Idle)?;
     check_stop()?;
-    maintain(s,p,Mode::Stamina,None).map_err(|_|"Health restored; survival assists not enabled.")?;
+    maintain(s,p,Mode::Stamina,None,&mut trainer::UnlockAttempt::Idle).map_err(|_|"Health restored; survival assists not enabled.")?;
     check_stop()?;
-    maintain(s,p,Mode::Vitals,None).map_err(|_|"Health/stamina restored; body vitals unavailable; no new assists enabled.")?;
+    maintain(s,p,Mode::Vitals,None,&mut trainer::UnlockAttempt::Idle).map_err(|_|"Health/stamina restored; body vitals unavailable; no new assists enabled.")?;
     s.check_player(p)?;
     check_stop()?;
     let now=Instant::now();
@@ -358,12 +372,12 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
         return (false,Some("Automatic assists stopped: player changed or script updates paused.".into()));
     }
     if let Some(message)=restore_step(s,player,now,foreground_job){return (true,Some(message));}
-    let (p,work,vehicle)={
+    let (p,work,vehicle,mut unlock_attempt)={
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
         let Some(a)=state.as_mut()else{return (false,None);};
         a.last_tick=now;
         let Some(work)=a.schedule.plan(a.mask,now,foreground_job)else{return (false,None);};
-        (a.player,work,a.vehicle)
+        (a.player,work,a.vehicle,a.unlock_attempt)
     };
     if let Err(e)=alive(s,p){
         let _=stop_all();
@@ -371,13 +385,14 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
     }
     if crate::native::assist_stop_pending(){return (true,None);}
     let result=match work{
-        Work::Maintain(mode)=>maintain(s,p,mode,vehicle),
+        Work::Maintain(mode)=>maintain(s,p,mode,vehicle,&mut unlock_attempt),
         Work::Watchdog=>Ok(()),
     };
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let mut message=None;
     if let Some(a)=state.as_mut(){
         a.schedule.completed(work,Instant::now());
+        if work==Work::Maintain(Mode::VehicleUnlock){a.unlock_attempt=unlock_attempt;}
         if let (Work::Maintain(mode),Err(e))=(work,result){
             a.disable(mode);
             message=Some(format!("{} stopped: {e}",mode.label()));
@@ -397,6 +412,9 @@ mod tests{
             assert_ne!(mode.bit()&config::ASSIST_MASK,0);
         }
         assert_eq!(Mode::VehicleRepair.bit()&config::ASSIST_MASK,0);
+        assert_eq!(Mode::VehicleUnlock.bit()&config::ASSIST_MASK,0);
+        assert_eq!(Mode::VehicleUnlock.interval(),MIN_SPACING);
+        assert_eq!(Mode::VehicleUnlock.required(),trainer::AUTO_UNLOCK_REQUIRED);
     }
     #[test] fn applying_profile_preserves_vehicle_and_skips_active_modes(){
         let vehicle=Mode::VehicleRepair.bit();
@@ -527,7 +545,7 @@ mod tests{
         let mut s=Schedule::new(now);
         let all=MODES.into_iter().fold(0,|mask,m|mask|m.bit());
         let mut seen=0;
-        for i in 0..6{
+        for i in 0..MODES.len() as u64{
             let at=now+ms(i*250);
             let work=s.plan(all,at,false).unwrap();
             let Work::Maintain(mode)=work else{panic!("Expected due mode");};
@@ -536,6 +554,19 @@ mod tests{
             assert_eq!(s.plan(all,at+ms(249),false),None);
         }
         assert_eq!(seen,all);
+    }
+    #[test] fn disabling_auto_unlock_clears_attempt_without_touching_other_modes(){
+        let now=Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:1};
+        let mut active=Active::new(p,now);
+        active.mask=Mode::VehicleUnlock.bit()|Mode::VehicleRepair.bit();
+        active.unlock_attempt=trainer::UnlockAttempt::Handled(Guid([3,4]));
+        active.vehicle=Some(Guid([5,6]));
+        active.disable(Mode::VehicleUnlock);
+        assert_eq!(active.unlock_attempt,trainer::UnlockAttempt::Idle);
+        assert_eq!(active.mask,Mode::VehicleRepair.bit());
+        assert_eq!(active.vehicle,Some(Guid([5,6])));
+        assert_eq!(reconcile_profile(Mode::VehicleUnlock.bit(),0),(Mode::VehicleUnlock.bit(),0));
     }
     #[test] fn active_state_is_player_bound_and_stops_after_script_stall(){
         let now=Instant::now();
