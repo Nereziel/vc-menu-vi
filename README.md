@@ -223,6 +223,24 @@ Cash is deliberately not advertised as a pure native implementation. It ports th
 
 Fitness uses the native integer save-stat getter and setter for the active protagonist's existing `currentlevel` keys (muscle, cardio, focus). The UI displays one-based levels; the internal ranges are 0–4, 0–3, 0–3. Every edit checks the exact player, current value and range, and confirms immediate readback. Max all preflights all three existing values before writing any. No live `ScriptCharacterPhysique` pointer or transition native is known for Scarlett. Independent [Save Garage research](https://github.com/NotHGM/save-garage/blob/c68c09eb40224b5f3267891cbacb59bb54771111/engine/levels.py) documents a second level/points copy, and strength quarter-level progress; changing the stats alone can be overwritten by gameplay or on load. The trainer does **not** modify that record, progression counters or workout data. Saved-stat readback does not establish an actual in-game level change or durable persistence. Back up the save and compare the Fitness app before and after the edit, normal gameplay and reload. No automatic reapplication or invented RVA is used.
 
+### Actual Fitness progression: unresolved runtime mapping
+
+Gameplay feedback: changing the saved `currentlevel` through the trainer does not change the in-game Fitness display. The more relevant target is the script-owned progression record, not another capacity rank or another guessed level setter.
+
+[Save Garage's updated save research](https://github.com/NotHGM/save-garage/blob/eeb60ba6fedb1d1b9b9f1166f3b187e1845d9ad1/engine/levels.py) identifies these integer fields in the serialized `ScriptCharacterPhysique` section:
+
+| Attribute | Level field key | Progress points field key |
+| --- | --- | --- |
+| Strength / muscle | `0x2C4379F2` | `0x6D5FDCAC` |
+| Cardio / stamina | `0x381BD0AE` | `0xBBACAF36` |
+| Focus | `0xD3DE8C6B` | `0x168792D9` |
+
+Section key `0x46F14889`; character record keys `0x149F1B42` (Lucia) and `0x6E3C5198` (Jason). Strength also has a quarter-level progress field `0x98A91935`: the documented game-written records support level = floor(progress / 4). The observed maximum level 4 corresponds to progress 16 at the start of that level. Cardio and Focus have separate points within each level, with no established universal maximum or normalization; Focus points of 156 have been observed within a single level. Save research also identifies `numlevelups` and `numleveldowns` bookkeeping for Cardio and Focus. Writing only these generic stats is not a substitute for updating the script-owned record.
+
+**These keys are serialization identifiers, not native hashes, RVAs, script-global indices or runtime offsets.** The current trainer has no verified live accessor or game progression transition for them. Do not treat them as addresses or reuse the retired capture/replay hook. No runtime patch is added on the basis of these keys. A future implementation needs a build-specific, independently validated script accessor or the genuine workout progression call, protagonist binding, observed point/level transition, and readback after the game updates its script state.
+
+For an offline alternative, [Save Garage](https://github.com/NotHGM/save-garage#other-platforms-experimental) offers World / Fitness level edits that synchronize the serialized record with the stats and related progress. Its VIctory and Whiplash save support and Fitness edits are marked experimental upstream; use a copy of the save with the game closed, verify the in-game Fitness display after loading and retain the original. This is a separate tool, not a feature or dependency of this trainer.
+
 ### Removed Fitness native capture/replay (2026-12-02)
 
 A user reported a whole-PC crash when starting Fitness native capture. The actual OS-level cause is not established. The prior implementation installed a second runtime MinHook detour on a game native and retained the patch even after stopping capture. This code, the original-trampoline replay helper, the UI actions, and the capture-specific dispatch scheduling have been removed from the current source, not merely hidden. The legacy `fitness_native` INI key is ignored even when true. The saved Fitness stat editor is independent and remains available through `fitness_saved`; live progression and persistence still require separate validation. The diagnostic log continues to record bounded events from explicitly executed actions, with no additional Fitness detour. Do not retry capture in an older DLL. Rebuild and replace the old proxy with the game closed; if the host remains unstable, remove the proxy and investigate the Windows system crash independently.
