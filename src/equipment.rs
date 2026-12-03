@@ -173,6 +173,8 @@ fn raise_target(s:&Session<'_>,p:Player,t:Target,minimum:i32,require_current:boo
             Ok(after)=>{update_amount(p,t.ammo,after);if after<minimum{return Err("Requested reserve not confirmed; earlier writes may have applied.");}},
             Err(reason)=>{invalidate();return Err(reason);}
         }
+    }else{
+        update_amount(p,t.ammo,before);
     }
     Ok(true)
 }
@@ -190,6 +192,17 @@ pub(crate) fn refill_current(s:&Session<'_>,p:Player)->Result<bool,&'static str>
     alive(s,p)?;
     let Some(w)=current_weapon(s,p)? else{return Ok(false);};
     let Some(t)=target(s,p,w)? else{return Ok(false);};
+    // Full reserves are the common idle-assist case. The target was just
+    // validated; do not repeat its ownership/type/capacity reads unless a
+    // write may be needed. No cached capacity is used for this decision.
+    let amount=current(s,p,t.ammo)?;
+    if amount>=t.max{
+        let same_weapon=current_weapon(s,p)?==Some(w);
+        s.check_player(p)?;
+        if same_weapon{update_amount(p,t.ammo,amount);}
+        return Ok(same_weapon);
+    }
+    // A real increase still uses the fully revalidated shared write path.
     let result=raise_target(s,p,t,t.max,true)?;
     s.check_player(p)?;
     Ok(result)

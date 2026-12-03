@@ -730,7 +730,7 @@ fn move_seat(s:&Session<'_>,p:Player,v:Guid,slot:u8,nearby:bool)->Result<&'stati
     Ok(if nearby{"Nearby vehicle entered; selected seat verified."}else{"Selected seat occupancy verified."})
 }
 // A fresh, protagonist-bound sample is a draft baseline, not a save-stat.
-type HealthSample=[u32;2];
+pub(crate) type HealthSample=[u32;2];
 type HealthView=Option<(Player,HealthSample,std::time::Instant)>;
 static HEALTH_VIEW:std::sync::Mutex<HealthView>=std::sync::Mutex::new(None);
 pub(crate) const MIN_HEALTH:u32=100;
@@ -747,7 +747,7 @@ fn invalidate_health(){
 fn valid_health_sample([current,maximum]:HealthSample)->bool{
     (1..=1_000_000).contains(&current)&&(1..=1_000_000).contains(&maximum)
 }
-fn health_values(s:&Session<'_>,p:Player)->Result<HealthSample,&'static str>{
+pub(crate) fn health_values(s:&Session<'_>,p:Player)->Result<HealthSample,&'static str>{
     s.check_player(p)?;
     let [a,b]=p.ped.0;
     let sample=[s.scalar(HEALTH_GET,&p.ped.0)?,s.scalar(ENTITY_HEALTH_MAX,&[a,b,0])?];
@@ -755,9 +755,14 @@ fn health_values(s:&Session<'_>,p:Player)->Result<HealthSample,&'static str>{
     if !valid_health_sample(sample){return Err("Player dead or runtime health unavailable.");}
     Ok(sample)
 }
+pub(crate) fn publish_health(p:Player,sample:Option<HealthSample>){
+    let mut view=HEALTH_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(sample)=sample{*view=Some((p,sample,std::time::Instant::now()));}
+    else if view.as_ref().is_some_and(|(player,_,_)|*player==p){*view=None;}
+}
 fn read_health(s:&Session<'_>,p:Player)->Result<HealthSample,&'static str>{
     let sample=health_values(s,p)?;
-    *HEALTH_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some((p,sample,std::time::Instant::now()));
+    publish_health(p,Some(sample));
     Ok(sample)
 }
 // Use the same verified entity maximum as the max-health editor. Never
@@ -771,11 +776,19 @@ fn refill_health(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
     if live_max!=maximum{return Err("Runtime maximum changed; no health write issued.");}
     if current>=live_max{return Ok("Health already at or above runtime maximum.");}
     let [a,b]=p.ped.0;
-    invalidate_health();
-    s.call(HEALTH_SET,&[a,b,u64::from(live_max),0,0,0,0],0)?;
-    let [after,after_max]=health_values(s,p)
-        .map_err(|_|"Health refill requested; readback unavailable.")?;
-    if after_max!=live_max||after<after_max{return Err("Health refill not confirmed against runtime maximum.");}
+    // Keep an unchanged maximum-health draft across a normal refill.
+    // Replace the sample on verified readback; clear it on any failed write.
+    if let Err(e)=s.call(HEALTH_SET,&[a,b,u64::from(live_max),0,0,0,0],0){
+        publish_health(p,None);return Err(e);
+    }
+    let sample=health_values(s,p).map_err(|_|{
+        publish_health(p,None);"Health refill requested; readback unavailable."
+    })?;
+    let [after,after_max]=sample;
+    if after_max!=live_max||after<after_max{
+        publish_health(p,None);return Err("Health refill not confirmed against runtime maximum.");
+    }
+    publish_health(p,Some(sample));
     Ok("Health refill verified against runtime maximum.")
 }
 fn valid_stamina_sample(current:f32,max:f32)->bool{

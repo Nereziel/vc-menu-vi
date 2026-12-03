@@ -50,6 +50,69 @@ impl Snapshot {
 }
 static SNAPSHOT:Mutex<Option<Snapshot>>=Mutex::new(None);
 
+// Read-only menu sampling. Exactly one player/page can hold the lease.
+// The UI supplies interest; only the serialized script thread calls natives.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ReadScope{Capacity,Health}
+impl ReadScope{
+    fn interval(self)->Duration{
+        match self{Self::Capacity=>Duration::from_secs(2),Self::Health=>Duration::from_millis(500)}
+    }
+}
+const READ_LEASE:Duration=Duration::from_secs(1);
+#[derive(Default)]
+struct ReadInterest{
+    interest:Option<((Player,ReadScope),Instant)>,generation:u64,next:Option<Instant>,
+}
+impl ReadInterest{
+    fn current(&self,now:Instant)->Option<(Player,ReadScope)>{
+        self.interest.filter(|(_,at)|now.saturating_duration_since(*at)<READ_LEASE).map(|(target,_)|target)
+    }
+    fn publish(&mut self,target:Option<(Player,ReadScope)>,now:Instant){
+        if self.current(now)!=target||target.is_none()&&self.interest.is_some(){
+            self.generation=self.generation.wrapping_add(1);self.next=None;
+        }
+        self.interest=target.map(|target|(target,now));
+    }
+    fn due(&mut self,now:Instant)->Option<(Player,ReadScope,u64)>{
+        let (p,scope)=self.current(now)?;
+        if self.next.is_some_and(|at|now<at){return None;}
+        self.next=Some(now+scope.interval());
+        Some((p,scope,self.generation))
+    }
+    fn matches(&self,p:Player,scope:ReadScope,generation:u64,now:Instant)->bool{
+        self.generation==generation&&self.current(now)==Some((p,scope))
+    }
+}
+static READ_INTEREST:Mutex<ReadInterest>=Mutex::new(ReadInterest{interest:None,generation:0,next:None});
+pub(crate) fn read_interest(target:Option<(Player,ReadScope)>){
+    READ_INTEREST.lock().unwrap_or_else(|e|e.into_inner()).publish(target,Instant::now());
+}
+pub(crate) fn tick_read(s:&Session<'_>,paused:bool){
+    if paused{return;}
+    let now=Instant::now();
+    let job=READ_INTEREST.lock().unwrap_or_else(|e|e.into_inner()).due(now);
+    let Some((p,scope,generation))=job else{return;};
+    if crate::native::player_snapshot()!=Some(p){return;}
+    enum Sample{Capacity(Option<Snapshot>),Health(Option<[u32;2]>)}
+    let sample=match scope{
+        ReadScope::Capacity=>Sample::Capacity(collect(s,p).ok()),
+        ReadScope::Health=>Sample::Health(s.preflight(crate::trainer::Action::InspectHealth.required())
+            .and_then(|_|crate::trainer::health_values(s,p)).ok()),
+    };
+    let interest=READ_INTEREST.lock().unwrap_or_else(|e|e.into_inner());
+    if !interest.matches(p,scope,generation,Instant::now()){return;}
+    // Publish only the completed read. An unchanged draft baseline survives
+    // the refresh; an unavailable/changed baseline is rejected by the menu.
+    match sample{
+        Sample::Capacity(data)=>{
+            let mut view=SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner());
+            if data.is_some()||view.as_ref().is_some_and(|v|v.player==p){*view=data;}
+        },
+        Sample::Health(data)=>crate::trainer::publish_health(p,data),
+    }
+}
+
 pub(crate) fn snapshot(player:Player)->Option<Snapshot> {
     (*SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner()))
         .filter(|s|s.player==player && s.observed.elapsed()<Duration::from_secs(30))
@@ -302,6 +365,31 @@ fn apply_fitness(s:&Session<'_>,p:Player,edits:[Option<(u8,u8)>;3])
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn live_read_lease_limits_frequency_and_rejects_old_targets(){
+        let now=Instant::now();
+        let p=Player{ped:crate::native::Guid([12,34]),index:0,character:1};
+        let other=Player{character:2,..p};
+        let mut lease=ReadInterest::default();
+        lease.publish(Some((p,ReadScope::Health)),now);
+        let (_,_,g)=lease.due(now).unwrap();
+        assert!(lease.due(now+Duration::from_millis(499)).is_none());
+        assert_eq!(lease.due(now+Duration::from_millis(500)),Some((p,ReadScope::Health,g)));
+        lease.publish(Some((p,ReadScope::Capacity)),now+Duration::from_millis(600));
+        assert!(!lease.matches(p,ReadScope::Health,g,now+Duration::from_millis(600)));
+        let (_,_,g)=lease.due(now+Duration::from_millis(600)).unwrap();
+        lease.publish(Some((p,ReadScope::Capacity)),now+Duration::from_millis(1400));
+        lease.publish(Some((p,ReadScope::Capacity)),now+Duration::from_millis(2200));
+        assert!(lease.due(now+Duration::from_millis(2599)).is_none());
+        assert_eq!(lease.due(now+Duration::from_millis(2600)),Some((p,ReadScope::Capacity,g)));
+        lease.publish(Some((other,ReadScope::Capacity)),now+Duration::from_millis(2700));
+        assert!(!lease.matches(p,ReadScope::Capacity,g,now+Duration::from_millis(2700)));
+        assert_eq!(lease.due(now+Duration::from_millis(2700)).unwrap().0,other);
+        assert!(lease.due(now+Duration::from_millis(3700)).is_none());
+        lease.publish(Some((other,ReadScope::Capacity)),now+Duration::from_millis(3800));
+        assert!(lease.due(now+Duration::from_millis(3800)).is_some());
+        lease.publish(None,now+Duration::from_millis(3900));
+        assert!(lease.due(now+Duration::from_millis(3900)).is_none());
+    }
     #[test] fn capacity_boost_never_reduces_live_or_saved_values(){
         let base=|live,saved|CapacityBaseline{live,saved};
         assert_eq!(boosted(base([15,40],[5,30]),false),50);

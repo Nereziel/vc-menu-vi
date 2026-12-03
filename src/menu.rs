@@ -29,6 +29,13 @@ impl Page {
             _=>None,
         }
     }
+    fn read_scope(self)->Option<stats::ReadScope>{
+        match self{
+            Self::Statistics=>Some(stats::ReadScope::Capacity),
+            Self::HealthEditor=>Some(stats::ReadScope::Health),
+            _=>None,
+        }
+    }
     fn parent(self)->Option<Self>{
         Some(match self {
             Self::Home=>return None,
@@ -330,9 +337,8 @@ impl Nav {
             Item::Page(p)=>{ if !page_allowed(p,config::get()){return;} self.page=p; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
                 if p==Page::VehicleStatus && self.row(Item::Action(Action::InspectVehicleStatus)).1{native::submit(Action::InspectVehicleStatus);}
                 if p==Page::VehicleSeats {self.seat_slot=0;if self.row(Item::Action(Action::InspectSeats)).1{native::submit(Action::InspectSeats);}}
-                if p==Page::Statistics && self.row(Item::Action(Action::InspectStats)).1{native::submit(Action::InspectStats);}
                 if p==Page::AmmoPools {self.reserve_draft=None;}
-                if p==Page::HealthEditor {self.health_draft=None;if self.row(Item::Action(Action::InspectHealth)).1{native::submit(Action::InspectHealth);}}
+                if p==Page::HealthEditor {self.health_draft=None;}
                 if p==Page::Fitness && self.fitness().is_none() {native::submit(Action::InspectFitness);}
                 if p==Page::Coordinates {self.coord_draft=None;native::submit(Action::InspectPosition);}
                 if p==Page::World {self.clock_draft=None;if self.row(Item::Action(Action::InspectClock)).1{native::submit(Action::InspectClock);}}
@@ -783,7 +789,7 @@ pub(crate) fn run(module:usize) {
     loop {
         let mut msg=MSG::default();
         while unsafe { PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE) }!=0 {
-            if msg.message==WM_QUIT { MOUSE_HOST.with(|v|v.set(0));trainer::protection_interest(None);acquisition::browser_interest(None);equipment::ammo_interest(None);if let Some(file)=location_file.as_mut(){file.flush();} return; }
+            if msg.message==WM_QUIT { MOUSE_HOST.with(|v|v.set(0));trainer::protection_interest(None);acquisition::browser_interest(None);equipment::ammo_interest(None);stats::read_interest(None);if let Some(file)=location_file.as_mut(){file.flush();} return; }
             unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
         let foreground=foreground_game(hwnd);
@@ -848,15 +854,16 @@ pub(crate) fn run(module:usize) {
         if let Some(capture)=capture.as_ref(){capture.context(host,open);}
         // Lease read-only native sampling only while the matching page is
         // visible. The script thread expires interest if the UI stalls.
-        let (scope,weapon,ammo)=if foreground.is_some()&&open{
+        let (scope,weapon,ammo,read)=if foreground.is_some()&&open{
             let n=NAV.lock().unwrap_or_else(|e|e.into_inner());
             let weapon=if n.page==Page::WeaponCatalog{n.player.zip(n.selected_weapon())}else{None};
             let ammo=if n.page==Page::AmmoPools{n.player}else{None};
-            (n.page.protection_scope(),weapon,ammo)
-        }else{(None,None,None)};
+            (n.page.protection_scope(),weapon,ammo,n.player.zip(n.page.read_scope()))
+        }else{(None,None,None,None)};
         trainer::protection_interest(scope);
         acquisition::browser_interest(weapon);
         equipment::ammo_interest(ammo);
+        stats::read_interest(read);
         MOUSE_HOST.with(|v|v.set(if open{host.map_or(0,|window|window as usize)}else{0}));
         if let Some((_,r))=foreground.filter(|_|open) {
             let pos=(r.left+24,r.top+48);

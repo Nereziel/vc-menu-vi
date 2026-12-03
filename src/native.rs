@@ -515,6 +515,7 @@ extern "system" fn update_detour(collection:*mut c_void) {
     process_stop_assists();
     if let Some(message)=crate::assist::tick(&session,foreground){status(message);}
     trainer::tick_protection(&session,foreground);
+    crate::stats::tick_read(&session,foreground);
     crate::acquisition::tick_browser(&session,foreground);
     crate::equipment::tick_ammo(&session,foreground);
 }
