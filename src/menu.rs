@@ -317,7 +317,10 @@ impl Nav {
     fn activate(&mut self) {
         let before=(self.page,self.selected,self.player);
         self.sync();
-        if (self.page,self.selected,self.player)!=before{
+        // Stopping local assists is safe even if the protagonist changed.
+        let same_row=(self.page,self.selected)==(before.0,before.1);
+        let stopping=same_row&&matches!(items(self.page)[self.selected],Item::Action(Action::StopAssists));
+        if !same_row||(!stopping&&self.player!=before.2){
             self.confirmation.clear();
             native::status("Menu target changed; confirm again.");
             return;
@@ -467,7 +470,9 @@ impl Nav {
             Item::Page(p)=>(format!("{}  >",p.name()),page_allowed(p,config::get())),
             Item::Back=>("Back".into(),true),
             Item::Action(a)=>{
-                let available=a.allowed(config::get()) && native::has_all(a.required()) && if a==Action::CancelSpawn {
+                let available=if a==Action::StopAssists{
+                    native::can_stop_assists()&&!native::assist_stop_pending()
+                }else{a.allowed(config::get()) && native::has_all(a.required()) && if a==Action::CancelSpawn {
                     spawn::busy()
                 } else if a==Action::CancelTeleport {
                     teleport::busy()
@@ -478,9 +483,10 @@ impl Nav {
                             Action::AcquireWeapon(index)=>acquisition::can_acquire(self.player,index),
                             Action::SpawnVehicle(..)=>spawn::available(),
                             Action::RecheckSpawn=>spawn::can_recheck(self.player),
-                            Action::StopAssists=>assist::any(),_=>true}
-                };
+                            Action::ToggleAssist(_)|Action::EnableSurvivalAssists=>!native::assist_stop_pending(),_=>true}
+                }};
                 let label=match a {
+                    Action::StopAssists if native::assist_stop_pending()=>"Stopping automatic assists...".into(),
                     Action::ToggleAssist(mode)=>format!("{}: {}",mode.label(),if assist::enabled(self.player,mode){"ON"}else{"OFF"}),
                     Action::TogglePlayerDamageProtection=>format!("Player damage protection: {}",trainer::protection_label(
                         trainer::sampled_protection(self.player,trainer::ProtectionScope::Player).and_then(|v|v.damage_protected))),

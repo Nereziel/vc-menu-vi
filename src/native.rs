@@ -150,7 +150,33 @@ static PLAYER:Mutex<Option<(Player,Instant)>>=Mutex::new(None);
 static LAST_PROBE:Mutex<Option<Instant>>=Mutex::new(None);
 static EXECUTING:AtomicBool=AtomicBool::new(false);
 static PENDING:Mutex<Option<Request>>=Mutex::new(None);
+// A local stop does not need a player, native handler or the game-action mailbox.
+static STOP_ASSISTS:AtomicBool=AtomicBool::new(false);
 struct Request { action:Action,target:Option<Player>,queued:Instant }
+fn is_assist_change(action:Action)->bool{
+    matches!(action,Action::ToggleAssist(_)|Action::EnableSurvivalAssists)
+}
+fn discard_queued_assist(pending:&mut Option<Request>){
+    if pending.as_ref().is_some_and(|r|is_assist_change(r.action)){*pending=None;}
+}
+pub(crate) fn assist_stop_pending()->bool{STOP_ASSISTS.load(Ordering::Acquire)}
+pub(crate) fn can_stop_assists()->bool{
+    assist_stop_pending()||crate::assist::any()||
+        PENDING.try_lock().is_ok_and(|p|p.as_ref().is_some_and(|r|is_assist_change(r.action)))
+}
+fn request_stop_assists(){
+    // Only the mailbox is locked; the dispatcher never holds it during a native call.
+    let mut pending=PENDING.lock().unwrap_or_else(|e|e.into_inner());
+    STOP_ASSISTS.store(true,Ordering::Release);
+    discard_queued_assist(&mut pending);
+    status("Stop automatic assists requested.");
+}
+fn process_stop_assists(){
+    if STOP_ASSISTS.swap(false,Ordering::AcqRel){
+        let _=crate::assist::stop_all();
+        status("Automatic assists disabled. No persistent mode flags were changed.");
+    }
+}
 thread_local! {
     static IN_UPDATE:Cell<bool>=const { Cell::new(false) };
 }
@@ -364,6 +390,8 @@ pub(crate) fn submit(action:Action){submit_inner(action,None);}
 pub(crate) fn submit_for_player(action:Action,player:Player){submit_inner(action,Some(player));}
 fn submit_inner(action:Action,expected_player:Option<Player>) {
     if !action.allowed(crate::config::get()){status("Feature disabled in vc-menu-vi.ini.");return;}
+    if action==Action::StopAssists{request_stop_assists();return;}
+    if is_assist_change(action)&&assist_stop_pending(){status("Stopping automatic assists; confirm again after completion.");return;}
     if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
     if crate::cash::busy() || crate::acquisition::busy() { return; } // preserve in-flight status
     if action==Action::CancelSpawn{
@@ -451,7 +479,9 @@ extern "system" fn update_detour(collection:*mut c_void) {
     let request=PENDING.try_lock().ok().and_then(|mut p|p.take());
     let had_request=request.is_some();
     if let Some(r)=request {
-        let outcome=if r.action==Action::CancelSpawn {
+        let outcome=if is_assist_change(r.action)&&assist_stop_pending(){
+            Err("Automatic assist request cancelled.")
+        } else if r.action==Action::CancelSpawn {
             crate::spawn::cancel(&session)
         } else if crate::spawn::busy() {
             Err("Vehicle spawn pending.")
@@ -480,8 +510,34 @@ extern "system" fn update_detour(collection:*mut c_void) {
     // or inventory transactions. No competing native writes.
     let pending=PENDING.try_lock().map_or(true,|p|p.is_some());
     let foreground=had_request || pending || crate::teleport::busy() || crate::cash::busy() || crate::acquisition::busy() || crate::spawn::busy();
+    // Clear local assist state even when a streaming/transaction job is active.
+    // If a toggle was already executing when stop was requested, clear it too.
+    process_stop_assists();
     if let Some(message)=crate::assist::tick(&session,foreground){status(message);}
     trainer::tick_protection(&session,foreground);
     crate::acquisition::tick_browser(&session,foreground);
     crate::equipment::tick_ammo(&session,foreground);
+}
+
+#[cfg(test)]
+mod mailbox_tests{
+    use super::*;
+    fn request(action:Action)->Option<Request>{
+        Some(Request{action,target:None,queued:Instant::now()})
+    }
+    #[test] fn stop_discards_queued_assist_changes_only(){
+        for action in [Action::ToggleAssist(crate::assist::Mode::Ammo),Action::EnableSurvivalAssists]{
+            let mut pending=request(action);
+            discard_queued_assist(&mut pending);
+            assert!(pending.is_none());
+        }
+        for action in [Action::Waypoint,Action::GrantCash(100),Action::CancelTeleport,Action::CancelSpawn,Action::Health]{
+            let mut pending=request(action);
+            discard_queued_assist(&mut pending);
+            assert_eq!(pending.map(|r|r.action),Some(action));
+        }
+        let mut pending=None;
+        discard_queued_assist(&mut pending);
+        assert!(pending.is_none());
+    }
 }

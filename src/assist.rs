@@ -115,6 +115,7 @@ fn choose(mask:u8,cursor:usize)->Option<(Mode,usize)>{
 pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->Option<String>{
     // Only the serialized script dispatcher mutates STATE; the menu reads it.
     // Do not hold a Rust lock during native engine calls.
+    if crate::native::assist_stop_pending(){return None;}
     let now=Instant::now();
     let (p,mode,vehicle)={
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
@@ -138,6 +139,7 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->Option<String>{
         let _=stop_all();
         return Some(format!("Automatic assists stopped: {e}"));
     }
+    if crate::native::assist_stop_pending(){return None;}
     if let Err(e)=maintain(s,p,mode,vehicle){
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
         if let Some(a)=state.as_mut(){
