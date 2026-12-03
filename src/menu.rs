@@ -159,10 +159,11 @@ const VEHICLE:&[Item]=&[Item::Action(Action::ServiceVehicle),Item::Page(Page::Ve
     Item::Action(Action::ToggleAssist(assist::Mode::VehicleRepair)),Item::Page(Page::VehicleProtection),
     Item::Page(Page::VehicleSpawn),Item::Back];
 const VEHICLE_MAINTENANCE:&[Item]=&[Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
-    Item::Action(Action::RefillFuel),Item::Back];
+    Item::Action(Action::RefillFuel),Item::Action(Action::StopEngine),Item::Action(Action::CloseVehicleDoors),Item::Back];
 const VEHICLE_PROTECTION:&[Item]=&[Item::Action(Action::ToggleVehicleDamageProtection),Item::Action(Action::ToggleTyreProtection),
+    Item::Action(Action::SelectVehicleAhead),Item::Action(Action::ClearVehicleSelection),
     Item::Action(Action::VehicleLock(false,None)),Item::Action(Action::VehicleLock(true,None)),
-    Item::Page(Page::VehicleSeats),Item::Action(Action::StopEngine),Item::Action(Action::CloseVehicleDoors),Item::Page(Page::VehicleStatus),Item::Back];
+    Item::Page(Page::VehicleSeats),Item::Page(Page::VehicleStatus),Item::Back];
 const VEHICLE_STATUS:&[Item]=&[Item::Action(Action::InspectVehicleStatus),Item::VehicleModelInfo,
     Item::VehicleHealthInfo(0),Item::VehicleHealthInfo(1),Item::VehicleHealthInfo(2),Item::VehicleSpeedInfo,
     Item::VehicleLockInfo,Item::VehicleDamageInfo,Item::Back];
@@ -447,6 +448,9 @@ impl Nav {
                 if p==Page::World {self.clock_draft=None;}
             },
             Item::Back=>self.back(),
+            Item::Action(a @ (Action::SelectVehicleAhead|Action::ClearVehicleSelection))=>{
+                if let Some(p)=self.player{self.lock_shown=None;native::submit_for_player(a,p);}
+            },
             Item::Action(Action::VehicleLock(lock,_))=>{
                 // Only act on the target actually painted, not a new nearest
                 // car which may have appeared since the user's last frame.
@@ -1367,6 +1371,10 @@ mod config_menu_tests{
         }
         assert_eq!(Page::Home.parent(),None);
         assert_eq!(return_selection(VEHICLE_PROTECTION,Page::VehicleStatus),7);
+        assert_eq!(return_selection(VEHICLE_PROTECTION,Page::VehicleSeats),6);
+        assert_eq!(VEHICLE_PROTECTION.len(),MAX_ROWS);
+        assert!(VEHICLE_MAINTENANCE.iter().any(|i|matches!(i,Item::Action(Action::StopEngine))));
+        assert!(VEHICLE_MAINTENANCE.iter().any(|i|matches!(i,Item::Action(Action::CloseVehicleDoors))));
         assert_eq!(return_selection(VEHICLE,Page::VehicleProtection),5);
         assert_eq!(return_selection(VEHICLE,Page::VehicleSpawn),6);
         assert_eq!(return_selection(HOME,Page::Vehicle),2);

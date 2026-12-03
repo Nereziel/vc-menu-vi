@@ -41,6 +41,16 @@ const CLOSEST_FLAGS:[u64;3]=[70,127,0];
 // flags 70. This is only a query radius; every action keeps the INI limit.
 const CLOSEST_SEARCH_RADIUS_M:u8=50;
 const NEARBY_VEHICLE_REQUIRED:&[u64]=&[ANY_VEHICLE,ON_FOOT,IS_ENTITY_VEHICLE,ENTITY_COORDS,CLOSEST_VEHICLE,crate::native::EXISTS];
+// Explicit physical selection, not another nearest-vehicle filter or pool walk.
+// Scarlett NativeDB confirms 8/1 cells for the synchronous ray and 6/1
+// for its result. The trace/option flags are conservative cross-title values.
+const VEHICLE_RAY_START:u64=0x5CE1AA79C886F927;
+const VEHICLE_RAY_RESULT:u64=0xAEF704E212175383;
+const VEHICLE_RAY_FLAGS:u64=3;
+const VEHICLE_RAY_OPTIONS:u64=7;
+const VEHICLE_RAY_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,ANY_VEHICLE,ON_FOOT,
+    IS_ENTITY_VEHICLE,ENTITY_COORDS,crate::native::EXISTS,teleport::FORWARD,
+    VEHICLE_RAY_START,VEHICLE_RAY_RESULT];
 const SEAT_COUNT:u64=0x00C5E83C65A878C9;
 const MAX_PASSENGERS:u64=0xEA19D1F9563AA0E3;
 const MODEL_VEHICLE:u64=0xD21824F5CAB09D98;
@@ -125,7 +135,7 @@ pub(crate) enum Action {
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
-    VehicleLock(bool,Option<VehicleTarget>),ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
+    VehicleLock(bool,Option<VehicleTarget>),SelectVehicleAhead,ClearVehicleSelection,ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,CaptureFitnessProgress,CompareFitnessProgress,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,WaypointAt(teleport::WaypointKey),InspectWaypoint,ClearWaypoint(teleport::WaypointKey),ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
@@ -144,6 +154,7 @@ impl Action {
             Self::TestInfiniteClip(_)=>cfg.infinite_clip,
             Self::AcquireWeapon(_)=>cfg.weapon_acquisition,
             Self::EnterSeat(..)=>cfg.nearby_vehicle_entry,
+            Self::SelectVehicleAhead|Self::ClearVehicleSelection=>cfg.nearby_vehicle_lock,
             Self::SpawnVehicle(..)|Self::CancelSpawn|Self::RecheckSpawn=>cfg.vehicle_spawn,
             _=>true,
         }
@@ -184,6 +195,8 @@ impl Action {
             Self::ClearWanted=>"Clear wanted level",
             Self::RefillAmmo=>"Refill current ammo type",
             Self::MaxOwnedAmmo=>"Max all owned ammo types",
+            Self::SelectVehicleAhead=>"Select vehicle in front (test)",
+            Self::ClearVehicleSelection=>"Return to automatic vehicle lookup",
             Self::VehicleLock(false,_)=>"Unlock vehicle",
             Self::VehicleLock(true,_)=>"Lock vehicle",
             Self::ToggleTyreProtection=>"Toggle tyre protection",
@@ -270,6 +283,8 @@ impl Action {
             Self::RepairVehicle=>REPAIR_REQUIRED,
             Self::MaxOwnedAmmo=>equipment::REQUIRED,
             Self::VehicleLock(..)=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,LOCK_GET,LOCK_SET],
+            Self::SelectVehicleAhead=>VEHICLE_RAY_REQUIRED,
+            Self::ClearVehicleSelection=>&[],
             Self::ToggleTyreProtection=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,TYRES_BURST_GET,TYRES_BURST_SET],
             Self::InspectSeats=>SEAT_READ,
             Self::MoveSeat(..)|Self::EnterSeat(..)=>SEAT_WRITE,
@@ -359,7 +374,7 @@ fn check_vehicle(s:&Session<'_>,p:Player,v:Guid)->Result<(),&'static str>{
 // The new lookup is optional: missing nearby handlers must not disable
 // ordinary lock/unlock when the protagonist is inside a vehicle.
 pub(crate) fn nearby_lock_available()->bool{
-    config::get().nearby_vehicle_lock&&crate::native::has_all(NEARBY_VEHICLE_REQUIRED)
+    config::get().nearby_vehicle_lock&&(crate::native::has_all(NEARBY_VEHICLE_REQUIRED)||crate::native::has_all(VEHICLE_RAY_REQUIRED))
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct VehicleTarget{vehicle:Guid,nearby:bool}
@@ -414,6 +429,11 @@ fn check_nearby_target(s:&Session<'_>,p:Player,v:Guid,radius:u8)->Result<(),&'st
 fn lock_target(s:&Session<'_>,p:Player,cfg:config::Settings)->Result<VehicleTarget,&'static str>{
     if let Some(target)=occupied_target(s,p)?{return Ok(target);}
     if !cfg.nearby_vehicle_lock{return Err("Enter a current vehicle; nearby lookup disabled in INI.");}
+    if let Some(selected)=manual_vehicle_result(p,std::time::Instant::now()){
+        let v=selected?;
+        check_nearby_target(s,p,v,cfg.nearby_vehicle_radius_m)?;
+        return Ok(VehicleTarget{vehicle:v,nearby:true});
+    }
     find_nearby_vehicle(s,p,cfg.nearby_vehicle_radius_m)
 }
 fn find_nearby_vehicle(s:&Session<'_>,p:Player,radius:u8)->Result<VehicleTarget,&'static str>{
@@ -448,6 +468,100 @@ fn seat_target(s:&Session<'_>,p:Player)->Result<VehicleTarget,&'static str>{
     let cfg=config::get();
     if !cfg.nearby_vehicle_entry{return Err("Enter a current vehicle; nearby entry disabled in INI.");}
     find_nearby_vehicle(s,p,cfg.nearby_vehicle_radius_m)
+}
+// A single short synchronous ray, ONLY on explicit selection. No physics
+// probes in automatic previews, no raw pool traversal or internal converter.
+fn vehicle_ray_segment(origin:teleport::Vec3,forward:teleport::Vec3,radius:u8)
+    ->Result<(teleport::Vec3,teleport::Vec3),&'static str>{
+    if !origin.valid()||!forward.valid()||!(2..=12).contains(&radius){
+        return Err("Invalid vehicle ray origin or range.");
+    }
+    let norm=forward.distance(teleport::Vec3::new(0.0,0.0,0.0));
+    let horizontal=forward.x.hypot(forward.y);
+    if !(0.9..=1.1).contains(&norm)||horizontal<0.5{return Err("Invalid player forward direction.");}
+    let start=teleport::Vec3::new(origin.x,origin.y,origin.z+0.3);
+    let distance=f32::from(radius)/horizontal;
+    let end=teleport::Vec3::new(start.x+forward.x*distance,start.y+forward.y*distance,start.z);
+    if !start.valid()||!end.valid(){return Err("Vehicle ray outside coordinate range.");}
+    Ok((start,end))
+}
+fn vehicle_ray_args(start:teleport::Vec3,end:teleport::Vec3,ignore:Guid)->[u64;8]{
+    let [a,b]=start.slots();let [c,d]=end.slots();let [lo,hi]=ignore.0;
+    [a,b,c,d,VEHICLE_RAY_FLAGS,lo,hi,VEHICLE_RAY_OPTIONS]
+}
+#[repr(C,align(16))]
+struct VehicleRayOutput{
+    hit:u64,_pad:u64,end:teleport::Vec3,normal:teleport::Vec3,entity:[u64;2],
+}
+fn ray_vehicle(s:&Session<'_>,p:Player,radius:u8)->Result<Guid,&'static str>{
+    s.preflight(VEHICLE_RAY_REQUIRED)?;
+    check_on_foot(s,p)?;
+    let origin=teleport::coords_with_alive(s,p.ped,false)?;
+    let forward=teleport::Vec3::decode(s.call(teleport::FORWARD,&p.ped.0,2)?)?;
+    let (start,end)=vehicle_ray_segment(origin,forward,radius)?;
+    s.check_player(p)?;
+    let handle=s.scalar(VEHICLE_RAY_START,&vehicle_ray_args(start,end,p.ped))?;
+    if handle==0{return Err("No vehicle ray handle; use automatic lookup.");}
+    let mut out=VehicleRayOutput{hit:0,_pad:0,
+        end:teleport::Vec3::new(f32::NAN,f32::NAN,f32::NAN),
+        normal:teleport::Vec3::new(f32::NAN,f32::NAN,f32::NAN),entity:[0,0]};
+    // Confirmed output signature: handle, BOOL*, Vector3*, Vector3*,
+    // Entity* (two-cell script GUID), BOOL. Stack storage is aligned and
+    // remains alive for the synchronous native call only.
+    let result=s.scalar(VEHICLE_RAY_RESULT,&[u64::from(handle),
+        &mut out.hit as *mut u64 as u64,&mut out.end as *mut teleport::Vec3 as u64,
+        &mut out.normal as *mut teleport::Vec3 as u64,out.entity.as_mut_ptr() as u64,0])?;
+    if result!=2{return Err("Vehicle ray not complete; select again.");}
+    if out.hit!=1||!out.end.valid()||start.distance(out.end)>f32::from(radius)+0.5{
+        return Err("No ray hit in front; face the side of the car.");
+    }
+    let v=raw_candidate(out.entity).ok_or("Ray hit scenery, not a vehicle.")?;
+    check_nearby_target(s,p,v,radius)?;
+    Ok(v)
+}
+const MANUAL_VEHICLE_TTL:std::time::Duration=std::time::Duration::from_secs(30);
+#[derive(Clone,Copy)]
+struct ManualVehicleSelection{
+    player:Player,at:std::time::Instant,result:Result<Guid,&'static str>,
+}
+impl ManualVehicleSelection{
+    fn checked(self,player:Player,now:std::time::Instant)->Result<Guid,&'static str>{
+        if self.player!=player{return Err("Selected vehicle belongs to an earlier player; select again.");}
+        if now.saturating_duration_since(self.at)>=MANUAL_VEHICLE_TTL{return Err("Vehicle selection expired; select again.");}
+        self.result
+    }
+}
+fn manual_vehicle_result(p:Player,now:std::time::Instant)->Option<Result<Guid,&'static str>>{
+    let view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    if view.current_scope(now)!=Some(ProtectionScope::Vehicle){return None;}
+    view.manual.map(|m|m.checked(p,now))
+}
+fn select_vehicle_ahead(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    let now=std::time::Instant::now();
+    let generation={
+        let mut view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+        if view.current_scope(now)!=Some(ProtectionScope::Vehicle){return Err("Open Vehicle access / protection first.");}
+        // A failed manual pick must not silently fall back to another car.
+        view.manual=Some(ManualVehicleSelection{player:p,at:now,result:Err("Vehicle selection pending.")});
+        view.sample=None;view.last_probe=None;view.generation=view.generation.wrapping_add(1);
+        view.generation
+    };
+    let result=ray_vehicle(s,p,config::get().nearby_vehicle_radius_m);
+    let now=std::time::Instant::now();
+    let mut view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    if view.generation!=generation||view.current_scope(now)!=Some(ProtectionScope::Vehicle){
+        return Err("Vehicle selection cancelled: menu changed.");
+    }
+    view.manual=Some(ManualVehicleSelection{player:p,at:now,result});
+    view.sample=None;view.last_probe=None;
+    drop(view);
+    crate::experiments::note(format!("Explicit vehicle ray selection: {} {:?}",p.name(),result));
+    result.map(|_|"Vehicle selected; check preview, then Lock/Unlock.")
+}
+fn clear_vehicle_selection()->Result<&'static str,&'static str>{
+    let mut view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    view.manual=None;view.sample=None;view.last_probe=None;view.generation=view.generation.wrapping_add(1);
+    Ok("Automatic vehicle lookup restored.")
 }
 fn set_vehicle_lock(s:&Session<'_>,p:Player,lock:bool,expected:Option<VehicleTarget>)->Result<&'static str,&'static str>{
     let cfg=config::get();
@@ -510,12 +624,12 @@ pub(crate) struct ProtectionSample{
     player:Player,scope:ProtectionScope,at:std::time::Instant,
     pub damage_protected:Option<bool>,pub tyres_protected:Option<bool>,pub lock:Option<u32>,
     pub target:Option<VehicleTarget>,pub target_error:Option<&'static str>,
-    model:Option<u64>,distance:Option<f32>,
+    model:Option<u64>,distance:Option<f32>,manual:bool,
 }
 impl ProtectionSample{
     pub(crate) fn target_label(self)->String{
         let Some(target)=self.target else{return self.target_error.unwrap_or("Waiting for vehicle").into();};
-        let prefix=if target.nearby{"Nearby"}else{"Current"};
+        let prefix=if self.manual{"Selected"}else if target.nearby{"Nearby"}else{"Current"};
         let name=self.model.map_or("vehicle".into(),|model|
             crate::vehicle_catalog::name_for_model(model).map_or_else(||format!("{model:016X}"),str::to_owned));
         if let Some(distance)=self.distance{format!("{prefix}: {name} ({distance:.1} m)")}
@@ -524,7 +638,7 @@ impl ProtectionSample{
     pub(crate) fn lock_label(self,lock:bool)->String{
         let verb=if lock{"Lock"}else{"Unlock"};
         match self.target{
-            Some(target)=>format!("{verb} {} vehicle [{}]",if target.nearby{"nearby"}else{"current"},sampled_lock_label(self.lock)),
+            Some(target)=>format!("{verb} {} vehicle [{}]",if self.manual{"selected"}else if target.nearby{"nearby"}else{"current"},sampled_lock_label(self.lock)),
             None=>format!("{verb}: no confirmed vehicle"),
         }
     }
@@ -534,10 +648,11 @@ struct ProtectionView{
     interest:Option<(ProtectionScope,std::time::Instant)>,
     last_probe:Option<std::time::Instant>,
     sample:Option<ProtectionSample>,
+    manual:Option<ManualVehicleSelection>,
     generation:u64,
 }
 static PROTECTION_VIEW:std::sync::Mutex<ProtectionView>=std::sync::Mutex::new(ProtectionView{
-    interest:None,last_probe:None,sample:None,generation:0,
+    interest:None,last_probe:None,sample:None,manual:None,generation:0,
 });
 const PROTECTION_LEASE:std::time::Duration=std::time::Duration::from_secs(1);
 const PROTECTION_INTERVAL:std::time::Duration=std::time::Duration::from_millis(500);
@@ -547,6 +662,7 @@ impl ProtectionView{
         if previous!=scope||scope.is_none()&&self.interest.is_some(){
             self.generation=self.generation.wrapping_add(1);
             self.sample=None;
+            self.manual=None;
             self.last_probe=None;
         }
         self.interest=scope.map(|scope|(scope,now));
@@ -582,7 +698,7 @@ fn read_protection(s:&Session<'_>,p:Player,scope:ProtectionScope)->Result<Protec
     s.check_player(p)?;
     if !(1..=1_000_000).contains(&s.scalar(HEALTH_GET,&p.ped.0)?){return Err("Player unavailable.");}
     let mut sample=ProtectionSample{player:p,scope,at:std::time::Instant::now(),
-        damage_protected:None,tyres_protected:None,lock:None,target:None,target_error:None,model:None,distance:None};
+        damage_protected:None,tyres_protected:None,lock:None,target:None,target_error:None,model:None,distance:None,manual:false};
     if scope==ProtectionScope::Player{
         sample.damage_protected=s.preflight(&[CAN_DAMAGE]).and_then(|_|s.flag(CAN_DAMAGE,&p.ped.0)).ok().map(|v|!v);
         s.check_player(p)?;
@@ -608,6 +724,7 @@ fn read_protection(s:&Session<'_>,p:Player,scope:ProtectionScope)->Result<Protec
         check_vehicle(s,p,v)?;
     }
     sample.target=Some(target);
+    sample.manual=target.nearby&&manual_vehicle_result(p,std::time::Instant::now())==Some(Ok(target.vehicle));
     sample.at=std::time::Instant::now();
     Ok(sample)
 }
@@ -1362,6 +1479,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             Ok("Engine, body and tank health verified at full.")
         },
         Action::VehicleLock(lock,expected)=>set_vehicle_lock(s,p,lock,expected),
+        Action::SelectVehicleAhead=>select_vehicle_ahead(s,p),
+        Action::ClearVehicleSelection=>clear_vehicle_selection(),
         Action::TestAllBuffs(enable)=>set_all_buffs(s,p,enable),
         Action::InspectSeats=>inspect_seats(s,p),
         Action::MoveSeat(binding,slot)=>move_seat(s,p,binding,slot,false),
@@ -1517,6 +1636,46 @@ mod tests{
         assert!(!Action::VehicleLock(false,None).required().contains(&CLOSEST_VEHICLE));
         assert!(NEARBY_VEHICLE_REQUIRED.contains(&CLOSEST_VEHICLE));
     }
+    #[test] fn vehicle_ray_is_bounded_and_uses_documented_cell_layout(){
+        let origin=teleport::Vec3::new(10.0,20.0,3.0);
+        let forward=teleport::Vec3::new(0.0,1.0,0.0);
+        let (start,end)=vehicle_ray_segment(origin,forward,6).unwrap();
+        assert_eq!((start.x,start.y,start.z),(10.0,20.0,3.3));
+        assert_eq!((end.x,end.y,end.z),(10.0,26.0,3.3));
+        assert!(vehicle_ray_segment(origin,forward,13).is_err());
+        assert!(vehicle_ray_segment(origin,teleport::Vec3::new(0.0,0.0,1.0),6).is_err());
+        assert!(vehicle_ray_segment(origin,teleport::Vec3::new(2.0,0.0,0.0),6).is_err());
+        let [a,b]=start.slots();let [c,d]=end.slots();
+        assert_eq!(vehicle_ray_args(start,end,Guid([12,34])),[a,b,c,d,3,12,34,7]);
+        assert_eq!(std::mem::align_of::<VehicleRayOutput>(),16);
+        assert_eq!(std::mem::offset_of!(VehicleRayOutput,end),16);
+        assert_eq!(std::mem::offset_of!(VehicleRayOutput,normal),32);
+        assert_eq!(std::mem::offset_of!(VehicleRayOutput,entity),48);
+        assert_eq!(std::mem::size_of::<VehicleRayOutput>(),64);
+        assert!(VEHICLE_RAY_REQUIRED.contains(&VEHICLE_RAY_START));
+        assert!(VEHICLE_RAY_REQUIRED.contains(&VEHICLE_RAY_RESULT));
+        assert!(!Action::VehicleLock(false,None).required().contains(&VEHICLE_RAY_START));
+    }
+    #[test] fn explicit_vehicle_pick_never_silently_substitutes_a_car(){
+        let now=std::time::Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:0x2FE5AF54};
+        let pick=ManualVehicleSelection{player:p,at:now,result:Ok(Guid([3,4]))};
+        assert_eq!(pick.checked(p,now),Ok(Guid([3,4])));
+        assert!(pick.checked(p,now+MANUAL_VEHICLE_TTL).is_err());
+        assert!(pick.checked(Player{ped:Guid([5,6]),..p},now).is_err());
+        let failed=ManualVehicleSelection{result:Err("no hit"),..pick};
+        assert_eq!(failed.checked(p,now),Err("no hit"));
+        let mut view=ProtectionView::default();
+        view.interest(Some(ProtectionScope::Vehicle),now);
+        view.manual=Some(pick);
+        view.interest(Some(ProtectionScope::Vehicle),now);
+        assert!(view.manual.is_some());
+        view.interest(None,now);
+        assert!(view.manual.is_none());
+        let off=config::Settings{nearby_vehicle_lock:false,..config::Settings::default()};
+        assert!(!Action::SelectVehicleAhead.allowed(off));
+        assert!(!Action::ClearVehicleSelection.allowed(off));
+    }
     #[test] fn all_buffs_require_all_three_distinct_candidates(){
         let cfg=config::Settings{buffs:true,..config::Settings::experiments_off()};
         assert!(Action::TestAllBuffs(true).allowed(cfg));
@@ -1596,7 +1755,7 @@ mod tests{
         view.interest(Some(ProtectionScope::Vehicle),now);
         view.sample=Some(ProtectionSample{player,scope:ProtectionScope::Vehicle,at:now,
             damage_protected:Some(true),tyres_protected:None,lock:Some(2),
-            target:Some(VehicleTarget{vehicle:Guid([5,6]),nearby:false}),target_error:None,model:None,distance:None});
+            target:Some(VehicleTarget{vehicle:Guid([5,6]),nearby:false}),target_error:None,model:None,distance:None,manual:false});
         assert_eq!(view.sampled(Some(player),ProtectionScope::Vehicle,now).unwrap().damage_protected,Some(true));
         assert!(view.sampled(Some(other),ProtectionScope::Vehicle,now).is_none());
         assert!(view.sampled(Some(player),ProtectionScope::Player,now).is_none());

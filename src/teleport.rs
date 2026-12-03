@@ -8,7 +8,7 @@ const IN_VEHICLE:u64=0xD86446245C11B5F8;
 const ANY_VEHICLE:u64=0xE2DA35F466854298;
 const COORDS:u64=0x6C660BB25792A0F9;
 const HEADING:u64=0x91D0AAF83DCF226A;
-const FORWARD:u64=0xA44F6468DBED263F;
+pub(crate) const FORWARD:u64=0xA44F6468DBED263F;
 const ACTIVE_WAYPOINT:u64=0x3954A11BDFD4E440;
 const WAYPOINT:u64=0x3C0878C4D64CF2F8;
 const WAYPOINT_OFF:u64=0xFDF2CBC60573BE17;
@@ -55,7 +55,7 @@ impl Vec3 {
     pub(crate) fn slots(self)->[u64;2] {
         [u64::from(self.x.to_bits()) | (u64::from(self.y.to_bits())<<32),u64::from(self.z.to_bits())]
     }
-    fn decode(r:[u64;4])->Result<Self,&'static str>{
+    pub(crate) fn decode(r:[u64;4])->Result<Self,&'static str>{
         let v=Self::new(f32::from_bits(r[0] as u32),f32::from_bits((r[0]>>32) as u32),f32::from_bits(r[1] as u32));
         if v.valid() { Ok(v) } else { Err("Invalid native vector.") }
     }
