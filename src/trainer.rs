@@ -68,6 +68,11 @@ const BODY_HEALTH_SET:u64=0x0D73985FAA33551B;
 const TANK_HEALTH_SET:u64=0x1C4136B3954D6E71;
 const LOCK_GET:u64=0xB0DB962C379802EB;
 const LOCK_SET:u64=0xF8A2AA2669087595;
+// RAGE.Tools Scarlett and ScriptHook VI agree on both alarm natives.
+// Disarm one selected vehicle; no periodic enforcement or siren mutation.
+const ALARM_GET:u64=0xBADBA0A62170658B;
+const ALARM_SET:u64=0xAF1B44ADE11A2AB3;
+const ALARM_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,crate::native::EXISTS,ALARM_GET,ALARM_SET];
 const TYRES_BURST_GET:u64=0x04A118052839F2CC;
 const TYRES_BURST_SET:u64=0xCAEF901A142F5B16;
 const REPAIR_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_REPAIR,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,ENGINE_HEALTH_SET,BODY_HEALTH_SET,TANK_HEALTH_SET];
@@ -135,7 +140,7 @@ pub(crate) enum Action {
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
-    VehicleLock(bool,Option<VehicleTarget>),SelectVehicleAhead,ClearVehicleSelection,ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
+    VehicleLock(bool,Option<VehicleTarget>),SuppressVehicleAlarm(Option<VehicleTarget>),SelectVehicleAhead,ClearVehicleSelection,ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,CaptureFitnessProgress,CompareFitnessProgress,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,WaypointAt(teleport::WaypointKey),InspectWaypoint,ClearWaypoint(teleport::WaypointKey),ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
@@ -199,6 +204,7 @@ impl Action {
             Self::ClearVehicleSelection=>"Return to automatic vehicle lookup",
             Self::VehicleLock(false,_)=>"Unlock vehicle",
             Self::VehicleLock(true,_)=>"Lock vehicle",
+            Self::SuppressVehicleAlarm(_)=>"Disable vehicle alarm",
             Self::ToggleTyreProtection=>"Toggle tyre protection",
             Self::InspectSeats=>"Refresh vehicle seats",
             Self::MoveSeat(..)=>"Move to selected free seat",
@@ -283,6 +289,7 @@ impl Action {
             Self::RepairVehicle=>REPAIR_REQUIRED,
             Self::MaxOwnedAmmo=>equipment::REQUIRED,
             Self::VehicleLock(..)=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,LOCK_GET,LOCK_SET],
+            Self::SuppressVehicleAlarm(_)=>ALARM_REQUIRED,
             Self::SelectVehicleAhead=>VEHICLE_RAY_REQUIRED,
             Self::ClearVehicleSelection=>&[],
             Self::ToggleTyreProtection=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,TYRES_BURST_GET,TYRES_BURST_SET],
@@ -591,6 +598,34 @@ fn set_vehicle_lock(s:&Session<'_>,p:Player,lock:bool,expected:Option<VehicleTar
         (true,true)=>"Nearby vehicle locked (state 2).",
         (true,false)=>"Nearby vehicle unlocked (state 1).",
     })
+}
+fn alarm_disarm_args(v:Guid)->[u64;3]{
+    let [a,b]=v.0;
+    [a,b,0]
+}
+fn suppress_vehicle_alarm(s:&Session<'_>,p:Player,expected:Option<VehicleTarget>)->Result<&'static str,&'static str>{
+    s.preflight(ALARM_REQUIRED)?;
+    let cfg=config::get();
+    let expected=expected.ok_or("Wait for a vehicle preview before disabling its alarm.")?;
+    let target=lock_target(s,p,cfg)?;
+    if target!=expected{return Err("Displayed vehicle changed; confirm the new target again.");}
+    let v=target.vehicle;
+    let before=s.flag(ALARM_GET,&v.0)?;
+    if lock_target(s,p,cfg)?!=target{return Err("Alarm target changed; select again.");}
+    // Disarm even if the alarm is not currently sounding. The getter only
+    // reports activation, not whether an inactive alarm is armed.
+    s.call(ALARM_SET,&alarm_disarm_args(v),0)?;
+    if target.nearby{
+        check_nearby_target(s,p,v,cfg.nearby_vehicle_radius_m)
+            .map_err(|_|"Alarm disable requested; nearby target no longer valid.")?;
+    }else{
+        check_vehicle(s,p,v).map_err(|_|"Alarm disable requested; current vehicle changed.")?;
+    }
+    let after=s.flag(ALARM_GET,&v.0).map_err(|_|"Alarm disable requested; readback unavailable.")?;
+    crate::experiments::note(format!("Vehicle alarm disable: {} nearby={} before_active={} after_active={}",p.name(),target.nearby,before,after));
+    if after{return Err("Alarm still active; disable not confirmed.");}
+    Ok(if before{"Vehicle alarm no longer active."}
+        else{"Alarm disable requested; alarm inactive."})
 }
 fn set_all_buffs(s:&Session<'_>,p:Player,enable:bool)->Result<&'static str,&'static str>{
     s.preflight(BUFF_REQUIRED)?;
@@ -1368,13 +1403,13 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
     s.check_player(p)?;
     let [lo,hi]=p.ped.0;
     if matches!(action,Action::TogglePlayerDamageProtection|Action::ToggleVehicleDamageProtection|
-        Action::ToggleTyreProtection|Action::VehicleLock(..)){
+        Action::ToggleTyreProtection|Action::VehicleLock(..)|Action::SuppressVehicleAlarm(_)){
         invalidate_protection();
     }
     // Never present a stale status sample after a manual vehicle mutation.
     if matches!(action,Action::ServiceVehicle|Action::RepairVehicle|Action::CleanVehicle|
         Action::StartEngine|Action::StopEngine|Action::CloseVehicleDoors|Action::RefillFuel|
-        Action::VehicleLock(..)|Action::ToggleTyreProtection|Action::ToggleVehicleDamageProtection|
+        Action::VehicleLock(..)|Action::SuppressVehicleAlarm(_)|Action::ToggleTyreProtection|Action::ToggleVehicleDamageProtection|
         Action::UprightVehicle|Action::MoveSeat(..)|Action::EnterSeat(..)){
         invalidate_vehicle_status();
     }
@@ -1479,6 +1514,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             Ok("Engine, body and tank health verified at full.")
         },
         Action::VehicleLock(lock,expected)=>set_vehicle_lock(s,p,lock,expected),
+        Action::SuppressVehicleAlarm(expected)=>suppress_vehicle_alarm(s,p,expected),
         Action::SelectVehicleAhead=>select_vehicle_ahead(s,p),
         Action::ClearVehicleSelection=>clear_vehicle_selection(),
         Action::TestAllBuffs(enable)=>set_all_buffs(s,p,enable),
@@ -1635,6 +1671,17 @@ mod tests{
         assert!(!nearby_position_ok(p,teleport::Vec3::new(f32::NAN,0.0,0.0),6));
         assert!(!Action::VehicleLock(false,None).required().contains(&CLOSEST_VEHICLE));
         assert!(NEARBY_VEHICLE_REQUIRED.contains(&CLOSEST_VEHICLE));
+    }
+    #[test] fn alarm_disarm_is_one_shot_with_pinned_guid_and_readback(){
+        assert_eq!(alarm_disarm_args(Guid([12,34])),[12,34,0]);
+        let action=Action::SuppressVehicleAlarm(None);
+        assert!(action.allowed(config::Settings::experiments_off()));
+        assert_eq!(action.required(),ALARM_REQUIRED);
+        assert!(action.required().contains(&ALARM_GET));
+        assert!(action.required().contains(&ALARM_SET));
+        assert!(!action.required().contains(&VEHICLE_RAY_START));
+        assert!(!action.required().contains(&CLOSEST_VEHICLE));
+        assert!(!Action::VehicleLock(false,None).required().contains(&ALARM_SET));
     }
     #[test] fn vehicle_ray_is_bounded_and_uses_documented_cell_layout(){
         let origin=teleport::Vec3::new(10.0,20.0,3.0);
