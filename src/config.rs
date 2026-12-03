@@ -41,6 +41,9 @@ pub(crate) struct Settings {
     pub repeat_navigation:bool,
     pub repeat_delay_ms:u16,
     pub repeat_interval_ms:u16,
+    pub double_confirm_weapon:bool,
+    pub double_confirm_spawn:bool,
+    pub confirmation_timeout_ms:u16,
     pub keys:[u16;7],
     pub fitness_saved:bool,
     pub focus:bool,
@@ -57,13 +60,16 @@ pub(crate) struct Settings {
 impl Default for Settings {
     fn default()->Self{
         Self{enabled:true,capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
-            repeat_interval_ms:75,keys:DEFAULT_KEYS,fitness_saved:true,
+            repeat_interval_ms:75,double_confirm_weapon:true,double_confirm_spawn:true,confirmation_timeout_ms:5000,keys:DEFAULT_KEYS,fitness_saved:true,
             focus:true,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
             vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,nearby_vehicle_radius_m:6,buffs:true,diagnostics:true}
     }
 }
 impl Settings {
     pub(crate) fn experiments_off()->Self{Self{fitness_saved:false,focus:false,infinite_clip:false,buffs:false,diagnostics:false,..Self::default()}}
+    pub(crate) fn confirmation_timeout(self)->std::time::Duration{
+        std::time::Duration::from_millis(u64::from(self.confirmation_timeout_ms))
+    }
     pub(crate) fn any(self)->bool{
         self.fitness_saved||self.focus||
         self.infinite_clip||self.buffs||self.diagnostics
@@ -108,6 +114,7 @@ fn parse(data:&str)->Result<Settings,String>{
             (4,name)=>13+KEY_FIELDS.iter().position(|&k|k==name).ok_or_else(||err("unknown key binding"))?,
             (8,"nearby_vehicle_lock")=>20,(8,"nearby_vehicle_radius_m")=>21,(1,"buffs")=>22,
             (8,"nearby_vehicle_entry")=>23,
+            (2,"double_confirm_weapon")=>24,(2,"double_confirm_spawn")=>25,(2,"confirmation_timeout_ms")=>26,
             _=>return Err(err("unknown setting")),
         };
         let bit=1u32<<slot;
@@ -137,6 +144,10 @@ fn parse(data:&str)->Result<Settings,String>{
                 .ok_or_else(||err("nearby_vehicle_radius_m must be 2..12"))?,
             22=>settings.buffs=boolean()?,
             23=>settings.nearby_vehicle_entry=boolean()?,
+            24=>settings.double_confirm_weapon=boolean()?,
+            25=>settings.double_confirm_spawn=boolean()?,
+            26=>settings.confirmation_timeout_ms=value.parse::<u16>().ok().filter(|v|(1000..=15000).contains(v))
+                .ok_or_else(||err("confirmation_timeout_ms must be 1000..15000"))?,
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -231,6 +242,25 @@ mod tests{
         assert!(!disabled.enabled&&!disabled.capture_keys&&disabled.vehicle_spawn);
         let reversed=parse("[menu]\nenabled=true\n[experiments]\nfocus=true\n").unwrap();
         assert!(reversed.enabled&&reversed.capture_keys&&reversed.focus);
+    }
+    #[test] fn independent_confirmation_settings_and_bounds(){
+        let defaults=Settings::default();
+        assert!(defaults.double_confirm_weapon&&defaults.double_confirm_spawn);
+        assert_eq!(defaults.confirmation_timeout_ms,5000);
+        let s=parse("[menu]\ndouble_confirm_weapon=false\nconfirmation_timeout_ms=3000").unwrap();
+        assert!(!s.double_confirm_weapon&&s.double_confirm_spawn);
+        assert_eq!(s.confirmation_timeout(),std::time::Duration::from_secs(3));
+        let s=parse("[menu]\ndouble_confirm_spawn=false").unwrap();
+        assert!(s.double_confirm_weapon&&!s.double_confirm_spawn);
+        for data in [
+            "[menu]\nconfirmation_timeout_ms=999",
+            "[menu]\nconfirmation_timeout_ms=15001",
+            "[menu]\ndouble_confirm_weapon=0",
+            "[menu]\ndouble_confirm_spawn=true\ndouble_confirm_spawn=false",
+            "[features]\ndouble_confirm_spawn=false",
+        ]{assert!(parse(data).is_err(),"{data}");}
+        assert!(fail("invalid").settings.double_confirm_weapon);
+        assert!(fail("invalid").settings.double_confirm_spawn);
     }
     #[test] fn configurable_keys_and_repeat_settings(){
         let s=parse("[keys]\ntoggle=f8\nup=Numpad8\ndown=Numpad2\nleft=Numpad4\nright=Numpad6\nconfirm=Numpad5\nback=Numpad0\n[menu]\nrepeat_navigation=false\nrepeat_delay_ms=600\nrepeat_interval_ms=120\n").unwrap();

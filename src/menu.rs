@@ -1,6 +1,6 @@
 //! Compact, categorized, in-process Win32 UI. Insert is the default toggle key.
 use crate::{acquisition,assist,cash,config,equipment,experiments,input,native,spawn,stats,teleport,trainer::{self,Action,Weather},vehicle_catalog};
-use std::sync::{Mutex,OnceLock};
+use std::{cell::Cell,sync::{Mutex,OnceLock}};
 use std::time::{Duration,Instant};
 use windows_sys::Win32::{
     Foundation::{HWND,LPARAM,LRESULT,RECT,WPARAM},
@@ -16,6 +16,9 @@ const WIDTH:i32=420;
 const ROW:i32=29;
 const FIRST:i32=88;
 const HEIGHT:i32=FIRST+ROW*9+90;
+// Accessed only by the UI thread, including its window procedure. A queued
+// mouse click must still belong to the exact visible foreground host.
+thread_local!{static MOUSE_HOST:Cell<usize>=const{Cell::new(0)};}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Page { Home,Player,HealthEditor,Assists,Statistics,CapacityTools,Fitness,Cash,Vehicle,VehicleMaintenance,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,Equipment,AmmoPools,World,Weather,Experiments,FocusTest,WeaponCatalog,VehicleSpawn,ClipTest }
 impl Page {
@@ -147,16 +150,35 @@ fn items(p:Page)->&'static [Item] {
 fn return_selection(rows:&[Item],child:Page)->usize{
     rows.iter().position(|item|matches!(item,Item::Page(p) if *p==child)).unwrap_or(0)
 }
-struct Nav { page:Page,selected:usize,draft:stats::RankEdits,rank_step:usize,fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,acquire_arm:Option<(u8,Instant)>,vehicle_category:u8,vehicle_ordinal:usize,spawn_distance:usize,spawn_arm:Option<(u16,u8,Instant)>,cash_amount:u32,cash_step:usize,clock_draft:Option<[u8;2]>,health_draft:Option<(u32,u32)>,pool_choice:Option<u32>,reserve_draft:Option<(u32,i32,i32)>,seat_slot:u8 }
-static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],rank_step:1,fitness_draft:[None;3],player:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,acquire_arm:None,vehicle_category:0,vehicle_ordinal:0,spawn_distance:1,spawn_arm:None,cash_amount:1000,cash_step:1,clock_draft:None,health_draft:None,pool_choice:None,reserve_draft:None,seat_slot:0});
+// A single pending confirmation binds the exact player and action parameters.
+#[derive(Clone,Copy)]
+struct PendingConfirmation{player:native::Player,action:Action,at:Instant}
+struct Confirmation{pending:Option<PendingConfirmation>}
+impl Confirmation{
+    const fn new()->Self{Self{pending:None}}
+    fn clear(&mut self){self.pending=None;}
+    fn matches(&self,player:Option<native::Player>,action:Action,now:Instant,timeout:Duration)->bool{
+        self.pending.is_some_and(|p|Some(p.player)==player&&p.action==action
+            &&now.saturating_duration_since(p.at)<timeout)
+    }
+    fn expire(&mut self,now:Instant,timeout:Duration){
+        if self.pending.is_some_and(|p|now.saturating_duration_since(p.at)>=timeout){self.clear();}
+    }
+    fn press(&mut self,player:native::Player,action:Action,now:Instant,timeout:Duration,double:bool)->bool{
+        if !double||self.matches(Some(player),action,now,timeout){self.clear();true}
+        else{self.pending=Some(PendingConfirmation{player,action,at:now});false}
+    }
+}
+struct Nav { page:Page,selected:usize,draft:stats::RankEdits,rank_step:usize,fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,confirmation:Confirmation,vehicle_category:u8,vehicle_ordinal:usize,spawn_distance:usize,cash_amount:u32,cash_step:usize,clock_draft:Option<[u8;2]>,health_draft:Option<(u32,u32)>,pool_choice:Option<u32>,reserve_draft:Option<(u32,i32,i32)>,seat_slot:u8 }
+static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],rank_step:1,fitness_draft:[None;3],player:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,confirmation:Confirmation::new(),vehicle_category:0,vehicle_ordinal:0,spawn_distance:1,cash_amount:1000,cash_step:1,clock_draft:None,health_draft:None,pool_choice:None,reserve_draft:None,seat_slot:0});
 impl Nav {
     fn sync(&mut self) {
-        if !page_allowed(self.page,config::get()){self.page=Page::Home;self.selected=0;self.acquire_arm=None;self.spawn_arm=None;}
+        if !page_allowed(self.page,config::get()){self.page=Page::Home;self.selected=0;self.confirmation.clear();}
         self.selected=self.selected.min(items(self.page).len()-1);
         let p=native::player_snapshot();
-        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.acquire_arm=None;self.spawn_arm=None; self.coord_draft=None; self.slot=0; self.clock_draft=None; self.health_draft=None; self.pool_choice=None; self.reserve_draft=None; self.seat_slot=0; }
-        if self.acquire_arm.is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(5)){self.acquire_arm=None;}
-        if self.spawn_arm.is_some_and(|(_,_,at)|at.elapsed()>Duration::from_secs(5)){self.spawn_arm=None;}
+        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.confirmation.clear(); self.coord_draft=None; self.slot=0; self.clock_draft=None; self.health_draft=None; self.pool_choice=None; self.reserve_draft=None; self.seat_slot=0; }
+        self.confirmation.expire(Instant::now(),config::get().confirmation_timeout());
+        if self.confirmation.pending.is_some()&&!self.row(items(self.page)[self.selected]).1{self.confirmation.clear();}
         if self.health_draft.is_some_and(|(_,expected)|trainer::sampled_health(self.player).map(|v|v[1])!=Some(expected)){
             self.health_draft=None;
         }
@@ -210,12 +232,12 @@ impl Nav {
     }
     fn xy(&self)->Option<[i32;2]> {self.coord_draft.or_else(||teleport::sampled_xy(self.player?))}
     fn move_by(&mut self,d:i32) {
-        self.acquire_arm=None;self.spawn_arm=None;
+        self.confirmation.clear();
         let n=items(self.page).len();
         self.selected=if d<0 {(self.selected+n-1)%n} else {(self.selected+1)%n};
     }
     fn adjust(&mut self,d:i32) {
-        self.sync();self.acquire_arm=None;self.spawn_arm=None;
+        self.sync();self.confirmation.clear();
         match items(self.page)[self.selected] {
             Item::Rank(i)=>{
                 if self.row(Item::Rank(i)).1{
@@ -290,12 +312,17 @@ impl Nav {
         let Some(parent)=child.parent() else{return;};
         self.page=parent;
         self.selected=return_selection(items(parent),child);
-        self.draft=[None;4]; self.fitness_draft=[None;3]; self.acquire_arm=None;self.spawn_arm=None; self.coord_draft=None; self.clock_draft=None; self.health_draft=None; self.reserve_draft=None;
+        self.draft=[None;4]; self.fitness_draft=[None;3]; self.confirmation.clear(); self.coord_draft=None; self.clock_draft=None; self.health_draft=None; self.reserve_draft=None;
     }
     fn activate(&mut self) {
+        let before=(self.page,self.selected,self.player);
         self.sync();
-        if !matches!(items(self.page)[self.selected],Item::AcquireWeapon){self.acquire_arm=None;}
-        if !matches!(items(self.page)[self.selected],Item::SpawnVehicle){self.spawn_arm=None;}
+        if (self.page,self.selected,self.player)!=before{
+            self.confirmation.clear();
+            native::status("Menu target changed; confirm again.");
+            return;
+        }
+        if !matches!(items(self.page)[self.selected],Item::AcquireWeapon|Item::SpawnVehicle){self.confirmation.clear();}
         match items(self.page)[self.selected] {
             Item::Page(p)=>{ if !page_allowed(p,config::get()){return;} self.page=p; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
                 if p==Page::VehicleStatus && self.row(Item::Action(Action::InspectVehicleStatus)).1{native::submit(Action::InspectVehicleStatus);}
@@ -383,30 +410,30 @@ impl Nav {
             Item::CashStep|Item::CashAmount|Item::ClockInfo|Item::ClockHour|Item::ClockMinute|Item::WeatherInfo|Item::HealthInfo|Item::HealthTarget=>{},
             Item::SpawnVehicle=>{
                 if self.row(Item::SpawnVehicle).1{
-                    if let Some(i)=self.selected_vehicle(){
-                        let distance=spawn::DISTANCES[self.spawn_distance];
-                        if self.spawn_arm.is_some_and(|(j,d,at)|j==i&&d==distance&&at.elapsed()<=Duration::from_secs(5)){
-                            self.spawn_arm=None;if let Some(p)=self.player{native::submit_for_player(Action::SpawnVehicle(i,distance),p);}
+                    if let Some((p,i))=self.player.zip(self.selected_vehicle()){
+                        let cfg=config::get();
+                        let action=Action::SpawnVehicle(i,spawn::DISTANCES[self.spawn_distance]);
+                        if self.confirmation.press(p,action,Instant::now(),cfg.confirmation_timeout(),cfg.double_confirm_spawn){
+                            native::submit_for_player(action,p);
                         }else{
-                            self.spawn_arm=Some((i,distance,Instant::now()));
-                            native::status("Spawn selected road vehicle? Confirm again within 5s. Risk of crash.");
+                            native::status(format!("Spawn selected road vehicle? Confirm within {:.1}s. Risk of crash.",cfg.confirmation_timeout().as_secs_f32()));
                         }
                     }
-                }else{self.spawn_arm=None;}
+                }else{self.confirmation.clear();}
             },
             Item::SpawnState|Item::VehicleCategory|Item::VehicleChoice|Item::SpawnDistance=>{},
             Item::AcquireWeapon=>{
-                if self.row(Item::AcquireWeapon).1 {
-                    if let Some(i)=self.selected_weapon(){
-                        if self.acquire_arm.is_some_and(|(armed,at)|armed==i && at.elapsed()<=Duration::from_secs(5)){
-                            self.acquire_arm=None;self.spawn_arm=None;
-                            if let Some(p)=self.player{native::submit_for_player(Action::AcquireWeapon(i),p);}
+                if self.row(Item::AcquireWeapon).1{
+                    if let Some((p,i))=self.player.zip(self.selected_weapon()){
+                        let cfg=config::get();
+                        let action=Action::AcquireWeapon(i);
+                        if self.confirmation.press(p,action,Instant::now(),cfg.confirmation_timeout(),cfg.double_confirm_weapon){
+                            native::submit_for_player(action,p);
                         }else{
-                            self.acquire_arm=Some((i,Instant::now()));
-                            native::status(format!("Acquire {}? Confirm again within 5s. Risk of crash/save changes.",equipment::weapon_name(i)));
+                            native::status(format!("Acquire {}? Confirm within {:.1}s. Risk of crash/save changes.",equipment::weapon_name(i),cfg.confirmation_timeout().as_secs_f32()));
                         }
                     }
-                }else{self.acquire_arm=None;self.spawn_arm=None;}
+                }else{self.confirmation.clear();}
             },
             Item::EquipWeapon=>{
                 if self.row(Item::EquipWeapon).1{
@@ -532,11 +559,13 @@ impl Nav {
             Item::SpawnDistance=>(format!("Distance: {} m  < >",spawn::DISTANCES[self.spawn_distance]),true),
             Item::SpawnVehicle=>{
                 let distance=spawn::DISTANCES[self.spawn_distance];
-                let armed=self.selected_vehicle().is_some_and(|i|self.spawn_arm.is_some_and(|(j,d,at)|j==i&&d==distance&&at.elapsed()<=Duration::from_secs(5)));
+                let cfg=config::get();
+                let armed=cfg.double_confirm_spawn&&self.selected_vehicle().is_some_and(|i|self.confirmation.matches(self.player,Action::SpawnVehicle(i,distance),Instant::now(),cfg.confirmation_timeout()));
                 (if armed{"CONFIRM vehicle spawn".into()}else{"Spawn selected vehicle".into()},self.selected_vehicle().is_some_and(|i|self.row(Item::Action(Action::SpawnVehicle(i,distance))).1))
             },
             Item::AcquireWeapon=>{
-                let armed=self.selected_weapon().is_some_and(|i|self.acquire_arm.is_some_and(|(j,at)|j==i&&at.elapsed()<=Duration::from_secs(5)));
+                let cfg=config::get();
+                let armed=cfg.double_confirm_weapon&&self.selected_weapon().is_some_and(|i|self.confirmation.matches(self.player,Action::AcquireWeapon(i),Instant::now(),cfg.confirmation_timeout()));
                 (if self.selected_weapon().is_some_and(|i|acquisition::unresolved(self.player,i)){
                     "Acquire blocked: previous request unconfirmed".into()
                 }else if armed{"CONFIRM acquire selected firearm".into()}else{"Acquire selected firearm".into()},
@@ -623,12 +652,29 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
         WM_MOUSEACTIVATE=>MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND=>1,
         WM_LBUTTONDOWN=>{
-            let y=((l as u32>>16) as u16 as i16) as i32;
+            let host=MOUSE_HOST.with(Cell::get);
+            let current=foreground_game(hwnd).map_or(0,|(window,_)|window as usize);
             let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
-            if y>=FIRST && y<FIRST+ROW*items(n.page).len() as i32 {
-                n.selected=((y-FIRST)/ROW) as usize;
+            if host==0||current!=host||unsafe{IsWindowVisible(hwnd)}==0{
+                n.confirmation.clear();
+                return 0;
+            }
+            let y=((l as u32>>16) as u16 as i16) as i32;
+            let page=n.page;
+            let player=n.player;
+            n.sync();
+            if n.page!=page||n.player!=player{
+                // Do not apply a click drawn for a different page/player.
+                n.confirmation.clear();
+                unsafe{InvalidateRect(hwnd,std::ptr::null(),0);}
+                return 0;
+            }
+            if y>=FIRST && y<FIRST+ROW*items(n.page).len() as i32{
+                let selected=((y-FIRST)/ROW) as usize;
+                if selected!=n.selected{n.confirmation.clear();}
+                n.selected=selected;
                 n.activate();
-                unsafe { InvalidateRect(hwnd,std::ptr::null(),0); }
+                unsafe{InvalidateRect(hwnd,std::ptr::null(),0);}
             }
             0
         },
@@ -731,13 +777,17 @@ pub(crate) fn run(module:usize) {
     loop {
         let mut msg=MSG::default();
         while unsafe { PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE) }!=0 {
-            if msg.message==WM_QUIT { trainer::protection_interest(None);acquisition::browser_interest(None);equipment::ammo_interest(None);if let Some(file)=location_file.as_mut(){file.flush();} return; }
+            if msg.message==WM_QUIT { MOUSE_HOST.with(|v|v.set(0));trainer::protection_interest(None);acquisition::browser_interest(None);equipment::ammo_interest(None);if let Some(file)=location_file.as_mut(){file.flush();} return; }
             unsafe { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
         let foreground=foreground_game(hwnd);
         let host=foreground.map(|(window,_)|window);
         let mut edges=[false;7];
         let same_host=host.is_some()&&host==previous_host;
+        if !same_host{
+            MOUSE_HOST.with(|v|v.set(0));
+            NAV.lock().unwrap_or_else(|e|e.into_inner()).confirmation.clear();
+        }
         let mut poll_modified=false;
         if let Some(capture)=capture.as_ref().filter(|c|c.available()){
             capture.context(host,open);
@@ -765,7 +815,7 @@ pub(crate) fn run(module:usize) {
         if foreground.is_some() {
             if edges[0] {
                 open=!open;
-                {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.acquire_arm=None;n.spawn_arm=None;}
+                {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.confirmation.clear();}
                 if open { native::request_init(); }
             }
             if open {
@@ -776,8 +826,11 @@ pub(crate) fn run(module:usize) {
                     // Opening the menu must not also execute a selected action.
                 } else if !was_active||!same_host {
                     // Ignore an action edge arriving on the focus transition.
-                } else if edges[6] { if n.page==Page::Home {open=false;} else {n.back();} }
-                else if edges[5] { n.activate(); }
+                } else if edges[6] { if n.page==Page::Home {open=false;n.confirmation.clear();} else {n.back();} }
+                else if edges[5] {
+                    if foreground_game(hwnd).map(|(window,_)|window)==host{n.activate();}
+                    else{n.confirmation.clear();}
+                }
                 else if edges[1] { n.move_by(-1); }
                 else if edges[2] { n.move_by(1); }
                 else if edges[3] { n.adjust(-1); }
@@ -798,6 +851,7 @@ pub(crate) fn run(module:usize) {
         trainer::protection_interest(scope);
         acquisition::browser_interest(weapon);
         equipment::ammo_interest(ammo);
+        MOUSE_HOST.with(|v|v.set(if open{host.map_or(0,|window|window as usize)}else{0}));
         if let Some((_,r))=foreground.filter(|_|open) {
             let pos=(r.left+24,r.top+48);
             if !shown || location!=Some(pos) {
@@ -809,7 +863,7 @@ pub(crate) fn run(module:usize) {
                 refresh=std::time::Instant::now();
             }
         } else if shown {
-            {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.acquire_arm=None;n.spawn_arm=None;}
+            {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.confirmation.clear();}
             unsafe { ShowWindow(hwnd,SW_HIDE); } shown=false;
         }
         if let Some(file)=location_file.as_mut(){file.flush();}
@@ -820,6 +874,46 @@ pub(crate) fn run(module:usize) {
 #[cfg(test)]
 mod config_menu_tests{
     use super::*;
+    fn confirmation_player(character:u32)->native::Player{
+        native::Player{ped:native::Guid([u64::from(character),1]),index:0,character}
+    }
+    #[test] fn confirmation_requires_same_action_player_and_unexpired_window(){
+        let now=Instant::now();
+        let timeout=Duration::from_secs(5);
+        let p=confirmation_player(1);
+        let other=confirmation_player(2);
+        let a=Action::SpawnVehicle(0,10);
+        let b=Action::SpawnVehicle(0,15);
+        let w=Action::AcquireWeapon(0);
+        let mut gate=Confirmation::new();
+        assert!(!gate.press(p,a,now,timeout,true));
+        assert!(gate.matches(Some(p),a,now,timeout));
+        assert!(!gate.matches(Some(p),b,now,timeout));
+        assert!(!gate.matches(Some(other),a,now,timeout));
+        assert!(!gate.matches(Some(p),w,now,timeout));
+        assert!(!gate.press(p,b,now+Duration::from_secs(1),timeout,true));
+        assert!(gate.press(p,b,now+Duration::from_secs(2),timeout,true));
+        assert!(gate.pending.is_none());
+        assert!(!gate.press(p,w,now,timeout,true));
+        assert!(!gate.press(other,w,now+Duration::from_secs(1),timeout,true));
+        assert!(!gate.press(other,w,now+Duration::from_secs(6),timeout,true));
+        gate.expire(now+Duration::from_secs(11),timeout);
+        assert!(gate.pending.is_none());
+    }
+    #[test] fn single_confirmation_and_explicit_cancel_never_reuse_old_arm(){
+        let now=Instant::now();
+        let timeout=Duration::from_secs(2);
+        let p=confirmation_player(1);
+        let a=Action::AcquireWeapon(1);
+        let mut gate=Confirmation::new();
+        assert!(!gate.press(p,a,now,timeout,true));
+        gate.clear();
+        assert!(!gate.press(p,a,now,timeout,true));
+        assert!(gate.press(p,a,now,timeout,false));
+        assert!(gate.pending.is_none());
+        assert!(gate.press(p,a,now,timeout,false));
+        assert!(!gate.press(p,a,now,timeout,true));
+    }
     #[test] fn arrow_repeat_is_delayed_bounded_and_requires_new_press(){
         let mut key=KeyRepeat::default();
         let start=Instant::now();
