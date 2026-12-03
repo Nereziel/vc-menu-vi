@@ -1,5 +1,6 @@
 //! Optional Scarlett road vehicle creation, based on gta6master's MIT research.
 //! Exact-build internal worker, bounded model streaming and read-only pool observation.
+//! Also provides a bounded exact-build vehicle-pool fallback for on-foot selection.
 //! No callbacks into this module, automatic seating, deletion, or repeated submission.
 //! No SEH recovery: engine faults can still terminate the host.
 use crate::{config,experiments,native::{self,Guid,InternalCode,Player,Session,read},teleport::{self,Vec3},vehicle_catalog};
@@ -86,6 +87,22 @@ impl Pool{
 }
 struct Workers{create:InternalCode,guid:InternalCode,pool_pointer:usize}
 static WORKERS:OnceLock<Result<Workers,&'static str>>=OnceLock::new();
+#[derive(Clone,Copy)]
+struct NearbyWorkers{guid:InternalCode,pool_pointer:usize}
+static NEARBY_WORKERS:OnceLock<Result<NearbyWorkers,&'static str>>=OnceLock::new();
+// Convert only the closest few live, spatially plausible entries, not the
+// entire pool. The exact-build converter is already used by spawn observation.
+const NEARBY_CANDIDATE_LIMIT:usize=8;
+const VEHICLE_ENTITY_TYPE:u8=2;
+const LIVE_SLOT_MASK:u32=0x1FFFF;
+fn live_slot(state:u32)->bool{state&LIVE_SLOT_MASK==LIVE_SLOT_MASK}
+// Sector-packed position format from the MIT Menyoo pool research.
+fn unpack_position(raw:[u32;4])->Vec3{
+    let sx=raw[3] as u16 as i16;
+    let sy=(raw[3]>>16) as u16 as i16;
+    Vec3::new(f32::from_bits(raw[0])+f32::from(sx)*32.0,
+        f32::from_bits(raw[1])+f32::from(sy)*32.0,f32::from_bits(raw[2]))
+}
 static BUSY:AtomicBool=AtomicBool::new(false);
 // Only the documented return/status pairs establish rejection or acceptance.
 // A mismatched or unknown response remains fail-closed.
@@ -139,6 +156,13 @@ impl Recovery{
 }
 static RECOVERY:Mutex<Recovery>=Mutex::new(Recovery::Ready);
 pub(crate) fn prepare(s:&Session<'_>){
+    let _=NEARBY_WORKERS.set((||{
+        let cfg=config::get();
+        if !cfg.nearby_vehicle_lock&&!cfg.nearby_vehicle_entry{return Err("Nearby lookup disabled in INI.");}
+        let guid=s.internal_entry(GUID_RVA,true)?;
+        let pool_pointer=s.image_data(POOL_RVA,8).ok_or("Vehicle pool pointer unavailable.")?;
+        Ok(NearbyWorkers{guid,pool_pointer})
+    })());
     let _=WORKERS.set((||{
         if !config::get().vehicle_spawn{return Err("Vehicle spawn disabled in INI.");}
         let create=s.internal_entry(CREATE_RVA,false)?;
@@ -169,10 +193,69 @@ fn check_workers(s:&Session<'_>,w:&Workers)->Result<(),&'static str>{
         Err("Spawn worker changed; restart required.")
     }else{Ok(())}
 }
+fn pool_at(pointer:usize)->Result<Pool,&'static str>{
+    let address=read::<usize>(pointer).filter(|v|*v>=0x10000).ok_or("Vehicle pool unavailable.")?;
+    parse_pool(read::<[u64;7]>(address).ok_or("Vehicle pool unreadable.")?).ok_or("Vehicle pool layout unsupported.")
+}
 fn pool(s:&Session<'_>,w:&Workers)->Result<Pool,&'static str>{
     check_workers(s,w)?;
-    let address=read::<usize>(w.pool_pointer).filter(|v|*v>=0x10000).ok_or("Vehicle pool unavailable.")?;
-    parse_pool(read::<[u64;7]>(address).ok_or("Vehicle pool unreadable.")?).ok_or("Vehicle pool layout unsupported.")
+    pool_at(w.pool_pointer)
+}
+pub(crate) fn nearby_pool_available()->bool{
+    matches!(NEARBY_WORKERS.get(),Some(Ok(_)))
+}
+fn nearby_pool(s:&Session<'_>,w:NearbyWorkers)->Result<Pool,&'static str>{
+    if !s.internal_current(w.guid)||s.image_data(POOL_RVA,8)!=Some(w.pool_pointer){
+        return Err("Nearby pool worker changed; restart required.");
+    }
+    pool_at(w.pool_pointer)
+}
+// Fallback used only if native closest-vehicle queries do not yield a
+// validated in-range target. Read active slots, type and packed positions;
+// confirm each selected slot/GUID using native existence, type and coords.
+pub(crate) fn nearby_vehicle(s:&Session<'_>,player:Player,origin:Vec3,radius:u8)->Result<Guid,&'static str>{
+    let w=match NEARBY_WORKERS.get(){
+        Some(Ok(w))=>*w,Some(Err(e))=>return Err(*e),None=>return Err("Nearby pool not initialized."),
+    };
+    s.check_player(player)?;
+    if !origin.valid()||!(2..=12).contains(&radius){return Err("Invalid nearby search range.");}
+    let p=nearby_pool(s,w)?;
+    let states=p.snapshot()?;
+    let mut candidates=Vec::new();
+    for (i,&state) in states.iter().enumerate(){
+        if !live_slot(state){continue;}
+        let Some(entity)=p.entity(i)else{continue;};
+        // One checked memory read for vtable, type byte at +0x30 and
+        // packed coordinates at +0x70. No direct entity memory writes.
+        let Some(header)=read::<[u32;32]>(entity)else{continue;};
+        let vtable=u64::from(header[0])|(u64::from(header[1])<<32);
+        if vtable<0x10000||header[12] as u8!=VEHICLE_ENTITY_TYPE{continue;}
+        let pos=unpack_position([header[28],header[29],header[30],header[31]]);
+        if crate::trainer::nearby_position_ok(origin,pos,radius){
+            candidates.push((origin.distance(pos),i,state,entity));
+        }
+    }
+    if nearby_pool(s,w)?!=p{return Err("Vehicle pool changed during lookup.");}
+    if candidates.is_empty(){return Err("No active vehicle in nearby pool range.");}
+    candidates.sort_unstable_by(|a,b|a.0.total_cmp(&b.0));
+    let convert:extern "system" fn(usize,*mut EntityGuid,i32)=unsafe{std::mem::transmute(w.guid.address)};
+    for (_,i,state,entity) in candidates.into_iter().take(NEARBY_CANDIDATE_LIMIT){
+        s.check_player(player)?;
+        if nearby_pool(s,w)?!=p{return Err("Vehicle pool changed during lookup.");}
+        if p.slot(i)!=Some(state)||read::<u8>(entity+0x30)!=Some(VEHICLE_ENTITY_TYPE){continue;}
+        let mut out=EntityGuid([0;2]);
+        convert(entity,&mut out,2);
+        let g=Guid(out.0);
+        if g.0==[0,0]||g.0.contains(&u64::MAX)||p.slot(i)!=Some(state){continue;}
+        if s.flag(native::EXISTS,&g.0)!=Ok(true)
+            ||s.flag(crate::trainer::IS_ENTITY_VEHICLE,&g.0)!=Ok(true){continue;}
+        let Ok(pos)=teleport::coords_with_alive(s,g,false)else{continue;};
+        if !crate::trainer::nearby_position_ok(origin,pos,radius)||p.slot(i)!=Some(state){continue;}
+        if nearby_pool(s,w)?!=p{return Err("Vehicle pool changed during lookup.");}
+        s.check_player(player)?;
+        return Ok(g);
+    }
+    Err("Nearby pool vehicle found; GUID not confirmed.")
 }
 fn alive(s:&Session<'_>,p:Player)->Result<(),&'static str>{
     s.check_player(p)?;
@@ -253,7 +336,7 @@ fn submit(s:&Session<'_>,w:&Workers,j:&mut Job)->Result<(),&'static str>{
         _=>Err("Unknown spawn worker response; do not retry."),
     }
 }
-fn is_new_slot(before:u32,after:u32)->bool{before!=after&&(after&0x1FFFF)==0x1FFFF}
+fn is_new_slot(before:u32,after:u32)->bool{before!=after&&live_slot(after)}
 fn observe(s:&Session<'_>,w:&Workers,j:&Job)->Result<Option<Guid>,&'static str>{
     let (old,before)=j.before.as_ref().ok_or("No pre-submit pool snapshot.")?;
     let p=pool(s,w)?;
@@ -443,6 +526,19 @@ mod tests{
         raw[1]=0x100|(16385u64<<32);assert!(parse_pool(raw).is_none());
         assert!(is_new_slot(0,0x1FFFF));assert!(!is_new_slot(0x1FFFF,0x1FFFF));
         assert!(is_new_slot(0x1FFFF,0x3FFFF));assert!(!is_new_slot(0x1FFFF,0x20000));
+    }
+    #[test] fn nearby_pool_position_decodes_signed_sectors_and_checks_range(){
+        let raw=[2.5f32.to_bits(),7.0f32.to_bits(),3.0f32.to_bits(),
+            u32::from((-2i16) as u16)|(u32::from(3u16)<<16)];
+        let pos=unpack_position(raw);
+        assert_eq!((pos.x,pos.y,pos.z),(-61.5,103.0,3.0));
+        assert!(crate::trainer::nearby_position_ok(Vec3::new(-63.0,103.0,3.0),pos,6));
+        assert!(!crate::trainer::nearby_position_ok(Vec3::new(-63.0,103.0,6.0),pos,6));
+        assert!(!crate::trainer::nearby_position_ok(Vec3::new(-70.0,103.0,3.0),pos,6));
+        assert!(!unpack_position([f32::NAN.to_bits(),0,0,0]).valid());
+        assert!(live_slot(0x1FFFF)&&live_slot(0x3FFFF));
+        assert!(!live_slot(0)&&!live_slot(0x20000));
+        assert_eq!(NEARBY_CANDIDATE_LIMIT,8);
     }
     #[test] fn heading_is_radians(){
         let pos=Vec3::new(0.0,0.0,0.0);

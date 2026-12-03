@@ -123,11 +123,11 @@ enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),Max
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
 const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),Item::Action(Action::Health),Item::Action(Action::Stamina),
-    Item::Action(Action::Focus),Item::Action(Action::TogglePlayerDamageProtection),Item::Action(Action::ClearWanted),
+    Item::Action(Action::Focus),Item::Action(Action::TestAllBuffs(true)),Item::Action(Action::TestAllBuffs(false)),
+    Item::Action(Action::TogglePlayerDamageProtection),Item::Action(Action::ClearWanted),
     Item::Page(Page::HealthEditor),Item::Page(Page::Assists),Item::Back];
 const HEALTH_EDITOR:&[Item]=&[Item::Action(Action::InspectHealth),Item::HealthInfo,Item::HealthTarget,
-    Item::ApplyHealth,Item::Action(Action::Vitals),Item::Action(Action::CleanPlayer),Item::Action(Action::TestAllBuffs(true)),
-    Item::Action(Action::TestAllBuffs(false)),Item::Back];
+    Item::ApplyHealth,Item::Action(Action::Vitals),Item::Action(Action::CleanPlayer),Item::Back];
 const ASSISTS:&[Item]=&[Item::Action(Action::EnableSurvivalAssists),Item::Action(Action::ToggleAssist(assist::Mode::Health)),
     Item::Action(Action::ToggleAssist(assist::Mode::Stamina)),Item::Action(Action::ToggleAssist(assist::Mode::Wanted)),
     Item::Action(Action::ToggleAssist(assist::Mode::Vitals)),Item::Action(Action::StopAssists),
@@ -1557,8 +1557,10 @@ mod config_menu_tests{
         let cfg=config::Settings{buffs:true,..defaults};
         assert!(visible(apply,cfg)&&visible(remove,cfg));
         assert!(page_allowed(Page::Experiments,cfg));
-        assert_eq!(HEALTH_EDITOR.iter().filter(|&&i|visible(i,cfg)).count(),
-            HEALTH_EDITOR.iter().filter(|&&i|visible(i,defaults)).count()+2);
+        assert_eq!(PLAYER.iter().filter(|&&i|visible(i,cfg)).count(),
+            PLAYER.iter().filter(|&&i|visible(i,defaults)).count()+2);
+        assert_eq!(PLAYER.iter().filter(|i|matches!(i,Item::Action(Action::TestAllBuffs(_)))).count(),2);
+        assert!(!HEALTH_EDITOR.iter().any(|i|matches!(i,Item::Action(Action::TestAllBuffs(_)))));
     }
     #[test] fn user_tested_features_are_normal_and_independently_configurable(){
         let defaults=config::Settings::experiments_off();
