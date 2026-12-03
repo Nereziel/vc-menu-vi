@@ -513,11 +513,20 @@ extern "system" fn update_detour(collection:*mut c_void) {
     // Clear local assist state even when a streaming/transaction job is active.
     // If a toggle was already executing when stop was requested, clear it too.
     process_stop_assists();
-    if let Some(message)=crate::assist::tick(&session,foreground){status(message);}
-    trainer::tick_protection(&session,foreground);
-    crate::stats::tick_read(&session,foreground);
-    crate::acquisition::tick_browser(&session,foreground);
-    crate::equipment::tick_ammo(&session,foreground);
+    let (assist_work,message)=crate::assist::tick(&session,foreground);
+    if let Some(message)=message{status(message);}
+    // A stop requested while an assist was inside a native is handled now,
+    // before allowing another automatic operation on this dispatcher.
+    process_stop_assists();
+    // Foreground jobs still run the paused paths (including invalidation).
+    // An assist merely defers passive reads until the next idle update;
+    // treating it as a foreground job would flicker/clear valid samples.
+    if foreground||!assist_work{
+        trainer::tick_protection(&session,foreground);
+        crate::stats::tick_read(&session,foreground);
+        crate::acquisition::tick_browser(&session,foreground);
+        crate::equipment::tick_ammo(&session,foreground);
+    }
 }
 
 #[cfg(test)]
