@@ -30,7 +30,7 @@ const VEHICLE_GET:u64=0xE5D157829F6B52FE;
 const IN_VEHICLE:u64=0xD86446245C11B5F8;
 const ANY_VEHICLE:u64=0xE2DA35F466854298;
 const ON_FOOT:u64=0x4C80A64DFE011982;
-pub(crate) const IS_ENTITY_VEHICLE:u64=0xA03313B33C26950B;
+const IS_ENTITY_VEHICLE:u64=0xA03313B33C26950B;
 const ENTITY_COORDS:u64=0x6C660BB25792A0F9;
 // Scarlett NativeDB: Vector3 (two cells), float radius, model key, int flags;
 // returns a two-cell Vehicle GUID. Filter flags are a cross-title hypothesis.
@@ -41,7 +41,7 @@ const CLOSEST_FLAGS:[u64;3]=[70,127,0];
 // ViceHook 0.3.0 uses GET_ENTITY_COORDS(ped,false), radius 50, model 0,
 // flags 70. This is only a query radius; every action keeps the INI limit.
 const CLOSEST_SEARCH_RADIUS_M:u8=50;
-const NEARBY_VEHICLE_REQUIRED:&[u64]=&[ANY_VEHICLE,ON_FOOT,IS_ENTITY_VEHICLE,ENTITY_COORDS,crate::native::EXISTS];
+const NEARBY_VEHICLE_REQUIRED:&[u64]=&[ANY_VEHICLE,ON_FOOT,IS_ENTITY_VEHICLE,ENTITY_COORDS,CLOSEST_VEHICLE,crate::native::EXISTS];
 const SEAT_COUNT:u64=0x00C5E83C65A878C9;
 const MAX_PASSENGERS:u64=0xEA19D1F9563AA0E3;
 const MODEL_VEHICLE:u64=0xD21824F5CAB09D98;
@@ -376,12 +376,8 @@ fn check_vehicle(s:&Session<'_>,p:Player,v:Guid)->Result<(),&'static str>{
 }
 // The new lookup is optional: missing nearby handlers must not disable
 // ordinary lock/unlock when the protagonist is inside a vehicle.
-fn nearby_lookup_available()->bool{
-    crate::native::has_all(NEARBY_VEHICLE_REQUIRED)
-        &&(crate::native::has_all(&[CLOSEST_VEHICLE])||spawn::nearby_pool_available())
-}
 pub(crate) fn nearby_lock_available()->bool{
-    config::get().nearby_vehicle_lock&&nearby_lookup_available()
+    config::get().nearby_vehicle_lock&&crate::native::has_all(NEARBY_VEHICLE_REQUIRED)
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct VehicleTarget{vehicle:Guid,nearby:bool}
@@ -408,7 +404,7 @@ fn occupied_target(s:&Session<'_>,p:Player)->Result<Option<VehicleTarget>,&'stat
     s.check_player(p)?;
     Ok(Some(VehicleTarget{vehicle:v,nearby:false}))
 }
-pub(crate) fn nearby_position_ok(origin:teleport::Vec3,target:teleport::Vec3,radius:u8)->bool{
+fn nearby_position_ok(origin:teleport::Vec3,target:teleport::Vec3,radius:u8)->bool{
     origin.valid()&&target.valid()&&(2..=12).contains(&radius)
         &&origin.distance(target)<=f32::from(radius)&&(origin.z-target.z).abs()<=2.5
 }
@@ -445,32 +441,25 @@ fn find_nearby_vehicle(s:&Session<'_>,p:Player,radius:u8)->Result<VehicleTarget,
     let mut best:Option<(Guid,f32)>=None;
     let mut outside_range=false;
     let mut seen=[None;CLOSEST_FLAGS.len()];
-    if s.preflight(&[CLOSEST_VEHICLE]).is_ok(){
-        for (i,flags) in CLOSEST_FLAGS.into_iter().enumerate(){
-            s.check_player(p)?;
-            let Ok(Some(v))=vehicle_candidate(s,CLOSEST_VEHICLE,&closest_vehicle_args(origin,CLOSEST_SEARCH_RADIUS_M,flags))else{continue;};
-            if seen[..i].contains(&Some(v)){continue;}
-            seen[i]=Some(v);
-            if s.flag(IS_ENTITY_VEHICLE,&v.0)!=Ok(true){continue;}
-            let Ok(position)=teleport::coords_with_alive(s,v,false)else{continue;};
-            if !nearby_position_ok(origin,position,radius){outside_range=true;continue;}
-            let distance=origin.distance(position);
-            if best.is_none_or(|(_,old)|distance<old){best=Some((v,distance));}
-        }
+    for (i,flags) in CLOSEST_FLAGS.into_iter().enumerate(){
+        s.check_player(p)?;
+        let Some(v)=vehicle_candidate(s,CLOSEST_VEHICLE,&closest_vehicle_args(origin,CLOSEST_SEARCH_RADIUS_M,flags))?else{continue;};
+        if seen[..i].contains(&Some(v)){continue;}
+        seen[i]=Some(v);
+        if !s.flag(IS_ENTITY_VEHICLE,&v.0)?{continue;}
+        let position=teleport::coords_with_alive(s,v,false)?;
+        if !nearby_position_ok(origin,position,radius){outside_range=true;continue;}
+        let distance=origin.distance(position);
+        if best.is_none_or(|(_,old)|distance<old){best=Some((v,distance));}
     }
-    let v=if let Some((v,_))=best{v}
-        else if spawn::nearby_pool_available(){
-            // The broad native query can omit stationary/parked vehicles.
-            // Fall back to the exact-build pool instead of more guessed flags.
-            spawn::nearby_vehicle(s,p,origin,radius)?
-        }else{return Err(if outside_range{
-            "Vehicle detected beyond action range or vertical limit; pool unavailable."
-        }else{"No valid native vehicle; pool fallback unavailable."});};
+    let (v,_)=best.ok_or(if outside_range{
+        "Vehicle detected beyond action range or vertical limit."
+    }else{"No valid vehicle detected (50 m search)."})?;
     check_nearby_target(s,p,v,radius)?;
     Ok(VehicleTarget{vehicle:v,nearby:true})
 }
 pub(crate) fn nearby_entry_available()->bool{
-    config::get().nearby_vehicle_entry&&nearby_lookup_available()
+    config::get().nearby_vehicle_entry&&crate::native::has_all(NEARBY_VEHICLE_REQUIRED)
 }
 fn seat_target(s:&Session<'_>,p:Player)->Result<VehicleTarget,&'static str>{
     if let Some(target)=occupied_target(s,p)?{return Ok(target);}
@@ -1556,8 +1545,7 @@ mod tests{
         assert!(!nearby_position_ok(p,teleport::Vec3::new(1.0,2.0,6.0),6));
         assert!(!nearby_position_ok(p,teleport::Vec3::new(f32::NAN,0.0,0.0),6));
         assert!(!Action::VehicleLock(false,None).required().contains(&CLOSEST_VEHICLE));
-        assert!(!NEARBY_VEHICLE_REQUIRED.contains(&CLOSEST_VEHICLE));
-        assert!(NEARBY_VEHICLE_REQUIRED.contains(&IS_ENTITY_VEHICLE));
+        assert!(NEARBY_VEHICLE_REQUIRED.contains(&CLOSEST_VEHICLE));
     }
     #[test] fn all_buffs_require_all_three_distinct_candidates(){
         let cfg=config::Settings{buffs:true,..config::Settings::experiments_off()};

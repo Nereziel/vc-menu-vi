@@ -122,11 +122,12 @@ enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),Max
     AssistPreference(assist::Mode),ApplyAssistProfile,SaveToggles,AutoSync,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
-const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),Item::Action(Action::Health),Item::Action(Action::Stamina),
-    Item::Action(Action::Focus),Item::Action(Action::TestAllBuffs(true)),Item::Action(Action::TestAllBuffs(false)),
+const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),Item::Action(Action::Focus),
+    Item::Action(Action::TestAllBuffs(true)),Item::Action(Action::TestAllBuffs(false)),
     Item::Action(Action::TogglePlayerDamageProtection),Item::Action(Action::ClearWanted),
     Item::Page(Page::HealthEditor),Item::Page(Page::Assists),Item::Back];
-const HEALTH_EDITOR:&[Item]=&[Item::Action(Action::InspectHealth),Item::HealthInfo,Item::HealthTarget,
+const HEALTH_EDITOR:&[Item]=&[Item::Action(Action::Health),Item::Action(Action::Stamina),
+    Item::Action(Action::InspectHealth),Item::HealthInfo,Item::HealthTarget,
     Item::ApplyHealth,Item::Action(Action::Vitals),Item::Action(Action::CleanPlayer),Item::Back];
 const ASSISTS:&[Item]=&[Item::Action(Action::EnableSurvivalAssists),Item::Action(Action::ToggleAssist(assist::Mode::Health)),
     Item::Action(Action::ToggleAssist(assist::Mode::Stamina)),Item::Action(Action::ToggleAssist(assist::Mode::Wanted)),
@@ -1546,7 +1547,7 @@ mod config_menu_tests{
         assert!(!FOCUS_TEST.iter().any(|i|matches!(i,Item::Action(Action::Focus))));
         assert!(HEALTH_EDITOR.iter().any(|i|matches!(i,Item::Action(Action::Vitals))));
         let rows:Vec<_>=PLAYER.iter().copied().filter(|&i|visible(i,off)).collect();
-        assert_eq!(return_selection(&rows,Page::HealthEditor),5);
+        assert_eq!(return_selection(&rows,Page::HealthEditor),3);
         assert!(matches!(rows.last(),Some(Item::Back)));
     }
     #[test] fn buffs_are_hidden_until_enabled_in_ini(){
@@ -1561,6 +1562,12 @@ mod config_menu_tests{
             PLAYER.iter().filter(|&&i|visible(i,defaults)).count()+2);
         assert_eq!(PLAYER.iter().filter(|i|matches!(i,Item::Action(Action::TestAllBuffs(_)))).count(),2);
         assert!(!HEALTH_EDITOR.iter().any(|i|matches!(i,Item::Action(Action::TestAllBuffs(_)))));
+        assert_eq!(PLAYER.len(),MAX_ROWS);
+        assert_eq!(HEALTH_EDITOR.len(),MAX_ROWS);
+        for action in [Action::Health,Action::Stamina]{
+            assert_eq!(HEALTH_EDITOR.iter().filter(|i|matches!(i,Item::Action(a) if *a==action)).count(),1);
+            assert!(!PLAYER.iter().any(|i|matches!(i,Item::Action(a) if *a==action)));
+        }
     }
     #[test] fn user_tested_features_are_normal_and_independently_configurable(){
         let defaults=config::Settings::experiments_off();

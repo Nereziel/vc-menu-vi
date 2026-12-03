@@ -32,5 +32,3 @@ Fitness range and duplicate-record behavior reference: [NotHGM/save-garage](http
 
 
 - The optional all-buffs action ports the three candidate calls and argument tuple from the pinned MIT Menyoo `src/native_fitness.rs` listed above, cross-checked against the Scarlett NativeDB cell counts. Their effects are not independently established. The nearby lock candidate uses the factual Scarlett NativeDB GET_CLOSEST_VEHICLE signature; [citizenfx/natives GET_CLOSEST_VEHICLE reference](https://github.com/citizenfx/natives/blob/master/VEHICLE/GetClosestVehicle.md) is consulted only for the conventional GTA V filter value, not evidence of VI behavior. No code from that reference is copied.
-
-- [Nereziel/menyoo-dx12 pool and packed position research](https://github.com/Nereziel/menyoo-dx12/blob/f47644654e1663e1c41f71796afbb8e65e3f8f6b/src/trainer.rs) (MIT): active vehicle slot selection and signed 32 m sector decoding, adapted to the pinned Scarlett pool layout and existing GUID converter. The Menyoo MIT notice is retained.
