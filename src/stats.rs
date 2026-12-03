@@ -53,13 +53,14 @@ static SNAPSHOT:Mutex<Option<Snapshot>>=Mutex::new(None);
 // Read-only menu sampling. Exactly one player/page can hold the lease.
 // The UI supplies interest; only the serialized script thread calls natives.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum ReadScope{Capacity,Health,VehicleStatus,Seats,Clock,Weather}
+pub(crate) enum ReadScope{Capacity,Health,VehicleStatus,Seats,Clock,Weather,Cash,Position}
 impl ReadScope{
     fn interval(self)->Duration{
         match self{
             Self::Capacity|Self::Seats|Self::Weather=>Duration::from_secs(2),
+            Self::Cash=>Duration::from_secs(3),
             Self::Health=>Duration::from_millis(500),
-            Self::VehicleStatus|Self::Clock=>Duration::from_secs(1),
+            Self::VehicleStatus|Self::Clock|Self::Position=>Duration::from_secs(1),
         }
     }
     fn action(self)->crate::trainer::Action{
@@ -68,6 +69,7 @@ impl ReadScope{
             Self::Capacity=>Action::InspectStats,Self::Health=>Action::InspectHealth,
             Self::VehicleStatus=>Action::InspectVehicleStatus,Self::Seats=>Action::InspectSeats,
             Self::Clock=>Action::InspectClock,Self::Weather=>Action::InspectWeather,
+            Self::Cash=>Action::InspectCash,Self::Position=>Action::InspectPosition,
         }
     }
 }
@@ -111,6 +113,7 @@ pub(crate) fn tick_read(s:&Session<'_>,paused:bool){
         Capacity(Option<Snapshot>),Health(Option<trainer::HealthSample>),
         VehicleStatus(Option<trainer::VehicleStatus>),Seats(Option<trainer::SeatSample>),
         Clock(Option<trainer::Clock>),Weather(Option<trainer::WeatherSample>),
+        Cash(Option<i64>),Position(Option<crate::teleport::Vec3>),
     }
     let ready=s.preflight(scope.action().required());
     let sample=match scope{
@@ -120,6 +123,8 @@ pub(crate) fn tick_read(s:&Session<'_>,paused:bool){
         ReadScope::Seats=>Sample::Seats(ready.and_then(|_|trainer::seat_values(s,p)).ok()),
         ReadScope::Clock=>Sample::Clock(ready.and_then(|_|trainer::clock_values(s,p)).ok()),
         ReadScope::Weather=>Sample::Weather(ready.and_then(|_|trainer::weather_values(s,p)).ok()),
+        ReadScope::Cash=>Sample::Cash(ready.and_then(|_|crate::cash::balance_values(s,p)).ok()),
+        ReadScope::Position=>Sample::Position(ready.and_then(|_|crate::teleport::position_values(s,p)).ok()),
     };
     let interest=READ_INTEREST.lock().unwrap_or_else(|e|e.into_inner());
     if !interest.matches(p,scope,generation,Instant::now()){return;}
@@ -135,6 +140,8 @@ pub(crate) fn tick_read(s:&Session<'_>,paused:bool){
         Sample::Seats(data)=>trainer::publish_seats(p,data),
         Sample::Clock(data)=>trainer::publish_clock(p,data),
         Sample::Weather(data)=>trainer::publish_weather(p,data),
+        Sample::Cash(data)=>crate::cash::publish_balance(p,data),
+        Sample::Position(data)=>crate::teleport::publish_position(p,data),
     }
 }
 
@@ -422,6 +429,8 @@ mod tests {
             (ReadScope::Seats,2,Action::InspectSeats),
             (ReadScope::Clock,1,Action::InspectClock),
             (ReadScope::Weather,2,Action::InspectWeather),
+            (ReadScope::Cash,3,Action::InspectCash),
+            (ReadScope::Position,1,Action::InspectPosition),
         ]{
             assert_eq!(scope.interval(),Duration::from_secs(secs));
             assert_eq!(scope.action(),action);

@@ -124,9 +124,23 @@ pub(crate) fn max_owned(s:&Session<'_>,p:Player)->Result<&'static str,&'static s
     s.preflight(REQUIRED)?;
     alive(s,p)?;
     invalidate();
-    let targets=owned_targets(s,p)?;
+    // Reuse the live ownership scan as the ammo browser's topology instead
+    // of discarding it and scanning the entire catalog again on entry.
+    let mut scan=Scan::new();
+    scan_range(s,p,&mut scan,GUNS.len())?;
+    let at=Instant::now();
+    let targets=targets_from_states(&scan.states);
     if targets.is_empty(){return Err("No owned catalog firearms with readable ammo capacity.");}
-    apply_targets(s,p,&targets)
+    apply_targets(s,p,&targets)?;
+    read_amounts(s,p,&mut scan.states)?;
+    let pools=pool_samples(&scan.states);
+    if targets.iter().any(|t|!pools.iter().any(|v|v.ammo==t.ammo&&v.amount>=t.max)){
+        return Err("Final ammo pool readback differs; earlier refills may have applied.");
+    }
+    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(View{
+        player:p,states:scan.states,at,amounts_at:Instant::now(),
+    });
+    Ok("Readable owned ammo pools verified at capacity.")
 }
 fn current_weapon(s:&Session<'_>,p:Player)->Result<Option<u32>,&'static str>{
     let [a,b]=p.ped.0;
@@ -209,6 +223,15 @@ pub(crate) fn refill_current(s:&Session<'_>,p:Player)->Result<bool,&'static str>
 }
 #[derive(Clone,Copy,Debug)]
 enum State {Unknown,Unavailable,NotOwned,Owned,Reserve(i32,i32,u32)}
+fn targets_from_states(states:&[State])->Vec<Target>{
+    let mut targets=Vec::new();
+    for (state,weapon) in states.iter().zip(GUNS){
+        if let State::Reserve(_,max,ammo)=*state{
+            merge(&mut targets,Target{ammo,max,weapon:weapon.hash});
+        }
+    }
+    targets
+}
 #[derive(Clone,Copy)]
 struct View {player:Player,states:[State;GUNS.len()],at:Instant,amounts_at:Instant}
 static VIEW:Mutex<Option<View>>=Mutex::new(None);
@@ -478,6 +501,13 @@ mod tests{
         assert_eq!(adjust_reserve(10,120,-1),0);
         assert_eq!(adjust_reserve(i32::MAX,120,1),120);
         assert_eq!(adjust_reserve(10,0,1),0);
+    }
+    #[test] fn bulk_scan_reuses_highest_capacity_representatives(){
+        let states=[State::Reserve(10,50,5),State::NotOwned,State::Reserve(10,100,5),State::Reserve(1,20,7)];
+        assert_eq!(targets_from_states(&states),vec![
+            Target{ammo:5,max:100,weapon:GUNS[2].hash},
+            Target{ammo:7,max:20,weapon:GUNS[3].hash},
+        ]);
     }
     #[test] fn shared_ammo_uses_highest_reported_capacity(){
         let mut v=Vec::new();

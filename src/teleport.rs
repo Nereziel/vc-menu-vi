@@ -31,6 +31,7 @@ pub(crate) const WAYPOINT_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALT
     FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,GROUND,MOVE];
 pub(crate) const FORWARD_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS,HEADING,FORWARD,
     FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,MOVE];
+pub(crate) const POSITION_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS];
 pub(crate) const SAVE_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS,HEADING];
 pub(crate) const RETURN_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS,HEADING,FOCUS,CLEAR_FOCUS,
     COLLISION_REQUEST,COLLISION_READY,MOVE];
@@ -178,7 +179,12 @@ impl LocationFile{
 pub(crate) fn storage_label()->&'static str{SAVED.lock().unwrap_or_else(|e|e.into_inner()).status}
 static PREVIOUS:Mutex<[Option<Saved>;2]>=Mutex::new([None;2]);
 #[derive(Clone,Copy)]
-struct PositionSample {player:Player,position:Vec3}
+struct PositionSample {player:Player,position:Vec3,at:Instant}
+impl PositionSample{
+    fn fresh(self,player:Option<Player>,now:Instant)->bool{
+        Some(self.player)==player&&now.saturating_duration_since(self.at)<Duration::from_secs(5)
+    }
+}
 static SAMPLE:Mutex<Option<PositionSample>>=Mutex::new(None);
 fn owner(character:u32)->Option<usize>{
     match character {0x2FE5AF54=>Some(0),0x257E5BAC=>Some(1),_=>None}
@@ -198,12 +204,12 @@ pub(crate) fn saved_label(player:Option<Player>,slot:u8)->String{
         format!("Saved: {:.0}, {:.0}, {:.0}",s.position.x,s.position.y,s.position.z))
 }
 pub(crate) fn sampled_xy(player:Player)->Option<[i32;2]>{
-    (*SAMPLE.lock().unwrap_or_else(|e|e.into_inner())).filter(|s|s.player==player)
+    (*SAMPLE.lock().unwrap_or_else(|e|e.into_inner())).filter(|s|s.fresh(Some(player),Instant::now()))
         .map(|s|[s.position.x.round() as i32,s.position.y.round() as i32].map(|v|v.clamp(-XY_LIMIT,XY_LIMIT)))
 }
 pub(crate) fn sample_label(player:Option<Player>)->String{
-    (*SAMPLE.lock().unwrap_or_else(|e|e.into_inner())).filter(|s|Some(s.player)==player)
-        .map_or("Refresh current position first".into(),|s|format!("Sample XYZ: {:.1}, {:.1}, {:.1}",s.position.x,s.position.y,s.position.z))
+    (*SAMPLE.lock().unwrap_or_else(|e|e.into_inner())).filter(|s|s.fresh(player,Instant::now()))
+        .map_or("Current XYZ: waiting for sample".into(),|s|format!("Sample XYZ: {:.1}, {:.1}, {:.1}",s.position.x,s.position.y,s.position.z))
 }
 fn valid_xy(x:i32,y:i32)->bool{
     (-XY_LIMIT..=XY_LIMIT).contains(&x)&&(-XY_LIMIT..=XY_LIMIT).contains(&y)
@@ -336,14 +342,22 @@ pub(crate) fn clear(p:Player,slot:u8)->Result<&'static str,&'static str>{
     store.changed();
     Ok("Selected location cleared.")
 }
-pub(crate) fn sample(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
-    *SAMPLE.lock().unwrap_or_else(|e|e.into_inner())=None;
+pub(crate) fn position_values(s:&Session<'_>,p:Player)->Result<Vec3,&'static str>{
     let e=target(s,p)?;
     let position=coords(s,e)?;
     s.check_player(p)?;
     if target(s,p)?!=e{return Err("Vehicle changed while reading coordinates.");}
-    *SAMPLE.lock().unwrap_or_else(|e|e.into_inner())=Some(PositionSample{player:p,position});
-    Ok("Current coordinates sampled; adjust X/Y and choose ground teleport.")
+    Ok(position)
+}
+pub(crate) fn publish_position(p:Player,position:Option<Vec3>){
+    let mut sample=SAMPLE.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(position)=position{*sample=Some(PositionSample{player:p,position,at:Instant::now()});}
+    else if sample.as_ref().is_some_and(|v|v.player==p){*sample=None;}
+}
+pub(crate) fn sample(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    let result=position_values(s,p);
+    publish_position(p,result.ok());
+    result.map(|_|"Current coordinates sampled; adjust X/Y and choose ground teleport.")
 }
 #[derive(Clone,Copy)]
 pub(crate) enum Destination { Waypoint,Companion,Forward,Return(u8),Previous,Coordinates(i32,i32) }
@@ -473,6 +487,7 @@ fn step(s:&Session<'_>,j:&mut Job)->Result<Option<&'static str>,&'static str>{
         validate_companion_placement(s,j.player,anchor,j.position)?;
     }
     let [lo,hi]=j.entity.0;
+    publish_position(j.player,None);
     s.call(MOVE,&[lo,hi,a,b,u64::from(j.heading.to_bits()),0,0,0],0)?;
     PREVIOUS.lock().unwrap_or_else(|e|e.into_inner())[owner]=Some(origin);
     j.placed=Some(Instant::now());
@@ -492,6 +507,15 @@ pub(crate) fn tick(s:&Session<'_>)->Option<String>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn position_sample_is_player_bound_and_expires(){
+        let now=Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:1};
+        let sample=PositionSample{player:p,position:Vec3::new(1.0,2.0,3.0),at:now};
+        assert!(sample.fresh(Some(p),now+Duration::from_secs(4)));
+        assert!(!sample.fresh(Some(p),now+Duration::from_secs(5)));
+        assert!(!sample.fresh(Some(Player{character:2,..p}),now));
+        assert!(!sample.fresh(None,now));
+    }
     #[test] fn slot_and_coordinate_limits(){
         assert_eq!(owner(0x2FE5AF54),Some(0));
         assert_eq!(owner(0x257E5BAC),Some(1));

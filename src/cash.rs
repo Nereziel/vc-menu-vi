@@ -99,32 +99,56 @@ impl Workers {
     }
 }
 #[derive(Clone,Copy)]
-struct View {
-    player:Player,observed:i64,expected:Option<i64>,transaction:Option<u32>,
-    at:Instant,
+struct BalanceSample{player:Player,amount:i64,at:Instant}
+static BALANCE_VIEW:Mutex<Option<BalanceSample>>=Mutex::new(None);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ReceiptState{Pending,Confirmed,Unconfirmed}
+#[derive(Clone,Copy)]
+struct Receipt{player:Player,expected:i64,transaction:Option<u32>,state:ReceiptState}
+static RECEIPT:Mutex<Option<Receipt>>=Mutex::new(None);
+
+pub(crate) fn publish_balance(p:Player,amount:Option<i64>){
+    let mut view=BALANCE_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(amount)=amount{*view=Some(BalanceSample{player:p,amount,at:Instant::now()});}
+    else if view.as_ref().is_some_and(|v|v.player==p){*view=None;}
 }
-static VIEW:Mutex<Option<View>>=Mutex::new(None);
-fn view(p:Player,observed:i64,expected:Option<i64>,transaction:Option<u32>) {
-    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(View{
-        player:p,observed,expected,transaction,at:Instant::now()
+fn view(p:Player,observed:i64,expected:i64,transaction:Option<u32>){
+    publish_balance(p,Some(observed));
+    *RECEIPT.lock().unwrap_or_else(|e|e.into_inner())=Some(Receipt{
+        player:p,expected,transaction,state:ReceiptState::Pending,
     });
 }
-pub(crate) fn balance_label(player:Option<Player>)->String {
-    let v=(*VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|Some(v.player)==player);
-    match v {
-        Some(v) if v.at.elapsed()<Duration::from_secs(30)=>format!("Balance: $ {}",v.observed),
-        Some(v)=>format!("Last read: $ {} (refresh)",v.observed),
-        None=>"Balance: refresh first".into(),
+fn finish_receipt(state:ReceiptState){
+    if let Some(r)=RECEIPT.lock().unwrap_or_else(|e|e.into_inner()).as_mut().filter(|r|r.state==ReceiptState::Pending){
+        r.state=state;
     }
 }
+pub(crate) fn balance_label(player:Option<Player>)->String {
+    if !available(){return "Balance: workers unavailable".into();}
+    let v=(*BALANCE_VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|Some(v.player)==player);
+    match v{
+        Some(v) if v.at.elapsed()<Duration::from_secs(10)=>format!("Balance: {}",amount_label(v.amount as u32)),
+        Some(v)=>format!("Last read: {} (stale)",amount_label(v.amount as u32)),
+        None=>"Balance: waiting for sample".into(),
+    }
+}
+fn receipt_status(receipt:Option<ReceiptState>,pending:bool,cooldown:bool)->&'static str{
+    if pending{"Pending"}
+    else if cooldown{"Unconfirmed / cooldown"}
+    else{match receipt{
+        Some(ReceiptState::Confirmed)=>"Last confirmed",
+        Some(ReceiptState::Pending|ReceiptState::Unconfirmed)=>"Last unconfirmed",
+        None=>"Idle",
+    }}
+}
 pub(crate) fn transaction_label(player:Option<Player>)->String {
-    if !available() { return "Transaction: workers unavailable".into(); }
-    let v=(*VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|Some(v.player)==player);
-    let status=if busy() {"Pending"} else if cooling_down() {"Unconfirmed / cooldown"} else {"Idle"};
-    match v {
-        Some(v) if v.expected.is_some()=>format!("{} | ID {} | target $ {}",status,
-            v.transaction.map_or("?".into(),|id|format!("{id:08X}")),v.expected.unwrap()),
-        _=>format!("Transaction: {status}"),
+    if !available(){return "Transaction: workers unavailable".into();}
+    let r=(*RECEIPT.lock().unwrap_or_else(|e|e.into_inner())).filter(|r|Some(r.player)==player);
+    let status=receipt_status(r.map(|r|r.state),busy(),cooling_down());
+    match r{
+        Some(r)=>format!("{} | ID {} | target {}",status,
+            r.transaction.map_or("?".into(),|id|format!("{id:08X}")),amount_label(r.expected as u32)),
+        None=>format!("Transaction: {status}"),
     }
 }
 
@@ -156,16 +180,22 @@ fn same_owner(s:&Session<'_>,w:&Workers,p:Player,owner:usize)->Result<(),&'stati
     s.check_player(p)?;
     if w.inventory(s)?==owner { Ok(()) } else { Err("Player inventory changed.") }
 }
-pub(crate) fn refresh(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
-    if busy() { return Err("Cash transaction pending."); }
+pub(crate) fn balance_values(s:&Session<'_>,p:Player)->Result<i64,&'static str>{
+    if busy(){return Err("Cash transaction pending.");}
     let w=workers()?;
+    // Keep the existing known-build worker/fingerprint checks even on reads.
     w.check(s)?;
     s.check_player(p)?;
     let owner=w.inventory(s)?;
     let balance=w.balance(s,owner)?;
     same_owner(s,w,p,owner)?;
-    view(p,balance,None,None);
-    Ok("Cash balance read.")
+    Ok(balance)
+}
+pub(crate) fn refresh(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    if busy(){return Err("Cash transaction pending.");}
+    let result=balance_values(s,p);
+    publish_balance(p,result.ok());
+    result.map(|_|"Cash balance read.")
 }
 fn submit_batch(s:&Session<'_>,w:&Workers,j:&mut Job)->Result<(),&'static str>{
     w.check(s)?;
@@ -189,14 +219,14 @@ fn submit_batch(s:&Session<'_>,w:&Workers,j:&mut Job)->Result<(),&'static str>{
     j.attempted=true;
     j.expected=expected;
     j.transaction=None;
-    view(j.player,before,Some(expected),None);
+    view(j.player,before,expected,None);
     submit(j.inventory,&mut transaction,&request,2);
     if transaction==invalid { return Err("Cash reward returned invalid transaction ID; not retried."); }
     j.transaction=Some(transaction);
     j.remaining-=amount;
     j.submitted=Instant::now();
     j.last_poll=j.submitted;
-    view(j.player,before,Some(expected),j.transaction);
+    view(j.player,before,expected,j.transaction);
     Ok(())
 }
 pub(crate) fn grant(s:&Session<'_>,p:Player,amount:u32)->Result<&'static str,&'static str>{
@@ -215,7 +245,7 @@ pub(crate) fn grant(s:&Session<'_>,p:Player,amount:u32)->Result<&'static str,&'s
             *JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(j);
             Ok("Cash reward submitted; awaiting balance.")
         },
-        Err(e)=>{finish(j.attempted);Err(e)},
+        Err(e)=>{if j.attempted{finish_receipt(ReceiptState::Unconfirmed);}finish(j.attempted);Err(e)},
     }
 }
 fn step(s:&Session<'_>,j:&mut Job)->Result<Option<&'static str>,&'static str>{
@@ -225,7 +255,7 @@ fn step(s:&Session<'_>,j:&mut Job)->Result<Option<&'static str>,&'static str>{
     same_owner(s,w,j.player,j.inventory)?;
     let actual=w.balance(s,j.inventory)?;
     same_owner(s,w,j.player,j.inventory)?;
-    view(j.player,actual,Some(j.expected),j.transaction);
+    view(j.player,actual,j.expected,j.transaction);
     if actual==j.expected {
         if j.remaining==0 { return Ok(Some("Cash reward confirmed by balance readback.")); }
         submit_batch(s,w,j)?;
@@ -240,14 +270,21 @@ pub(crate) fn tick(s:&Session<'_>)->Option<String>{
     let outcome=match slot.as_mut(){Some(j)=>step(s,j),None=>Err("Missing cash job.")};
     match outcome {
         Ok(None)=>None,
-        Ok(Some(msg))=>{*slot=None;finish(false);Some(msg.to_owned())},
-        Err(e)=>{*slot=None;finish(true);Some(format!("Cash: {e} Previous reward may still settle."))},
+        Ok(Some(msg))=>{*slot=None;finish_receipt(ReceiptState::Confirmed);finish(false);Some(msg.to_owned())},
+        Err(e)=>{*slot=None;finish_receipt(ReceiptState::Unconfirmed);finish(true);Some(format!("Cash: {e} Previous reward may still settle."))},
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn transaction_receipt_remains_unconfirmed_after_cooldown(){
+        assert_eq!(receipt_status(None,false,false),"Idle");
+        assert_eq!(receipt_status(Some(ReceiptState::Pending),true,false),"Pending");
+        assert_eq!(receipt_status(Some(ReceiptState::Unconfirmed),false,true),"Unconfirmed / cooldown");
+        assert_eq!(receipt_status(Some(ReceiptState::Unconfirmed),false,false),"Last unconfirmed");
+        assert_eq!(receipt_status(Some(ReceiptState::Confirmed),false,false),"Last confirmed");
+    }
     #[test] fn amounts_and_limits(){
         for amount in [100,1000,1500,12_300,1_000_000]{assert!(valid_amount(amount));}
         for amount in [0,99,101,1_000_100,u32::MAX]{assert!(!valid_amount(amount));}

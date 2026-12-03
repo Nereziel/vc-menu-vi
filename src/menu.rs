@@ -37,6 +37,8 @@ impl Page {
             Self::VehicleSeats=>Some(stats::ReadScope::Seats),
             Self::World=>Some(stats::ReadScope::Clock),
             Self::Weather=>Some(stats::ReadScope::Weather),
+            Self::Cash=>Some(stats::ReadScope::Cash),
+            Self::Coordinates=>Some(stats::ReadScope::Position),
             _=>None,
         }
     }
@@ -371,7 +373,7 @@ impl Nav {
                 if p==Page::AmmoPools {self.reserve_draft=None;}
                 if p==Page::HealthEditor {self.health_draft=None;}
                 if p==Page::Fitness && self.fitness().is_none() {native::submit(Action::InspectFitness);}
-                if p==Page::Coordinates {self.coord_draft=None;native::submit(Action::InspectPosition);}
+                if p==Page::Coordinates {self.coord_draft=None;}
                 if p==Page::World {self.clock_draft=None;}
             },
             Item::Back=>self.back(),
@@ -440,7 +442,7 @@ impl Nav {
                         Item::SaveSlot=>Action::SavePosition(self.slot),
                         Item::LoadSlot=>Action::ReturnPosition(self.slot),
                         Item::ClearSlot=>Action::ClearPosition(self.slot),
-                        Item::GoCoordinates=>{let Some([x,y])=self.xy() else{return;};Action::Coordinates(x,y)},
+                        Item::GoCoordinates=>{let Some([x,y])=self.coord_draft else{return;};Action::Coordinates(x,y)},
                         _=>unreachable!(),
                     };
                     native::submit(action);
@@ -644,7 +646,8 @@ impl Nav {
             Item::CoordStep=>(format!("Coordinate step: {} m  < >",teleport::STEPS[self.coord_step]),true),
             Item::CoordAxis(i)=>(format!("{}: {}  < >",if i==0{"X"}else{"Y"},self.xy().map_or("refresh first".into(),|xy|xy[usize::from(i)].to_string())),
                 self.xy().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy()),
-            Item::GoCoordinates=>("Teleport to X/Y (find ground)".into(),self.xy().is_some_and(|[x,y]|self.row(Item::Action(Action::Coordinates(x,y))).1)),
+            Item::GoCoordinates=>self.coord_draft.map_or(("Adjust X/Y first".into(),false),|[x,y]|
+                (format!("Teleport to {x}, {y} (ground)"),self.row(Item::Action(Action::Coordinates(x,y))).1)),
             Item::CashBalance=>(cash::balance_label(self.player),false),
             Item::CashState=>(cash::transaction_label(self.player),false),
             Item::CashStep=>(format!("Amount step: {}  < >",cash::amount_label(cash::GRANT_STEPS[self.cash_step])),true),
@@ -1034,8 +1037,10 @@ mod config_menu_tests{
             (Page::VehicleSeats,stats::ReadScope::Seats),
             (Page::World,stats::ReadScope::Clock),
             (Page::Weather,stats::ReadScope::Weather),
+            (Page::Cash,stats::ReadScope::Cash),
+            (Page::Coordinates,stats::ReadScope::Position),
         ]{assert_eq!(page.read_scope(),Some(scope));}
-        for page in [Page::Home,Page::Vehicle,Page::VehicleSpawn,Page::Fitness,Page::Cash,Page::Equipment]{
+        for page in [Page::Home,Page::Vehicle,Page::VehicleSpawn,Page::Fitness,Page::Equipment]{
             assert_eq!(page.read_scope(),None);
         }
     }
