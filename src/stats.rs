@@ -53,10 +53,22 @@ static SNAPSHOT:Mutex<Option<Snapshot>>=Mutex::new(None);
 // Read-only menu sampling. Exactly one player/page can hold the lease.
 // The UI supplies interest; only the serialized script thread calls natives.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum ReadScope{Capacity,Health}
+pub(crate) enum ReadScope{Capacity,Health,VehicleStatus,Seats,Clock,Weather}
 impl ReadScope{
     fn interval(self)->Duration{
-        match self{Self::Capacity=>Duration::from_secs(2),Self::Health=>Duration::from_millis(500)}
+        match self{
+            Self::Capacity|Self::Seats|Self::Weather=>Duration::from_secs(2),
+            Self::Health=>Duration::from_millis(500),
+            Self::VehicleStatus|Self::Clock=>Duration::from_secs(1),
+        }
+    }
+    fn action(self)->crate::trainer::Action{
+        use crate::trainer::Action;
+        match self{
+            Self::Capacity=>Action::InspectStats,Self::Health=>Action::InspectHealth,
+            Self::VehicleStatus=>Action::InspectVehicleStatus,Self::Seats=>Action::InspectSeats,
+            Self::Clock=>Action::InspectClock,Self::Weather=>Action::InspectWeather,
+        }
     }
 }
 const READ_LEASE:Duration=Duration::from_secs(1);
@@ -94,11 +106,20 @@ pub(crate) fn tick_read(s:&Session<'_>,paused:bool){
     let job=READ_INTEREST.lock().unwrap_or_else(|e|e.into_inner()).due(now);
     let Some((p,scope,generation))=job else{return;};
     if crate::native::player_snapshot()!=Some(p){return;}
-    enum Sample{Capacity(Option<Snapshot>),Health(Option<[u32;2]>)}
+    use crate::trainer;
+    enum Sample{
+        Capacity(Option<Snapshot>),Health(Option<trainer::HealthSample>),
+        VehicleStatus(Option<trainer::VehicleStatus>),Seats(Option<trainer::SeatSample>),
+        Clock(Option<trainer::Clock>),Weather(Option<trainer::WeatherSample>),
+    }
+    let ready=s.preflight(scope.action().required());
     let sample=match scope{
-        ReadScope::Capacity=>Sample::Capacity(collect(s,p).ok()),
-        ReadScope::Health=>Sample::Health(s.preflight(crate::trainer::Action::InspectHealth.required())
-            .and_then(|_|crate::trainer::health_values(s,p)).ok()),
+        ReadScope::Capacity=>Sample::Capacity(ready.and_then(|_|collect(s,p)).ok()),
+        ReadScope::Health=>Sample::Health(ready.and_then(|_|trainer::health_values(s,p)).ok()),
+        ReadScope::VehicleStatus=>Sample::VehicleStatus(ready.and_then(|_|trainer::vehicle_status_values(s,p)).ok()),
+        ReadScope::Seats=>Sample::Seats(ready.and_then(|_|trainer::seat_values(s,p)).ok()),
+        ReadScope::Clock=>Sample::Clock(ready.and_then(|_|trainer::clock_values(s,p)).ok()),
+        ReadScope::Weather=>Sample::Weather(ready.and_then(|_|trainer::weather_values(s,p)).ok()),
     };
     let interest=READ_INTEREST.lock().unwrap_or_else(|e|e.into_inner());
     if !interest.matches(p,scope,generation,Instant::now()){return;}
@@ -109,7 +130,11 @@ pub(crate) fn tick_read(s:&Session<'_>,paused:bool){
             let mut view=SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner());
             if data.is_some()||view.as_ref().is_some_and(|v|v.player==p){*view=data;}
         },
-        Sample::Health(data)=>crate::trainer::publish_health(p,data),
+        Sample::Health(data)=>trainer::publish_health(p,data),
+        Sample::VehicleStatus(data)=>trainer::publish_vehicle_status(p,data),
+        Sample::Seats(data)=>trainer::publish_seats(p,data),
+        Sample::Clock(data)=>trainer::publish_clock(p,data),
+        Sample::Weather(data)=>trainer::publish_weather(p,data),
     }
 }
 
@@ -389,6 +414,18 @@ mod tests {
         assert!(lease.due(now+Duration::from_millis(3800)).is_some());
         lease.publish(None,now+Duration::from_millis(3900));
         assert!(lease.due(now+Duration::from_millis(3900)).is_none());
+    }
+    #[test] fn vehicle_and_world_read_intervals_and_actions_are_bounded(){
+        use crate::trainer::Action;
+        for (scope,secs,action) in [
+            (ReadScope::VehicleStatus,1,Action::InspectVehicleStatus),
+            (ReadScope::Seats,2,Action::InspectSeats),
+            (ReadScope::Clock,1,Action::InspectClock),
+            (ReadScope::Weather,2,Action::InspectWeather),
+        ]{
+            assert_eq!(scope.interval(),Duration::from_secs(secs));
+            assert_eq!(scope.action(),action);
+        }
     }
     #[test] fn capacity_boost_never_reduces_live_or_saved_values(){
         let base=|live,saved|CapacityBaseline{live,saved};

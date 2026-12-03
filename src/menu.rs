@@ -33,6 +33,10 @@ impl Page {
         match self{
             Self::Statistics=>Some(stats::ReadScope::Capacity),
             Self::HealthEditor=>Some(stats::ReadScope::Health),
+            Self::VehicleStatus=>Some(stats::ReadScope::VehicleStatus),
+            Self::VehicleSeats=>Some(stats::ReadScope::Seats),
+            Self::World=>Some(stats::ReadScope::Clock),
+            Self::Weather=>Some(stats::ReadScope::Weather),
             _=>None,
         }
     }
@@ -176,14 +180,47 @@ impl Confirmation{
         else{self.pending=Some(PendingConfirmation{player,action,at:now});false}
     }
 }
-struct Nav { page:Page,selected:usize,draft:stats::RankEdits,rank_step:usize,fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,confirmation:Confirmation,vehicle_category:u8,vehicle_ordinal:usize,spawn_distance:usize,cash_amount:u32,cash_step:usize,clock_draft:Option<[u8;2]>,health_draft:Option<(u32,u32)>,pool_choice:Option<u32>,reserve_draft:Option<(u32,i32,i32)>,seat_slot:u8 }
-static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],rank_step:1,fitness_draft:[None;3],player:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,confirmation:Confirmation::new(),vehicle_category:0,vehicle_ordinal:0,spawn_distance:1,cash_amount:1000,cash_step:1,clock_draft:None,health_draft:None,pool_choice:None,reserve_draft:None,seat_slot:0});
+// Seat rows share one painted sample. Changing the nearest GUID/layout or
+// losing the sample cancels the explicit choice. Never confirm an unseen
+// replacement target, even if it happens to be the same model.
+#[derive(Default)]
+struct SeatSelection{
+    shown:Option<trainer::SeatSample>,slot:u8,chosen:Option<trainer::SeatBinding>,painted:Option<Action>,
+}
+impl SeatSelection{
+    const fn new()->Self{Self{shown:None,slot:0,chosen:None,painted:None}}
+    fn show(&mut self,sample:Option<trainer::SeatSample>){
+        if self.shown.map(|v|v.binding())!=sample.map(|v|v.binding()){
+            self.slot=0;self.chosen=None;
+        }
+        self.shown=sample;
+        self.painted=self.action();
+    }
+    fn choose(&mut self,d:i32){
+        if let Some(sample)=self.shown{
+            self.slot=(i32::from(self.slot)+d).rem_euclid(i32::from(sample.count)) as u8;
+            self.chosen=Some(sample.binding());
+            self.painted=None;
+        }
+    }
+    fn action(&self)->Option<Action>{
+        let sample=self.shown?;
+        if self.chosen!=Some(sample.binding())||sample.state(self.slot)!=trainer::SeatState::Free{return None;}
+        Some(sample.action(self.slot))
+    }
+    fn confirmed_action(&self)->Option<Action>{
+        let action=self.action()?;
+        (self.painted==Some(action)).then_some(action)
+    }
+}
+struct Nav { page:Page,selected:usize,draft:stats::RankEdits,rank_step:usize,fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,confirmation:Confirmation,vehicle_category:u8,vehicle_ordinal:usize,spawn_distance:usize,cash_amount:u32,cash_step:usize,clock_draft:Option<[u8;2]>,health_draft:Option<(u32,u32)>,pool_choice:Option<u32>,reserve_draft:Option<(u32,i32,i32)>,seats:SeatSelection }
+static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],rank_step:1,fitness_draft:[None;3],player:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,confirmation:Confirmation::new(),vehicle_category:0,vehicle_ordinal:0,spawn_distance:1,cash_amount:1000,cash_step:1,clock_draft:None,health_draft:None,pool_choice:None,reserve_draft:None,seats:SeatSelection::new()});
 impl Nav {
     fn sync(&mut self) {
         if !page_allowed(self.page,config::get()){self.page=Page::Home;self.selected=0;self.confirmation.clear();}
         self.selected=self.selected.min(items(self.page).len()-1);
         let p=native::player_snapshot();
-        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.confirmation.clear(); self.coord_draft=None; self.slot=0; self.clock_draft=None; self.health_draft=None; self.pool_choice=None; self.reserve_draft=None; self.seat_slot=0; }
+        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.confirmation.clear(); self.coord_draft=None; self.slot=0; self.clock_draft=None; self.health_draft=None; self.pool_choice=None; self.reserve_draft=None; self.seats=SeatSelection::new(); }
         self.confirmation.expire(Instant::now(),config::get().confirmation_timeout());
         if self.confirmation.pending.is_some()&&!self.row(items(self.page)[self.selected]).1{self.confirmation.clear();}
         if self.health_draft.is_some_and(|(_,expected)|trainer::sampled_health(self.player).map(|v|v[1])!=Some(expected)){
@@ -192,7 +229,6 @@ impl Nav {
         if self.reserve_draft.is_some_and(|(ammo,_,max)|self.selected_pool().map(|p|(p.ammo,p.max))!=Some((ammo,max))){
             self.reserve_draft=None;
         }
-        if let Some(sample)=trainer::sampled_seats(self.player){self.seat_slot=self.seat_slot.min(sample.count-1);}
         let capacity=self.stats();
         for (i,draft) in self.draft.iter_mut().enumerate(){
             if draft.is_some_and(|e|capacity.and_then(|s|s.baseline(i))!=Some(e.expected)){*draft=None;}
@@ -225,7 +261,7 @@ impl Nav {
         let expected=trainer::sampled_health(self.player)?[1];
         Some(self.health_draft.filter(|&(_,old)|old==expected).unwrap_or((expected,expected)))
     }
-    fn selected_clock(&self)->[u8;2]{self.clock_draft.or_else(||trainer::sampled_clock(self.player)).unwrap_or([12,0])}
+    fn selected_clock(&self)->Option<[u8;2]>{self.clock_draft.or_else(||trainer::sampled_clock(self.player))}
     fn selected_vehicle(&self)->Option<u16>{vehicle_catalog::index(self.vehicle_category,self.vehicle_ordinal)}
     fn selected_weapon(&self)->Option<u8>{equipment::catalog_index(self.weapon_category,self.weapon_ordinal)}
     fn selected_pool(&self)->Option<equipment::AmmoPool>{
@@ -254,11 +290,7 @@ impl Nav {
                     }
                 }
             },
-            Item::SeatChoice=>{
-                if let Some(sample)=trainer::sampled_seats(self.player){
-                    self.seat_slot=(i32::from(self.seat_slot)+d).rem_euclid(i32::from(sample.count)) as u8;
-                }
-            },
+            Item::SeatChoice=>self.seats.choose(d),
             Item::RankStep=>self.rank_step=(self.rank_step as i32+d).rem_euclid(stats::RANK_STEPS.len() as i32) as usize,
             Item::Level(i)=>{
                 if native::has_all(stats::FITNESS_WRITE) && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() {
@@ -276,7 +308,7 @@ impl Nav {
             Item::CashStep=>self.cash_step=(self.cash_step as i32+d).rem_euclid(cash::GRANT_STEPS.len() as i32) as usize,
             Item::CashAmount=>self.cash_amount=cash::adjust_amount(self.cash_amount,cash::GRANT_STEPS[self.cash_step],d),
             Item::ClockHour|Item::ClockMinute=>{
-                let mut clock=self.selected_clock();
+                let Some(mut clock)=self.selected_clock() else{return;};
                 let i=if matches!(items(self.page)[self.selected],Item::ClockHour){0}else{1};
                 let modulus=if i==0{24}else{60};
                 clock[i]=(i32::from(clock[i])+d).rem_euclid(modulus) as u8;
@@ -335,20 +367,19 @@ impl Nav {
         if !matches!(items(self.page)[self.selected],Item::AcquireWeapon|Item::SpawnVehicle){self.confirmation.clear();}
         match items(self.page)[self.selected] {
             Item::Page(p)=>{ if !page_allowed(p,config::get()){return;} self.page=p; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
-                if p==Page::VehicleStatus && self.row(Item::Action(Action::InspectVehicleStatus)).1{native::submit(Action::InspectVehicleStatus);}
-                if p==Page::VehicleSeats {self.seat_slot=0;if self.row(Item::Action(Action::InspectSeats)).1{native::submit(Action::InspectSeats);}}
+                if p==Page::VehicleSeats {self.seats=SeatSelection::new();}
                 if p==Page::AmmoPools {self.reserve_draft=None;}
                 if p==Page::HealthEditor {self.health_draft=None;}
                 if p==Page::Fitness && self.fitness().is_none() {native::submit(Action::InspectFitness);}
                 if p==Page::Coordinates {self.coord_draft=None;native::submit(Action::InspectPosition);}
-                if p==Page::World {self.clock_draft=None;if self.row(Item::Action(Action::InspectClock)).1{native::submit(Action::InspectClock);}}
-                if p==Page::Weather && self.row(Item::Action(Action::InspectWeather)).1{native::submit(Action::InspectWeather);}
+                if p==Page::World {self.clock_draft=None;}
             },
             Item::Back=>self.back(),
             Item::Action(a)=>{
                 if a==Action::InspectStats || matches!(a,Action::BoostCapacities(_)) { self.draft=[None;4]; }
                 if a==Action::InspectFitness { self.fitness_draft=[None;3]; }
                 if a==Action::InspectHealth {self.health_draft=None;}
+                if a==Action::InspectSeats {self.seats=SeatSelection::new();}
                 if matches!(a,Action::InspectWeapons|Action::InspectAmmoPools) {self.reserve_draft=None;}
                 if a==Action::InspectPosition {self.coord_draft=None;}
                 if matches!(a,Action::InspectClock|Action::Noon|Action::Midnight){self.clock_draft=None;}
@@ -369,12 +400,18 @@ impl Nav {
                     self.draft=[None;4];
                 }
             },
-            Item::RankStep|Item::SeatChoice|Item::SeatInfo|Item::SeatCurrent|Item::VehicleModelInfo|
+            Item::SeatChoice=>self.seats.choose(0),
+            Item::RankStep|Item::SeatInfo|Item::SeatCurrent|Item::VehicleModelInfo|
             Item::VehicleHealthInfo(_)|Item::VehicleSpeedInfo|Item::VehicleLockInfo|Item::VehicleDamageInfo=>{},
             Item::ApplySeat=>{
                 if self.row(Item::ApplySeat).1{
-                    if let Some((p,sample))=self.player.zip(trainer::sampled_seats(self.player)){
-                        native::submit_for_player(sample.action(self.seat_slot),p);
+                    if let Some((p,action))=self.player.zip(self.seats.confirmed_action()){
+                        if trainer::sampled_seats(Some(p)).is_some_and(|v|v.accepts(action)){
+                            native::submit_for_player(action,p);
+                        }else{
+                            self.seats=SeatSelection::new();
+                            native::status("Vehicle or seat changed; select again.");
+                        }
                     }
                 }
             },
@@ -415,7 +452,7 @@ impl Nav {
                     if let Some((value,expected))=self.selected_health(){native::submit(Action::SetMaxHealth(value,expected));self.health_draft=None;}
                 }
             },
-            Item::ApplyClock=>{if self.row(Item::ApplyClock).1{let [h,min]=self.selected_clock();native::submit(Action::SetClock(h,min));self.clock_draft=None;}},
+            Item::ApplyClock=>{if self.row(Item::ApplyClock).1{if let Some([h,min])=self.clock_draft{native::submit(Action::SetClock(h,min));self.clock_draft=None;}}},
             Item::CashStep|Item::CashAmount|Item::ClockInfo|Item::ClockHour|Item::ClockMinute|Item::WeatherInfo|Item::HealthInfo|Item::HealthTarget=>{},
             Item::SpawnVehicle=>{
                 if self.row(Item::SpawnVehicle).1{
@@ -544,15 +581,15 @@ impl Nav {
             Item::VehicleSpeedInfo=>(trainer::sampled_vehicle_status(self.player).and_then(|v|v.speed_kmh).map_or("Speed: unavailable".into(),|v|format!("Sample speed: {v:.1} km/h")),false),
             Item::VehicleLockInfo=>(trainer::sampled_vehicle_status(self.player).map_or("Doors: unavailable".into(),|v|format!("Doors: {}",trainer::lock_label(v.lock))),false),
             Item::VehicleDamageInfo=>(trainer::sampled_vehicle_status(self.player).map_or("Damage flag: unavailable".into(),|v|format!("Can take damage: {}",if v.can_damage{"Yes"}else{"No"})),false),
-            Item::SeatCurrent=>(trainer::sampled_seats(self.player).map_or_else(||if trainer::nearby_entry_available(){"Current / nearby: refresh seats".into()}else{"Current seat: refresh seats".into()},|v|v.target_label()),false),
-            Item::SeatChoice=>(trainer::sampled_seats(self.player).map_or("Select seat: refresh first".into(),|v|format!("{} / {}: {}  < >",self.seat_slot+1,v.count,trainer::seat_label(self.seat_slot))),trainer::sampled_seats(self.player).is_some()),
-            Item::SeatInfo=>(trainer::sampled_seats(self.player).map_or("Seat state: not sampled".into(),|v|format!("Sampled state: {}",v.state(self.seat_slot).label())),false),
+            Item::SeatCurrent=>(self.seats.shown.map_or_else(||if trainer::nearby_entry_available(){"Current / nearby: waiting for vehicle".into()}else{"Current seat: waiting for vehicle".into()},|v|v.target_label()),false),
+            Item::SeatChoice=>(self.seats.shown.map_or("Select seat: waiting for sample".into(),|v|format!("{} / {}: {}  < >{}",self.seats.slot+1,v.count,trainer::seat_label(self.seats.slot),if self.seats.chosen.is_none(){" / OK select"}else{""})),self.seats.shown.is_some()),
+            Item::SeatInfo=>(self.seats.shown.map_or("Seat state: unavailable".into(),|v|format!("Sampled state: {}",v.state(self.seats.slot).label())),false),
             Item::ApplySeat=>{
-                let sample=trainer::sampled_seats(self.player);
-                let label=if sample.is_some_and(|v|v.nearby()){"Enter selected nearby seat"}else{"Move to selected free seat"};
-                (label.into(),sample.is_some_and(|v|v.state(self.seat_slot)==trainer::SeatState::Free
-                    &&(!v.nearby()||trainer::nearby_entry_available())
-                    &&self.row(Item::Action(v.action(self.seat_slot))).1))
+                let label=if self.seats.chosen.is_none(){"Choose seat first (Left/Right or OK)"}
+                    else if self.seats.shown.is_some_and(|v|v.nearby()){"Enter selected nearby seat"}else{"Move to selected free seat"};
+                (label.into(),self.seats.confirmed_action().is_some_and(|action|
+                    self.seats.shown.is_some_and(|v|!v.nearby()||trainer::nearby_entry_available())
+                    &&self.row(Item::Action(action)).1))
             },
             Item::RankStep=>(format!("Capacity edit step: {}  < >",stats::RANK_STEPS[self.rank_step]),true),
             Item::Slot=>(format!("Location slot: {} / {}  < >",self.slot+1,teleport::SLOT_COUNT),true),
@@ -617,10 +654,10 @@ impl Nav {
             Item::HealthTarget=>(self.selected_health().map_or("Maximum health: refresh first".into(),|(value,_)|format!("Maximum health: {value}  < >")),self.selected_health().is_some()&&native::has_all(Action::SetMaxHealth(200,100).required())),
             Item::ApplyHealth=>(self.selected_health().map_or("Apply max health and refill".into(),|(value,_)|format!("Apply max health {value} and refill")),self.selected_health().is_some_and(|(value,expected)|trainer::valid_health_target(value)&&self.row(Item::Action(Action::SetMaxHealth(value,expected))).1)),
             Item::WeatherInfo=>(trainer::weather_label(self.player),false),
-            Item::ClockInfo=>(trainer::sampled_clock(self.player).map_or("Game clock: refresh first".into(),|[h,min]|format!("Sampled game time: {h:02}:{min:02}")),false),
-            Item::ClockHour=>(format!("Selected hour: {:02}  < >",self.selected_clock()[0]),true),
-            Item::ClockMinute=>(format!("Selected minute: {:02}  < >",self.selected_clock()[1]),true),
-            Item::ApplyClock=>{let [h,min]=self.selected_clock();(format!("Set game time to {h:02}:{min:02}"),self.row(Item::Action(Action::SetClock(h,min))).1)},
+            Item::ClockInfo=>(trainer::sampled_clock(self.player).map_or("Game clock: waiting for sample".into(),|[h,min]|format!("Sampled game time: {h:02}:{min:02}")),false),
+            Item::ClockHour=>(self.selected_clock().map_or("Selected hour: unavailable".into(),|[h,_]|format!("Selected hour: {h:02}  < >")),self.selected_clock().is_some()),
+            Item::ClockMinute=>(self.selected_clock().map_or("Selected minute: unavailable".into(),|[_,min]|format!("Selected minute: {min:02}  < >")),self.selected_clock().is_some()),
+            Item::ApplyClock=>self.clock_draft.map_or(("Adjust hour/minute first".into(),false),|[h,min]|(format!("Set game time to {h:02}:{min:02}"),self.row(Item::Action(Action::SetClock(h,min))).1)),
             Item::Level(i)=>{
                 let max=stats::LEVEL_MAX[i as usize]+1;
                 let label=self.level(i).map_or("refresh first".into(),|(value,expected)|{
@@ -696,6 +733,10 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
             if !dc.is_null() {
                 let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
                 n.sync();
+                if n.page==Page::VehicleSeats{
+                    let sample=trainer::sampled_seats(n.player);
+                    n.seats.show(sample);
+                }
                 paint_rect(dc,RECT {left:0,top:0,right:WIDTH,bottom:HEIGHT},rgb(22,25,32));
                 paint_rect(dc,RECT {left:0,top:0,right:WIDTH,bottom:4},rgb(74,164,217));
                 let font=unsafe { GetStockObject(DEFAULT_GUI_FONT) };
@@ -798,7 +839,8 @@ pub(crate) fn run(module:usize) {
         let same_host=host.is_some()&&host==previous_host;
         if !same_host{
             MOUSE_HOST.with(|v|v.set(0));
-            NAV.lock().unwrap_or_else(|e|e.into_inner()).confirmation.clear();
+            let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
+            n.confirmation.clear();n.seats=SeatSelection::new();
         }
         let mut poll_modified=false;
         if let Some(capture)=capture.as_ref().filter(|c|c.available()){
@@ -827,7 +869,7 @@ pub(crate) fn run(module:usize) {
         if foreground.is_some() {
             if edges[0] {
                 open=!open;
-                {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.confirmation.clear();}
+                {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.confirmation.clear();n.seats=SeatSelection::new();}
                 if open { native::request_init(); }
             }
             if open {
@@ -985,6 +1027,24 @@ mod config_menu_tests{
         assert_eq!(return_selection(&rows,Page::FocusTest),0);
         assert_eq!(return_selection(EQUIPMENT,Page::WeaponCatalog),4);
         assert_eq!(return_selection(&rows,Page::Fitness),0);
+    }
+    #[test] fn live_read_scope_matches_only_relevant_pages(){
+        for (page,scope) in [
+            (Page::VehicleStatus,stats::ReadScope::VehicleStatus),
+            (Page::VehicleSeats,stats::ReadScope::Seats),
+            (Page::World,stats::ReadScope::Clock),
+            (Page::Weather,stats::ReadScope::Weather),
+        ]{assert_eq!(page.read_scope(),Some(scope));}
+        for page in [Page::Home,Page::Vehicle,Page::VehicleSpawn,Page::Fitness,Page::Cash,Page::Equipment]{
+            assert_eq!(page.read_scope(),None);
+        }
+    }
+    #[test] fn empty_seat_selection_cannot_confirm(){
+        let mut selection=SeatSelection::new();
+        selection.choose(1);
+        selection.show(None);
+        assert!(selection.confirmed_action().is_none());
+        assert_eq!(selection.slot,0);
     }
     #[test] fn basic_pages_fit_fixed_window(){
         for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WORLD,WEATHER]{

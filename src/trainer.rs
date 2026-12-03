@@ -109,7 +109,7 @@ pub(crate) enum Action {
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
-    VehicleLock(bool),ToggleTyreProtection,InspectSeats,MoveSeat(Guid,u8),EnterSeat(Guid,u8),
+    VehicleLock(bool),ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
@@ -580,6 +580,12 @@ impl SeatState{
         match self{Self::Unavailable=>"Unavailable",Self::Free=>"Free",Self::Occupied=>"Occupied",Self::Player=>"Current seat"}
     }
 }
+// Bind a seat request to the exact layout/origin the user selected, not
+// merely the current contents of a periodically refreshed cache.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct SeatBinding{
+    vehicle:Guid,model:u64,count:u8,current:Option<u8>,
+}
 #[derive(Clone,Copy)]
 pub(crate) struct SeatSample{
     player:Player,pub vehicle:Guid,model:u64,pub count:u8,pub current:Option<u8>,
@@ -597,8 +603,17 @@ impl SeatSample{
             None=>format!("Nearby: {} ({} seats)",name.unwrap_or("Road vehicle"),self.count),
         }
     }
+    pub(crate) fn binding(self)->SeatBinding{
+        SeatBinding{vehicle:self.vehicle,model:self.model,count:self.count,current:self.current}
+    }
     pub(crate) fn action(self,slot:u8)->Action{
-        if self.nearby(){Action::EnterSeat(self.vehicle,slot)}else{Action::MoveSeat(self.vehicle,slot)}
+        if self.nearby(){Action::EnterSeat(self.binding(),slot)}else{Action::MoveSeat(self.binding(),slot)}
+    }
+    pub(crate) fn accepts(self,action:Action)->bool{
+        match action{
+            Action::EnterSeat(_,slot)|Action::MoveSeat(_,slot)=>self.state(slot)==SeatState::Free&&self.action(slot)==action,
+            _=>false,
+        }
     }
 }
 static SEAT_VIEW:std::sync::Mutex<Option<SeatSample>>=std::sync::Mutex::new(None);
@@ -678,23 +693,35 @@ fn read_seats(s:&Session<'_>,p:Player,target:VehicleTarget)->Result<SeatSample,&
     }
     Ok(SeatSample{player:p,vehicle:v,model,count,current,states,at:std::time::Instant::now()})
 }
-fn inspect_seats(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
-    invalidate_seats();
+pub(crate) fn seat_values(s:&Session<'_>,p:Player)->Result<SeatSample,&'static str>{
     let target=seat_target(s,p)?;
     let sample=read_seats(s,p,target)?;
-    *SEAT_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(sample);
-    Ok(if target.nearby{"Nearby vehicle seats sampled."}else{"Current vehicle seat occupancy sampled."})
+    // The nearest vehicle can change while its layout is being read.
+    if seat_target(s,p)?!=target{return Err("Selected vehicle changed during sample.");}
+    Ok(sample)
 }
-fn move_seat(s:&Session<'_>,p:Player,v:Guid,slot:u8,nearby:bool)->Result<&'static str,&'static str>{
+pub(crate) fn publish_seats(p:Player,sample:Option<SeatSample>){
+    let mut view=SEAT_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    if sample.is_some()||view.as_ref().is_some_and(|v|v.player==p){*view=sample;}
+}
+fn inspect_seats(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    invalidate_seats();
+    let sample=seat_values(s,p)?;
+    publish_seats(p,Some(sample));
+    Ok(if sample.nearby(){"Nearby vehicle seats sampled."}else{"Current vehicle seat occupancy sampled."})
+}
+fn move_seat(s:&Session<'_>,p:Player,binding:SeatBinding,slot:u8,nearby:bool)->Result<&'static str,&'static str>{
+    let v=binding.vehicle;
     let target=VehicleTarget{vehicle:v,nearby};
-    let sample=sampled_seats(Some(p)).filter(|sample|sample.vehicle==v&&sample.nearby()==nearby)
-        .ok_or("Seat sample expired or target changed; refresh seats.")?;
-    if sample.state(slot)!=SeatState::Free{return Err("Selected seat was not sampled as free.");}
+    let action=if nearby{Action::EnterSeat(binding,slot)}else{Action::MoveSeat(binding,slot)};
+    if !sampled_seats(Some(p)).is_some_and(|sample|sample.accepts(action)){
+        return Err("Seat selection expired, became occupied or target changed; select again.");
+    }
     invalidate_seats();
     if seat_target(s,p)?!=target{return Err("Selected vehicle changed; refresh seats.");}
     let live=read_seats(s,p,target)?;
-    if live.model!=sample.model||live.count!=sample.count||live.current!=sample.current{
-        return Err("Vehicle layout or current seat changed; refresh seats.");
+    if live.binding()!=binding{
+        return Err("Vehicle layout or current seat changed; select again.");
     }
     if live.state(slot)!=SeatState::Free{return Err("Selected seat is no longer free.");}
     if !s.flag(VEHICLE_STOPPED,&v.0)?||s.flag(IN_AIR,&v.0)?||!(0.0..=0.5).contains(&s.float(SPEED,&v.0)?){
@@ -865,10 +892,10 @@ fn stopped_vehicle_action(s:&Session<'_>,p:Player,stop_engine:bool)->Result<&'st
         Ok("Close vehicle doors requested (not verified).")
     }
 }
-type Clock=[u8;2];
-static CLOCK_VIEW:std::sync::Mutex<Option<(Player,Clock)>>=std::sync::Mutex::new(None);
+pub(crate) type Clock=[u8;2];
+static CLOCK_VIEW:std::sync::Mutex<Option<(Player,Clock,std::time::Instant)>>=std::sync::Mutex::new(None);
 fn valid_clock(hour:u8,minute:u8)->bool{hour<24&&minute<60}
-fn read_clock(s:&Session<'_>,p:Player)->Result<Clock,&'static str>{
+pub(crate) fn clock_values(s:&Session<'_>,p:Player)->Result<Clock,&'static str>{
     s.check_player(p)?;
     // Read hour around minute to avoid combining samples across rollover.
     for _ in 0..2{
@@ -878,15 +905,25 @@ fn read_clock(s:&Session<'_>,p:Player)->Result<Clock,&'static str>{
         if h>23||h2>23||m>59{return Err("Invalid clock readback.");}
         if h==h2{
             s.check_player(p)?;
-            let clock=[h as u8,m as u8];
-            *CLOCK_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some((p,clock));
-            return Ok(clock);
+            return Ok([h as u8,m as u8]);
         }
     }
     Err("Game clock changed during sample.")
 }
+pub(crate) fn publish_clock(p:Player,sample:Option<Clock>){
+    let mut view=CLOCK_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(clock)=sample{*view=Some((p,clock,std::time::Instant::now()));}
+    else if view.as_ref().is_some_and(|(player,_,_)|*player==p){*view=None;}
+}
+fn read_clock(s:&Session<'_>,p:Player)->Result<Clock,&'static str>{
+    let clock=clock_values(s,p)?;
+    publish_clock(p,Some(clock));
+    Ok(clock)
+}
 pub(crate) fn sampled_clock(player:Option<Player>)->Option<Clock>{
-    (*CLOCK_VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|(p,_)|Some(*p)==player).map(|(_,clock)|clock)
+    (*CLOCK_VIEW.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|(p,_,at)|Some(*p)==player&&at.elapsed()<std::time::Duration::from_secs(5))
+        .map(|(_,clock,_)|clock)
 }
 fn refresh_clock(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
     *CLOCK_VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
@@ -901,18 +938,27 @@ fn set_clock(s:&Session<'_>,p:Player,hour:u8,minute:u8)->Result<&'static str,&'s
     if read_clock(s,p)?==[hour,minute]{Ok("Selected game time verified.")}
     else{Err("Game time request issued; immediate readback differs.")}
 }
-type WeatherSample=[u32;2];
+pub(crate) type WeatherSample=[u32;2];
 type WeatherView=Option<(Player,WeatherSample,std::time::Instant)>;
 static WEATHER_VIEW:std::sync::Mutex<WeatherView>=std::sync::Mutex::new(None);
 fn invalidate_weather(){
     *WEATHER_VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
 }
-fn read_weather(s:&Session<'_>,p:Player)->Result<WeatherSample,&'static str>{
+pub(crate) fn weather_values(s:&Session<'_>,p:Player)->Result<WeatherSample,&'static str>{
     s.check_player(p)?;
     let sample=[s.scalar(WEATHER_PREV,&[])?,s.scalar(WEATHER_NEXT,&[])?];
     s.check_player(p)?;
     if sample.contains(&0)||sample.contains(&u32::MAX){return Err("Weather state unavailable.");}
-    *WEATHER_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some((p,sample,std::time::Instant::now()));
+    Ok(sample)
+}
+pub(crate) fn publish_weather(p:Player,sample:Option<WeatherSample>){
+    let mut view=WEATHER_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(sample)=sample{*view=Some((p,sample,std::time::Instant::now()));}
+    else if view.as_ref().is_some_and(|(player,_,_)|*player==p){*view=None;}
+}
+fn read_weather(s:&Session<'_>,p:Player)->Result<WeatherSample,&'static str>{
+    let sample=weather_values(s,p)?;
+    publish_weather(p,Some(sample));
     Ok(sample)
 }
 pub(crate) fn weather_label(player:Option<Player>)->String{
@@ -967,7 +1013,7 @@ fn invalidate_vehicle_status(){
 }
 pub(crate) fn sampled_vehicle_status(player:Option<Player>)->Option<VehicleStatus>{
     (*VEHICLE_STATUS.lock().unwrap_or_else(|e|e.into_inner()))
-        .filter(|v|Some(v.player)==player&&v.at.elapsed()<std::time::Duration::from_secs(15))
+        .filter(|v|Some(v.player)==player&&v.at.elapsed()<std::time::Duration::from_secs(5))
 }
 fn speed_kmh(speed:f32)->Option<f32>{
     if (0.0..=1000.0).contains(&speed){Some(speed*3.6)}else{None}
@@ -975,8 +1021,7 @@ fn speed_kmh(speed:f32)->Option<f32>{
 pub(crate) fn lock_label(lock:u32)->String{
     match lock{1=>"Unlocked (1)".into(),2=>"Locked (2)".into(),_=>format!("Native state: {lock}")}
 }
-fn inspect_vehicle_status(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
-    invalidate_vehicle_status();
+pub(crate) fn vehicle_status_values(s:&Session<'_>,p:Player)->Result<VehicleStatus,&'static str>{
     let v=vehicle(s,p)?;
     let model=s.call(MODEL_GET,&v.0,1)?[0];
     if model==0||model==u64::MAX{return Err("Vehicle model unavailable.");}
@@ -989,10 +1034,17 @@ fn inspect_vehicle_status(s:&Session<'_>,p:Player)->Result<&'static str,&'static
     let lock=s.scalar(LOCK_GET,&v.0)?;
     let can_damage=s.flag(CAN_DAMAGE,&v.0)?;
     check_vehicle(s,p,v)?;
-    *VEHICLE_STATUS.lock().unwrap_or_else(|e|e.into_inner())=Some(VehicleStatus{
-        player:p,model,health,speed_kmh:speed,lock,can_damage,at:std::time::Instant::now(),
-    });
-    Ok("Vehicle status sampled; refresh after switching vehicles.")
+    Ok(VehicleStatus{player:p,model,health,speed_kmh:speed,lock,can_damage,at:std::time::Instant::now()})
+}
+pub(crate) fn publish_vehicle_status(p:Player,sample:Option<VehicleStatus>){
+    let mut view=VEHICLE_STATUS.lock().unwrap_or_else(|e|e.into_inner());
+    if sample.is_some()||view.as_ref().is_some_and(|v|v.player==p){*view=sample;}
+}
+fn inspect_vehicle_status(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    invalidate_vehicle_status();
+    let sample=vehicle_status_values(s,p)?;
+    publish_vehicle_status(p,Some(sample));
+    Ok("Current vehicle status sampled.")
 }
 // Scarlett health is a normalized fraction, not GTA V's 0..1000 scale.
 // Auto mode repairs only when damage is actually observed. Manual repair also
@@ -1207,8 +1259,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::VehicleLock(lock)=>set_vehicle_lock(s,p,lock),
         Action::TestAllBuffs(enable)=>set_all_buffs(s,p,enable),
         Action::InspectSeats=>inspect_seats(s,p),
-        Action::MoveSeat(v,slot)=>move_seat(s,p,v,slot,false),
-        Action::EnterSeat(v,slot)=>move_seat(s,p,v,slot,true),
+        Action::MoveSeat(binding,slot)=>move_seat(s,p,binding,slot,false),
+        Action::EnterSeat(binding,slot)=>move_seat(s,p,binding,slot,true),
         Action::ToggleTyreProtection=>{
             let v=vehicle(s,p)?;
             let burst=s.flag(TYRES_BURST_GET,&v.0)?;
@@ -1381,12 +1433,13 @@ mod tests{
         assert_eq!(seat_arg(0,0),None);
         assert_eq!(seat_label(0),"Driver");
         assert!(!Action::InspectSeats.experimental());
-        assert!(!Action::MoveSeat(Guid([1,2]),1).experimental());
-        let entry=Action::EnterSeat(Guid([1,2]),1);
+        let binding=SeatBinding{vehicle:Guid([1,2]),model:3,count:4,current:Some(0)};
+        assert!(!Action::MoveSeat(binding,1).experimental());
+        let entry=Action::EnterSeat(SeatBinding{current:None,..binding},1);
         assert!(!entry.experimental());
         assert!(entry.allowed(config::Settings::default()));
         assert!(!entry.allowed(config::Settings{nearby_vehicle_entry:false,..config::Settings::default()}));
-        assert!(Action::MoveSeat(Guid([1,2]),1).allowed(config::Settings{nearby_vehicle_entry:false,..config::Settings::default()}));
+        assert!(Action::MoveSeat(binding,1).allowed(config::Settings{nearby_vehicle_entry:false,..config::Settings::default()}));
     }
     #[test] fn seat_samples_keep_entry_and_current_move_distinct(){
         let mut sample=SeatSample{player:Player{ped:Guid([1,2]),index:0,character:0x2FE5AF54},
@@ -1394,11 +1447,24 @@ mod tests{
             states:[SeatState::Free;SEAT_LIMIT],at:std::time::Instant::now()};
         assert!(sample.nearby());
         assert!(sample.target_label().starts_with("Nearby:"));
-        assert_eq!(sample.action(0),Action::EnterSeat(sample.vehicle,0));
+        let entry=sample.action(0);
+        assert_eq!(entry,Action::EnterSeat(sample.binding(),0));
+        assert!(sample.accepts(entry));
+        let other_vehicle=SeatSample{vehicle:Guid([5,6]),..sample};
+        assert!(!other_vehicle.accepts(entry));
+        let other_model=SeatSample{model:sample.model.wrapping_add(1),..sample};
+        assert!(!other_model.accepts(entry));
+        sample.states[0]=SeatState::Occupied;
+        assert!(!sample.accepts(entry));
         sample.current=Some(0);
         sample.states[0]=SeatState::Player;
         assert!(!sample.nearby());
-        assert_eq!(sample.action(1),Action::MoveSeat(sample.vehicle,1));
+        assert!(!sample.accepts(entry));
+        let move_action=sample.action(1);
+        assert_eq!(move_action,Action::MoveSeat(sample.binding(),1));
+        assert!(sample.accepts(move_action));
+        assert!(!SeatSample{current:Some(2),..sample}.accepts(move_action));
+        assert!(!SeatSample{count:3,..sample}.accepts(move_action));
         assert_eq!(sample.state(4),SeatState::Unavailable);
     }
     #[test] fn protection_snapshot_is_scoped_and_expires(){
