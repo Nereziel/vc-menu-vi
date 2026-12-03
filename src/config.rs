@@ -263,6 +263,12 @@ impl ProfileState{
         self.selected.set(mask,on);
         if self.selected!=old&&self.selected.auto_sync{self.queue();}
     }
+    fn flip(&mut self,bit:u8)->Option<bool>{
+        if bit.count_ones()!=1||bit&ASSIST_MASK!=bit{return None;}
+        let on=self.selected.mask&bit==0;
+        self.change(bit,on);
+        Some(on)
+    }
 }
 static PROFILE:OnceLock<Mutex<ProfileState>>=OnceLock::new();
 fn profile()->&'static Mutex<ProfileState>{
@@ -270,6 +276,9 @@ fn profile()->&'static Mutex<ProfileState>{
 }
 pub(crate) fn select_assists(mask:u8,on:bool){
     profile().lock().unwrap_or_else(|e|e.into_inner()).change(mask,on);
+}
+pub(crate) fn toggle_assist_preference(bit:u8)->Option<bool>{
+    profile().lock().unwrap_or_else(|e|e.into_inner()).flip(bit)
 }
 pub(crate) fn selected_assists()->u8{
     profile().lock().unwrap_or_else(|e|e.into_inner()).selected.mask
@@ -478,6 +487,22 @@ mod tests{
         state.change(32,true); // vehicle repair is not persisted.
         assert_eq!(state.selected.mask,9);
         state.change(ASSIST_MASK,false);
+        assert_eq!(state.pending.unwrap().mask,0);
+    }
+    #[test] fn preference_edit_only_changes_the_selected_profile(){
+        let original=AssistProfile{mask:1,auto_sync:false};
+        let mut state=ProfileState::new(original);
+        state.writable=true;
+        assert_eq!(state.flip(1),Some(false));
+        assert_eq!(state.flip(8),Some(true));
+        assert_eq!(state.flip(32),None);
+        assert_eq!(state.flip(3),None);
+        assert_eq!(state.flip(0),None);
+        assert_eq!(state.selected.mask,8);
+        assert_eq!(state.saved,original);
+        assert!(state.pending.is_none());
+        state.selected.auto_sync=true;
+        assert_eq!(state.flip(8),Some(false));
         assert_eq!(state.pending.unwrap().mask,0);
     }
     #[test] fn profile_write_refuses_external_changes(){

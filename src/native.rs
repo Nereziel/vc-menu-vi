@@ -154,7 +154,7 @@ static PENDING:Mutex<Option<Request>>=Mutex::new(None);
 static STOP_ASSISTS:AtomicBool=AtomicBool::new(false);
 struct Request { action:Action,target:Option<Player>,queued:Instant }
 fn is_assist_change(action:Action)->bool{
-    matches!(action,Action::ToggleAssist(_)|Action::EnableSurvivalAssists)
+    matches!(action,Action::ToggleAssist(_)|Action::EnableSurvivalAssists|Action::ApplyAssistProfile(_))
 }
 fn discard_queued_assist(pending:&mut Option<Request>){
     if pending.as_ref().is_some_and(|r|is_assist_change(r.action)){*pending=None;}
@@ -538,7 +538,7 @@ mod mailbox_tests{
         Some(Request{action,target:None,queued:Instant::now()})
     }
     #[test] fn stop_discards_queued_assist_changes_only(){
-        for action in [Action::ToggleAssist(crate::assist::Mode::Ammo),Action::EnableSurvivalAssists]{
+        for action in [Action::ToggleAssist(crate::assist::Mode::Ammo),Action::EnableSurvivalAssists,Action::ApplyAssistProfile(5)]{
             let mut pending=request(action);
             discard_queued_assist(&mut pending);
             assert!(pending.is_none());

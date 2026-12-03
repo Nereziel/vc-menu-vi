@@ -143,6 +143,47 @@ fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>)->Result<(),&
 pub(crate) fn preferred(mode:Mode)->bool{
     config::selected_assists()&mode.bit()!=0
 }
+pub(crate) fn edit_preference(mode:Mode)->&'static str{
+    if mode.bit()&config::ASSIST_MASK==0{return "Vehicle-bound assists cannot be saved.";}
+    // Only the preference changes. Suppress any pending restore of this
+    // mode; never start/stop game maintenance from the UI thread.
+    cancel_restore(mode.bit());
+    match config::toggle_assist_preference(mode.bit()){
+        Some(true)=>"Preference ON. Apply preferences to affect this session.",
+        Some(false)=>"Preference OFF. Apply preferences to affect this session.",
+        None=>"Invalid assist preference.",
+    }
+}
+fn reconcile_profile(active:u8,desired:u8)->(u8,u8){
+    let desired=desired&config::ASSIST_MASK;
+    let retained=active&(!config::ASSIST_MASK|desired);
+    (retained,desired&!retained)
+}
+pub(crate) fn apply_profile(s:&Session<'_>,p:Player,expected:u8)->Result<&'static str,&'static str>{
+    if expected&!config::ASSIST_MASK!=0||config::selected_assists()!=expected{
+        return Err("Assist preferences changed; select Apply again.");
+    }
+    alive(s,p)?;
+    check_stop()?;
+    let now=Instant::now();
+    clear_stale(now,Some(p));
+    // Keep active matching modes and the unrelated pinned vehicle repair.
+    // Turning off resource modes changes local state only. Starting missing
+    // modes is staged through the existing checked restore scheduler.
+    let missing={
+        let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+        let (retained,missing)=reconcile_profile(state.as_ref().map_or(0,|a|a.mask),expected);
+        if retained==0{*state=None;}
+        else if let Some(active)=state.as_mut(){
+            active.mask=retained;
+            active.last_tick=now;
+        }
+        missing
+    };
+    RESTORE.lock().unwrap_or_else(|e|e.into_inner()).arm(p,missing,now);
+    if missing==0{Ok("Current resource assists match selected preferences.")}
+    else{Ok("Applying selected assists in sequence for this player.")}
+}
 pub(crate) fn toggle(s:&Session<'_>,p:Player,mode:Mode)->Result<&'static str,&'static str>{
     cancel_restore(mode.bit());
     {
@@ -212,7 +253,8 @@ pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'st
 // Consume the launch profile once, after normal native initialization.
 // The first player must remain stable for 600 ms. Manual changes suppress
 // the corresponding pending mode; a stop or a changed bound player cancels
-// the remainder. Nothing is rearmed after death or protagonist changes.
+// the remainder. After death or protagonist changes, only explicit Apply
+// preferences can arm a new plan for the confirmed current player.
 const RESTORE_STABLE:Duration=Duration::from_millis(600);
 #[derive(Default)]
 struct Restore{
@@ -225,6 +267,10 @@ impl Restore{
     }
     fn initialize(&mut self,mask:u8){
         if !self.initialized{self.initialized=true;self.remaining=mask&config::ASSIST_MASK;}
+    }
+    fn arm(&mut self,p:Player,mask:u8,now:Instant){
+        *self=Self{initialized:true,remaining:mask&config::ASSIST_MASK,
+            candidate:Some((p,now)),bound:Some(p),last_tick:Some(now),next:Some(now+MIN_SPACING)};
     }
     fn suppress(&mut self,launch:u8,mask:u8){
         self.initialize(launch);
@@ -268,6 +314,9 @@ fn restore_step(s:&Session<'_>,p:Option<Player>,now:Instant,paused:bool)->Option
     let earliest=STATE.lock().unwrap_or_else(|e|e.into_inner()).as_ref().map(|a|a.schedule.not_before);
     let job={
         let mut restore=RESTORE.lock().unwrap_or_else(|e|e.into_inner());
+        // A preference cleared after Apply was queued must not start a
+        // new mode. Edits never add modes to an in-progress restore plan.
+        restore.suppress(config::get().assists.mask,!config::selected_assists());
         if let Some(at)=earliest{restore.defer_until(at);}
         restore.plan(config::get().assists.mask,p,now,paused)
     };
@@ -286,8 +335,8 @@ fn restore_step(s:&Session<'_>,p:Option<Player>,now:Instant,paused:bool)->Option
         active.last_tick=completed;
     }
     Some(match result{
-        Ok(())=>format!("Restored saved assist: {}",mode.label()),
-        Err(e)=>format!("Saved {} not enabled: {e}",mode.label()),
+        Ok(())=>format!("Restored selected assist: {}",mode.label()),
+        Err(e)=>format!("Selected {} not enabled: {e}",mode.label()),
     })
 }
 
@@ -348,6 +397,41 @@ mod tests{
             assert_ne!(mode.bit()&config::ASSIST_MASK,0);
         }
         assert_eq!(Mode::VehicleRepair.bit()&config::ASSIST_MASK,0);
+    }
+    #[test] fn applying_profile_preserves_vehicle_and_skips_active_modes(){
+        let vehicle=Mode::VehicleRepair.bit();
+        for active in 0u8..=63{
+            for desired in 0u8..=config::ASSIST_MASK{
+                let (retained,missing)=reconcile_profile(active,desired);
+                assert_eq!(retained&vehicle,active&vehicle);
+                assert_eq!(retained&config::ASSIST_MASK,active&desired);
+                assert_eq!(missing,desired&!active);
+                assert_eq!(retained&missing,0);
+                assert_eq!((retained|missing)&config::ASSIST_MASK,desired);
+            }
+        }
+        assert_eq!(reconcile_profile(0,vehicle),(0,0));
+    }
+    #[test] fn explicit_profile_rearm_is_bound_to_confirmed_player(){
+        let now=Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:1};
+        let other=Player{character:2,..p};
+        let mask=Mode::Health.bit()|Mode::Ammo.bit();
+        let mut restore=Restore::new();
+        // Cancelled launch profile cannot silently rearm.
+        restore.suppress(mask,config::ASSIST_MASK);
+        assert_eq!(restore.plan(mask,Some(other),now,false),None);
+        // An explicit apply is bound immediately, even before first work.
+        restore.arm(p,mask,now);
+        assert_eq!(restore.plan(mask,Some(other),now+ms(300),false),None);
+        assert_eq!(restore.plan(mask,Some(p),now+ms(900),false),None);
+        // Explicit rearm for the other protagonist is allowed.
+        restore.arm(other,mask|Mode::VehicleRepair.bit(),now+ms(1000));
+        assert_eq!(restore.plan(mask,Some(other),now+ms(1599),false),None);
+        assert_eq!(restore.plan(mask,Some(other),now+ms(1600),false),Some((other,Mode::Health)));
+        restore.completed(now+ms(1600));
+        restore.suppress(mask,Mode::Ammo.bit());
+        assert_eq!(restore.plan(mask,Some(other),now+ms(1900),false),None);
     }
     #[test] fn launch_restore_waits_and_consumes_each_mode_once(){
         let now=Instant::now();
