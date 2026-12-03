@@ -35,8 +35,16 @@ pub(crate) fn key_label(code:u16)->&'static str{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum Theme{Vice,Midnight,Classic}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum Anchor{Left,Right}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct Settings {
     pub enabled:bool,
+    pub theme:Theme,
+    pub scale_percent:u16,
+    pub anchor:Anchor,
     pub capture_keys:bool,
     pub repeat_navigation:bool,
     pub repeat_delay_ms:u16,
@@ -60,7 +68,8 @@ pub(crate) struct Settings {
 }
 impl Default for Settings {
     fn default()->Self{
-        Self{enabled:true,capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
+        Self{enabled:true,theme:Theme::Vice,scale_percent:100,anchor:Anchor::Left,
+            capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
             repeat_interval_ms:75,double_confirm_weapon:true,double_confirm_spawn:true,confirmation_timeout_ms:5000,keys:DEFAULT_KEYS,fitness_saved:true,
             focus:true,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
             vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,nearby_vehicle_radius_m:6,buffs:true,weather_extra:false,diagnostics:true}
@@ -116,6 +125,7 @@ fn parse(data:&str)->Result<Settings,String>{
             (8,"nearby_vehicle_lock")=>20,(8,"nearby_vehicle_radius_m")=>21,(1,"buffs")=>22,
             (8,"nearby_vehicle_entry")=>23,
             (2,"double_confirm_weapon")=>24,(2,"double_confirm_spawn")=>25,(2,"confirmation_timeout_ms")=>26,(1,"weather_extra")=>27,
+            (2,"theme")=>28,(2,"scale_percent")=>29,(2,"anchor")=>30,
             _=>return Err(err("unknown setting")),
         };
         let bit=1u32<<slot;
@@ -150,6 +160,15 @@ fn parse(data:&str)->Result<Settings,String>{
             26=>settings.confirmation_timeout_ms=value.parse::<u16>().ok().filter(|v|(1000..=15000).contains(v))
                 .ok_or_else(||err("confirmation_timeout_ms must be 1000..15000"))?,
             27=>settings.weather_extra=boolean()?,
+            28=>settings.theme=match value.to_ascii_lowercase().as_str(){
+                "vice"=>Theme::Vice,"midnight"=>Theme::Midnight,"classic"=>Theme::Classic,
+                _=>return Err(err("theme must be vice, midnight or classic")),
+            },
+            29=>settings.scale_percent=value.parse::<u16>().ok().filter(|v|(75..=150).contains(v))
+                .ok_or_else(||err("scale_percent must be 75..150"))?,
+            30=>settings.anchor=match value.to_ascii_lowercase().as_str(){
+                "left"=>Anchor::Left,"right"=>Anchor::Right,_=>return Err(err("anchor must be left or right")),
+            },
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -218,6 +237,21 @@ mod tests{
         assert!(Settings::default().any());
         assert!(!Settings::experiments_off().any());
         assert!(Settings::default().vehicle_spawn&&Settings::default().forward_teleport);
+    }
+    #[test] fn appearance_defaults_and_validation(){
+        let defaults=Settings::default();
+        assert_eq!((defaults.theme,defaults.scale_percent,defaults.anchor),(Theme::Vice,100,Anchor::Left));
+        let s=parse("[menu]\ntheme=Midnight\nscale_percent=125\nanchor=RIGHT").unwrap();
+        assert_eq!((s.theme,s.scale_percent,s.anchor),(Theme::Midnight,125,Anchor::Right));
+        assert_eq!(parse("[menu]\ntheme=classic\nscale_percent=75").unwrap().theme,Theme::Classic);
+        assert_eq!(parse("[menu]\nscale_percent=150").unwrap().scale_percent,150);
+        for data in [
+            "[menu]\nscale_percent=74","[menu]\nscale_percent=151","[menu]\nscale_percent=1.5",
+            "[menu]\ntheme=unknown","[menu]\nanchor=middle","[menu]\ntheme=vice\ntheme=classic",
+            "[features]\nscale_percent=100","[menu]\nanchor=left\nanchor=right",
+        ]{assert!(parse(data).is_err(),"{data}");}
+        let recovered=fail("invalid").settings;
+        assert_eq!((recovered.theme,recovered.scale_percent,recovered.anchor),(Theme::Vice,100,Anchor::Left));
     }
     #[test] fn additional_weather_is_explicit_opt_in(){
         assert!(!Settings::default().weather_extra);

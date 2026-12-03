@@ -40,7 +40,9 @@ The redesigned menu uses a dark Vice-inspired palette, gradient banner, player b
 breadcrumb/target context, selected-row accent, right-aligned values, separate ON/OFF
 indicators, and distinct read-only/disabled rows. The window height adapts to the number
 of visible entries (up to nine); it stays within the host when there is enough room.
-Text is ellipsized within its own bounds and the status area is wrapped.
+Text is ellipsized within its own bounds and the status area is wrapped. Three built-in
+themes, uniform 75–150% scaling and left/right anchoring are configurable in the INI.
+The same scaled coordinates are used for rendering and mouse hit testing.
 Mouse clicks on the two adjustment arrows edit the highlighted field; the remaining
 row area retains normal selection/confirmation. Mouse clicks must match the painted
 page and player. GDI fonts are cached on the UI thread, and repainting uses a temporary
@@ -58,8 +60,8 @@ capture, set `[menu]` / `capture_keys = false` in `vc-menu-vi.ini` before launch
 normal Windows keyboard input; raw input, DirectInput, controller input and emulator
 specific paths may still require separate testing. Windows may silently remove a timed-out
 low-level hook; restart with capture disabled if keyboard navigation stops.
-Fullscreen-exclusive
-display, controller support and DPI scaling are not implemented.
+Fullscreen-exclusive display, controller support and automatic per-monitor DPI handling
+are not implemented. Manual scale_percent changes the menu only, not host DPI.
 
 ## Optional configuration
 
@@ -68,6 +70,9 @@ display, controller support and DPI scaling are not implemented.
 ```ini
 [menu]
 enabled = true
+theme = vice
+scale_percent = 100
+anchor = left
 capture_keys = true
 repeat_navigation = true
 repeat_delay_ms = 350
@@ -104,6 +109,8 @@ diagnostics = true
 ```
 
 `enabled = false` keeps System32 DXGI forwarding but skips trainer initialization, including the UI, keyboard hook and native discovery. `capture_keys = false` keeps the menu available through polling; navigation keys are not intercepted. Both settings default to `true` when absent, including in older INI files containing only `[experiments]`. All runtime switches are configured in the INI rather than environment variables.
+
+Appearance keys under `[menu]`: `theme = vice | midnight | classic` (pink/violet, neutral/violet, blue; default vice), `scale_percent = 75..150` (integer, default 100), and `anchor = left | right` (default left). Theme/anchor names are case-insensitive. Missing keys retain the previous design at 100% on the left. Font sizes, hit areas, row geometry and the buffered client scale together; positions use the selected edge of the foreground host window, including monitors with negative coordinates. Large scales may exceed a very small host window; choose a lower percentage. Appearance changes apply after restarting the host and require no rebuild. Invalid or duplicate settings follow the existing whole-file recovery policy.
 
 `repeat_navigation = false` makes directional navigation single-press. `repeat_delay_ms` (100–2000) sets the delay before repeat and `repeat_interval_ms` (40–1000) sets the interval. The defaults are 350/75 ms; actual timing is limited by UI polling and scheduling.
 
