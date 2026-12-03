@@ -55,6 +55,7 @@ pub(crate) struct Settings {
     pub nearby_vehicle_entry:bool,
     pub nearby_vehicle_radius_m:u8,
     pub buffs:bool,
+    pub weather_extra:bool,
     pub diagnostics:bool,
 }
 impl Default for Settings {
@@ -62,17 +63,17 @@ impl Default for Settings {
         Self{enabled:true,capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
             repeat_interval_ms:75,double_confirm_weapon:true,double_confirm_spawn:true,confirmation_timeout_ms:5000,keys:DEFAULT_KEYS,fitness_saved:true,
             focus:true,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
-            vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,nearby_vehicle_radius_m:6,buffs:true,diagnostics:true}
+            vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,nearby_vehicle_radius_m:6,buffs:true,weather_extra:false,diagnostics:true}
     }
 }
 impl Settings {
-    pub(crate) fn experiments_off()->Self{Self{fitness_saved:false,focus:false,infinite_clip:false,buffs:false,diagnostics:false,..Self::default()}}
+    pub(crate) fn experiments_off()->Self{Self{fitness_saved:false,focus:false,infinite_clip:false,buffs:false,weather_extra:false,diagnostics:false,..Self::default()}}
     pub(crate) fn confirmation_timeout(self)->std::time::Duration{
         std::time::Duration::from_millis(u64::from(self.confirmation_timeout_ms))
     }
     pub(crate) fn any(self)->bool{
         self.fitness_saved||self.focus||
-        self.infinite_clip||self.buffs||self.diagnostics
+        self.infinite_clip||self.buffs||self.weather_extra||self.diagnostics
     }
 }
 struct Loaded {settings:Settings,warning:Option<String>}
@@ -114,7 +115,7 @@ fn parse(data:&str)->Result<Settings,String>{
             (4,name)=>13+KEY_FIELDS.iter().position(|&k|k==name).ok_or_else(||err("unknown key binding"))?,
             (8,"nearby_vehicle_lock")=>20,(8,"nearby_vehicle_radius_m")=>21,(1,"buffs")=>22,
             (8,"nearby_vehicle_entry")=>23,
-            (2,"double_confirm_weapon")=>24,(2,"double_confirm_spawn")=>25,(2,"confirmation_timeout_ms")=>26,
+            (2,"double_confirm_weapon")=>24,(2,"double_confirm_spawn")=>25,(2,"confirmation_timeout_ms")=>26,(1,"weather_extra")=>27,
             _=>return Err(err("unknown setting")),
         };
         let bit=1u32<<slot;
@@ -148,6 +149,7 @@ fn parse(data:&str)->Result<Settings,String>{
             25=>settings.double_confirm_spawn=boolean()?,
             26=>settings.confirmation_timeout_ms=value.parse::<u16>().ok().filter(|v|(1000..=15000).contains(v))
                 .ok_or_else(||err("confirmation_timeout_ms must be 1000..15000"))?,
+            27=>settings.weather_extra=boolean()?,
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -216,6 +218,16 @@ mod tests{
         assert!(Settings::default().any());
         assert!(!Settings::experiments_off().any());
         assert!(Settings::default().vehicle_spawn&&Settings::default().forward_teleport);
+    }
+    #[test] fn additional_weather_is_explicit_opt_in(){
+        assert!(!Settings::default().weather_extra);
+        assert!(!Settings::experiments_off().weather_extra);
+        assert!(parse("[experiments]\nweather_extra=true").unwrap().weather_extra);
+        assert!(!parse("[experiments]\nweather_extra=false").unwrap().weather_extra);
+        assert!(parse("[features]\nweather_extra=true").is_err());
+        assert!(parse("[experiments]\nweather_extra=true\nweather_extra=false").is_err());
+        assert!(parse("[experiments]\nweather_extra=1").is_err());
+        assert!(!fail("invalid").settings.weather_extra);
     }
     #[test] fn retired_capture_flag_is_accepted_but_has_no_effect(){
         assert_eq!(parse("[experiments]\nfitness_native=true").unwrap(),Settings::default());

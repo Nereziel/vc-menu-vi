@@ -90,6 +90,10 @@ const WEATHER_PREV:u64=0x4358CD16B414BD51;
 const WEATHER_NEXT:u64=0x09D5557CAEFDE2C9;
 const WEATHER_CLEAR_OVERRIDE:u64=0x9001C33C7F5C670E;
 const WEATHER_CLEAR_PERSIST:u64=0xECE1B51627A201A3;
+// Optional zero-argument scalar readers, corroborated in Scarlett NativeDB.
+const WEATHER_RAIN:u64=0x3ECFDDB46CE4A0B3;
+const WEATHER_WIND:u64=0xFBEEAF5B004818B1;
+const WEATHER_SNOW:u64=0xBE41E8F6E1A28D8F;
 
 // Restrict the choices to presets with distinct upstream gameplay readbacks.
 // The request's JOAAT key and the resolved weather hash are not interchangeable.
@@ -107,7 +111,15 @@ impl Weather {
         sample.contains(&self.keys().1)
     }
 }
-
+// ScriptHook VI generated trainer_data.inc contains these named script keys.
+// Neither has a verified resolved weather hash; never guess one.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ExtraWeather{Thunderstorm,Hurricane}
+impl ExtraWeather{
+    fn key(self)->u32{
+        match self{Self::Thunderstorm=>0x7C1C4A13,Self::Hurricane=>0x320D0951}
+    }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
     Health,Stamina,Vitals,Focus,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
@@ -118,7 +130,7 @@ pub(crate) enum Action {
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,WaypointAt(teleport::WaypointKey),InspectWaypoint,ClearWaypoint(teleport::WaypointKey),ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
-    InspectWeather,SetWeather(Weather),ClearWeather,
+    InspectWeather,SetWeather(Weather),TestWeather(ExtraWeather),ClearWeather,
     RefillAllVitals,TestAllBuffs(bool),BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
 }
 impl Action {
@@ -128,6 +140,7 @@ impl Action {
             Self::SetFitness(..)|Self::MaxFitness(..)=>cfg.fitness_saved,
             Self::Focus|Self::InspectFocus=>cfg.focus,
             Self::TestAllBuffs(_)=>cfg.buffs,
+            Self::TestWeather(_)=>cfg.weather_extra,
             Self::Forward=>cfg.forward_teleport,
             Self::TestInfiniteClip(_)=>cfg.infinite_clip,
             Self::AcquireWeapon(_)=>cfg.weapon_acquisition,
@@ -217,6 +230,8 @@ impl Action {
             Self::SetWeather(Weather::Sunny)=>"Set sunny weather",
             Self::SetWeather(Weather::Overcast)=>"Set overcast weather",
             Self::SetWeather(Weather::Fog)=>"Set foggy weather",
+            Self::TestWeather(ExtraWeather::Thunderstorm)=>"Request thunderstorm (test)",
+            Self::TestWeather(ExtraWeather::Hurricane)=>"Request hurricane (test)",
             Self::ClearWeather=>"Clear weather override",
         }
     }
@@ -282,7 +297,7 @@ impl Action {
             Self::InspectClock=>&[CLOCK_HOUR,CLOCK_MINUTE],
             Self::Noon|Self::Midnight|Self::SetClock(..)=>&[CLOCK_HOUR,CLOCK_MINUTE,CLOCK_SET],
             Self::InspectWeather=>&[WEATHER_PREV,WEATHER_NEXT],
-            Self::SetWeather(_)=>&[WEATHER_SET,WEATHER_PREV,WEATHER_NEXT],
+            Self::SetWeather(_)|Self::TestWeather(_)=>&[WEATHER_SET,WEATHER_PREV,WEATHER_NEXT],
             Self::ClearWeather=>&[WEATHER_CLEAR_OVERRIDE,WEATHER_CLEAR_PERSIST,WEATHER_PREV,WEATHER_NEXT],
         }
     }
@@ -1002,36 +1017,77 @@ fn set_clock(s:&Session<'_>,p:Player,hour:u8,minute:u8)->Result<&'static str,&'s
     if read_clock(s,p)?==[hour,minute]{Ok("Selected game time verified.")}
     else{Err("Game time request issued; immediate readback differs.")}
 }
-pub(crate) type WeatherSample=[u32;2];
+#[derive(Clone,Copy)]
+pub(crate) struct WeatherSample{
+    hashes:[u32;2],
+    // Optional raw readings: no assumptions about units or normalized ranges.
+    metrics:[Option<f32>;3],
+}
 type WeatherView=Option<(Player,WeatherSample,std::time::Instant)>;
 static WEATHER_VIEW:std::sync::Mutex<WeatherView>=std::sync::Mutex::new(None);
 fn invalidate_weather(){
     *WEATHER_VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
 }
+fn weather_hashes(s:&Session<'_>,p:Player)->Result<[u32;2],&'static str>{
+    s.check_player(p)?;
+    let hashes=[s.scalar(WEATHER_PREV,&[])?,s.scalar(WEATHER_NEXT,&[])?];
+    s.check_player(p)?;
+    if hashes.contains(&0)||hashes.contains(&u32::MAX){return Err("Weather state unavailable.");}
+    Ok(hashes)
+}
+fn valid_weather_metric(v:f32)->bool{
+    // Reject malformed/extreme readback, not a claimed game-defined cap.
+    (0.0..=1000.0).contains(&v)
+}
 pub(crate) fn weather_values(s:&Session<'_>,p:Player)->Result<WeatherSample,&'static str>{
+    let hashes=weather_hashes(s,p)?;
+    let metrics=[WEATHER_RAIN,WEATHER_WIND,WEATHER_SNOW].map(|hash|
+        s.preflight(&[hash]).and_then(|_|s.float(hash,&[])).ok().filter(|v|valid_weather_metric(*v)));
     s.check_player(p)?;
-    let sample=[s.scalar(WEATHER_PREV,&[])?,s.scalar(WEATHER_NEXT,&[])?];
-    s.check_player(p)?;
-    if sample.contains(&0)||sample.contains(&u32::MAX){return Err("Weather state unavailable.");}
-    Ok(sample)
+    Ok(WeatherSample{hashes,metrics})
 }
 pub(crate) fn publish_weather(p:Player,sample:Option<WeatherSample>){
     let mut view=WEATHER_VIEW.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(sample)=sample{*view=Some((p,sample,std::time::Instant::now()));}
     else if view.as_ref().is_some_and(|(player,_,_)|*player==p){*view=None;}
 }
-fn read_weather(s:&Session<'_>,p:Player)->Result<WeatherSample,&'static str>{
-    let sample=weather_values(s,p)?;
-    publish_weather(p,Some(sample));
-    Ok(sample)
+fn read_weather(s:&Session<'_>,p:Player)->Result<[u32;2],&'static str>{
+    // Manual setters depend only on the already-required hash getters. A new
+    // write discards old metrics; the visible page will sample them again.
+    let hashes=weather_hashes(s,p)?;
+    publish_weather(p,Some(WeatherSample{hashes,metrics:[None;3]}));
+    Ok(hashes)
+}
+fn sampled_weather(player:Option<Player>)->Option<WeatherSample>{
+    (*WEATHER_VIEW.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|(p,_,at)|Some(*p)==player&&at.elapsed()<std::time::Duration::from_secs(5))
+        .map(|(_,sample,_)|sample)
+}
+fn weather_name(hash:u32)->String{
+    match hash{
+        0x57F53C65=>"Sunny".into(),
+        0x5EBC0DF0=>"Overcast".into(),
+        0x9033FF87=>"Fog".into(),
+        _=>format!("0x{hash:08X}"),
+    }
 }
 pub(crate) fn weather_label(player:Option<Player>)->String{
-    let sample=(*WEATHER_VIEW.lock().unwrap_or_else(|e|e.into_inner()))
-        .filter(|(p,_,at)|Some(*p)==player&&at.elapsed()<std::time::Duration::from_secs(30));
-    match sample{
-        Some((_,[prev,next],_))=>format!("Sample: {prev:08X} -> {next:08X}"),
-        None=>"Weather sample: refresh first".into(),
-    }
+    sampled_weather(player).map_or("Weather: waiting for sample".into(),|v|{
+        let [prev,next]=v.hashes;
+        if prev==next{format!("Weather: {}",weather_name(prev))}
+        else{format!("Weather: {} -> {}",weather_name(prev),weather_name(next))}
+    })
+}
+pub(crate) fn weather_raw_label(player:Option<Player>)->String{
+    sampled_weather(player).map_or("Weather hashes: unavailable".into(),|v|{
+        let [prev,next]=v.hashes;
+        format!("Hashes: {prev:08X} -> {next:08X}")
+    })
+}
+pub(crate) fn weather_metrics_label(player:Option<Player>)->String{
+    let [rain,wind,snow]=sampled_weather(player).map_or([None;3],|v|v.metrics)
+        .map(|v|v.map_or("?".into(),|value|format!("{value:.2}")));
+    format!("Rain {rain} | Wind {wind} | Snow {snow}")
 }
 fn set_weather(s:&Session<'_>,p:Player,weather:Weather)->Result<&'static str,&'static str>{
     invalidate_weather();
@@ -1049,6 +1105,21 @@ fn set_weather(s:&Session<'_>,p:Player,weather:Weather)->Result<&'static str,&'s
     }else{
         Err("Weather requested; expected hash not observed yet.")
     }
+}
+fn test_weather(s:&Session<'_>,p:Player,weather:ExtraWeather)->Result<&'static str,&'static str>{
+    invalidate_weather();
+    let before=read_weather(s,p)?;
+    s.check_player(p)?;
+    invalidate_weather();
+    // Exactly the same seven-cell form used by the confirmed presets.
+    // These are one-shot candidate requests, never repeated automatically.
+    let key=weather.key();
+    s.call(WEATHER_SET,&[u64::from(key),1,1,0,0,0,1],0)?;
+    let after=read_weather(s,p).map_err(|_|"Test weather requested; readback unavailable.")?;
+    crate::experiments::note(format!("Weather test {key:08X}: {:08X}/{:08X} -> {:08X}/{:08X}",
+        before[0],before[1],after[0],after[1]));
+    if before==after{Err("Test weather requested; hashes unchanged.")}
+    else{Ok("Test request issued; hashes changed, type unverified.")}
 }
 fn clear_weather(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
     invalidate_weather();
@@ -1398,10 +1469,11 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::Midnight=>set_clock(s,p,0,0),
         Action::InspectWeather=>{
             invalidate_weather();
-            read_weather(s,p)?;
-            Ok("Weather transition hashes sampled.")
+            publish_weather(p,Some(weather_values(s,p)?));
+            Ok("Weather hashes and available metrics sampled.")
         },
         Action::SetWeather(weather)=>set_weather(s,p,weather),
+        Action::TestWeather(weather)=>test_weather(s,p,weather),
         Action::ClearWeather=>clear_weather(s,p),
     }
 }
@@ -1611,6 +1683,28 @@ mod tests{
         }
         assert!(!Action::ClearWeather.experimental());
         assert_eq!(Action::ClearWeather.required().len(),4);
+    }
+    #[test] fn weather_labels_only_name_confirmed_resolved_hashes(){
+        assert_eq!(weather_name(0x57F53C65),"Sunny");
+        assert_eq!(weather_name(0x5EBC0DF0),"Overcast");
+        assert_eq!(weather_name(0x9033FF87),"Fog");
+        assert_eq!(weather_name(0x614A1F91),"0x614A1F91");
+        assert_eq!(weather_name(0x7C1C4A13),"0x7C1C4A13");
+        for (weather,key) in [(ExtraWeather::Thunderstorm,0x7C1C4A13),(ExtraWeather::Hurricane,0x320D0951)]{
+            assert_eq!(weather.key(),key);
+            let action=Action::TestWeather(weather);
+            assert!(action.experimental());
+            assert!(!action.allowed(config::Settings::default()));
+            assert!(action.allowed(config::Settings{weather_extra:true,..config::Settings::experiments_off()}));
+            assert_eq!(action.required(),Action::SetWeather(Weather::Sunny).required());
+        }
+        assert!(valid_weather_metric(0.0));
+        assert!(valid_weather_metric(1.0));
+        assert!(!valid_weather_metric(-1.0));
+        assert!(!valid_weather_metric(f32::NAN));
+        assert!(!valid_weather_metric(f32::INFINITY));
+        assert!(!Action::InspectWeather.required().contains(&WEATHER_RAIN));
+        assert!(!Action::SetWeather(Weather::Sunny).required().contains(&WEATHER_WIND));
     }
     #[test] fn scarlett_vehicle_health_is_normalized(){
         assert!(normalized_vehicle_health(0.0));

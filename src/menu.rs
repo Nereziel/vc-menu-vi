@@ -1,5 +1,5 @@
 //! Compact, categorized, in-process Win32 UI. Insert is the default toggle key.
-use crate::{acquisition,assist,cash,config,equipment,experiments,input,native,spawn,stats,teleport,trainer::{self,Action,Weather},vehicle_catalog};
+use crate::{acquisition,assist,cash,config,equipment,experiments,input,native,spawn,stats,teleport,trainer::{self,Action,Weather,ExtraWeather},vehicle_catalog};
 use std::{cell::Cell,sync::{Mutex,OnceLock}};
 use std::time::{Duration,Instant};
 use windows_sys::Win32::{
@@ -20,7 +20,7 @@ const HEIGHT:i32=FIRST+ROW*9+90;
 // mouse click must still belong to the exact visible foreground host.
 thread_local!{static MOUSE_HOST:Cell<usize>=const{Cell::new(0)};}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,HealthEditor,Assists,Statistics,CapacityTools,Fitness,Cash,Vehicle,VehicleMaintenance,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,WaypointManager,Equipment,AmmoPools,World,Weather,Experiments,FocusTest,WeaponCatalog,VehicleSpawn,ClipTest }
+enum Page { Home,Player,HealthEditor,Assists,Statistics,CapacityTools,Fitness,Cash,Vehicle,VehicleMaintenance,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,WaypointManager,Equipment,AmmoPools,World,Weather,WeatherTest,Experiments,FocusTest,WeaponCatalog,VehicleSpawn,ClipTest }
 impl Page {
     fn protection_scope(self)->Option<trainer::ProtectionScope>{
         match self{
@@ -36,7 +36,7 @@ impl Page {
             Self::VehicleStatus=>Some(stats::ReadScope::VehicleStatus),
             Self::VehicleSeats=>Some(stats::ReadScope::Seats),
             Self::World=>Some(stats::ReadScope::Clock),
-            Self::Weather=>Some(stats::ReadScope::Weather),
+            Self::Weather|Self::WeatherTest=>Some(stats::ReadScope::Weather),
             Self::Cash=>Some(stats::ReadScope::Cash),
             Self::Coordinates=>Some(stats::ReadScope::Position),
             Self::WaypointManager=>Some(stats::ReadScope::Waypoint),
@@ -56,16 +56,17 @@ impl Page {
             Self::WeaponCatalog|Self::ClipTest=>Self::Equipment,
             Self::AmmoPools=>Self::Equipment,
             Self::Weather=>Self::World,
+            Self::WeatherTest=>Self::Weather,
         })
     }
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",Self::CapacityTools=>"Capacity shortcuts",
             Self::HealthEditor=>"Health / appearance",Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FocusTest=>"Special ability test",Self::WeaponCatalog=>"Weapon catalog",Self::VehicleSpawn=>"Spawn vehicle",Self::ClipTest=>"No reload test",
-            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance",Self::VehicleProtection=>"Vehicle access / protection",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport & waypoints",Self::WaypointManager=>"Waypoint manager",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather"}
+            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance",Self::VehicleProtection=>"Vehicle access / protection",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport & waypoints",Self::WaypointManager=>"Waypoint manager",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather",Self::WeatherTest=>"Extra weather (test)"}
     }
 }
 #[derive(Clone,Copy)]
-enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,HealthInfo,HealthTarget,ApplyHealth,SeatCurrent,SeatChoice,SeatInfo,ApplySeat,VehicleModelInfo,VehicleHealthInfo(u8),VehicleSpeedInfo,VehicleLockInfo,VehicleDamageInfo,
+enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,WeatherMetrics,WeatherRaw,HealthInfo,HealthTarget,ApplyHealth,SeatCurrent,SeatChoice,SeatInfo,ApplySeat,VehicleModelInfo,VehicleHealthInfo(u8),VehicleSpeedInfo,VehicleLockInfo,VehicleDamageInfo,
     Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,WaypointInfo,WaypointDistance,GoWaypoint,ClearWaypoint,
     FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,AmmoPoolChoice,AmmoPoolInfo,ReserveTarget,ApplyReserve,MaxSelectedPool,AcquireWeapon,EquipWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
     ExportLog,Back }
@@ -120,9 +121,12 @@ const AMMO_POOLS:&[Item]=&[Item::Action(Action::InspectAmmoPools),Item::AmmoPool
     Item::ReserveTarget,Item::ApplyReserve,Item::MaxSelectedPool,Item::Back];
 const WORLD:&[Item]=&[Item::Action(Action::InspectClock),Item::ClockInfo,Item::ClockHour,Item::ClockMinute,
     Item::ApplyClock,Item::Action(Action::Noon),Item::Action(Action::Midnight),Item::Page(Page::Weather),Item::Back];
-const WEATHER:&[Item]=&[Item::Action(Action::InspectWeather),Item::WeatherInfo,
+const WEATHER:&[Item]=&[Item::Action(Action::InspectWeather),Item::WeatherInfo,Item::WeatherMetrics,
     Item::Action(Action::SetWeather(Weather::Sunny)),Item::Action(Action::SetWeather(Weather::Overcast)),
-    Item::Action(Action::SetWeather(Weather::Fog)),Item::Action(Action::ClearWeather),Item::Back];
+    Item::Action(Action::SetWeather(Weather::Fog)),Item::Action(Action::ClearWeather),Item::Page(Page::WeatherTest),Item::Back];
+const WEATHER_TEST:&[Item]=&[Item::Action(Action::InspectWeather),Item::WeatherInfo,Item::WeatherRaw,Item::WeatherMetrics,
+    Item::Action(Action::TestWeather(ExtraWeather::Thunderstorm)),Item::Action(Action::TestWeather(ExtraWeather::Hurricane)),
+    Item::Action(Action::ClearWeather),Item::Back];
 fn page_allowed(page:Page,cfg:config::Settings)->bool{
     match page {
         Page::Experiments=>cfg.any(),
@@ -130,6 +134,7 @@ fn page_allowed(page:Page,cfg:config::Settings)->bool{
         Page::FocusTest=>cfg.focus,
         Page::VehicleSpawn=>cfg.vehicle_spawn,
         Page::ClipTest=>cfg.infinite_clip,
+        Page::WeatherTest=>cfg.weather_extra,
         _=>true,
     }
 }
@@ -148,6 +153,7 @@ static HEALTH_EDITOR_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static EQUIPMENT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static WEAPON_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static TELEPORT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
+static WEATHER_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 const HIDDEN_PAGE:&[Item]=&[Item::Back];
 fn items(p:Page)->&'static [Item] {
     let cfg=config::get();
@@ -159,7 +165,7 @@ fn items(p:Page)->&'static [Item] {
         Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
         Page::Player=>PLAYER_ROWS.get_or_init(||PLAYER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::HealthEditor=>HEALTH_EDITOR_ROWS.get_or_init(||HEALTH_EDITOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>VEHICLE_MAINTENANCE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
         Page::FocusTest=>FOCUS_TEST,Page::WeaponCatalog=>WEAPON_ROWS.get_or_init(||WEAPON_CATALOG.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleSpawn=>VEHICLE_SPAWN,Page::ClipTest=>CLIP_TEST,
-        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT_ROWS.get_or_init(||TELEPORT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::WaypointManager=>WAYPOINT_MANAGER,Page::Equipment=>EQUIPMENT_ROWS.get_or_init(||EQUIPMENT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER
+        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT_ROWS.get_or_init(||TELEPORT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::WaypointManager=>WAYPOINT_MANAGER,Page::Equipment=>EQUIPMENT_ROWS.get_or_init(||EQUIPMENT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER_ROWS.get_or_init(||WEATHER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::WeatherTest=>WEATHER_TEST
     }
 }
 // Restore the actual submenu entry, not its index in the unfiltered list.
@@ -487,7 +493,7 @@ impl Nav {
                 }
             },
             Item::ApplyClock=>{if self.row(Item::ApplyClock).1{if let Some([h,min])=self.clock_draft{native::submit(Action::SetClock(h,min));self.clock_draft=None;}}},
-            Item::CashStep|Item::CashAmount|Item::ClockInfo|Item::ClockHour|Item::ClockMinute|Item::WeatherInfo|Item::HealthInfo|Item::HealthTarget=>{},
+            Item::CashStep|Item::CashAmount|Item::ClockInfo|Item::ClockHour|Item::ClockMinute|Item::WeatherInfo|Item::WeatherMetrics|Item::WeatherRaw|Item::HealthInfo|Item::HealthTarget=>{},
             Item::SpawnVehicle=>{
                 if self.row(Item::SpawnVehicle).1{
                     if let Some((p,i))=self.player.zip(self.selected_vehicle()){
@@ -691,6 +697,8 @@ impl Nav {
             Item::HealthTarget=>(self.selected_health().map_or("Maximum health: refresh first".into(),|(value,_)|format!("Maximum health: {value}  < >")),self.selected_health().is_some()&&native::has_all(Action::SetMaxHealth(200,100).required())),
             Item::ApplyHealth=>(self.selected_health().map_or("Apply max health and refill".into(),|(value,_)|format!("Apply max health {value} and refill")),self.selected_health().is_some_and(|(value,expected)|trainer::valid_health_target(value)&&self.row(Item::Action(Action::SetMaxHealth(value,expected))).1)),
             Item::WeatherInfo=>(trainer::weather_label(self.player),false),
+            Item::WeatherMetrics=>(trainer::weather_metrics_label(self.player),false),
+            Item::WeatherRaw=>(trainer::weather_raw_label(self.player),false),
             Item::ClockInfo=>(trainer::sampled_clock(self.player).map_or("Game clock: waiting for sample".into(),|[h,min]|format!("Sampled game time: {h:02}:{min:02}")),false),
             Item::ClockHour=>(self.selected_clock().map_or("Selected hour: unavailable".into(),|[h,_]|format!("Selected hour: {h:02}  < >")),self.selected_clock().is_some()),
             Item::ClockMinute=>(self.selected_clock().map_or("Selected minute: unavailable".into(),|[_,min]|format!("Selected minute: {min:02}  < >")),self.selected_clock().is_some()),
@@ -1049,7 +1057,7 @@ mod config_menu_tests{
             (Page::Home,HOME),(Page::Player,PLAYER),(Page::Statistics,STATS),
             (Page::Vehicle,VEHICLE),(Page::VehicleMaintenance,VEHICLE_MAINTENANCE),(Page::VehicleProtection,VEHICLE_PROTECTION),(Page::VehicleSpawn,VEHICLE_SPAWN),
             (Page::Teleport,TELEPORT),(Page::Equipment,EQUIPMENT),
-            (Page::World,WORLD),(Page::Experiments,EXPERIMENTS),
+            (Page::World,WORLD),(Page::Weather,WEATHER),(Page::Experiments,EXPERIMENTS),
         ]{
             for (index,item) in rows.iter().enumerate(){
                 if let Item::Page(child)=*item{
@@ -1077,6 +1085,7 @@ mod config_menu_tests{
             (Page::VehicleSeats,stats::ReadScope::Seats),
             (Page::World,stats::ReadScope::Clock),
             (Page::Weather,stats::ReadScope::Weather),
+            (Page::WeatherTest,stats::ReadScope::Weather),
             (Page::Cash,stats::ReadScope::Cash),
             (Page::Coordinates,stats::ReadScope::Position),
             (Page::WaypointManager,stats::ReadScope::Waypoint),
@@ -1093,10 +1102,24 @@ mod config_menu_tests{
         assert_eq!(selection.slot,0);
     }
     #[test] fn basic_pages_fit_fixed_window(){
-        for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WAYPOINT_MANAGER,WORLD,WEATHER]{
+        for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WAYPOINT_MANAGER,WORLD,WEATHER,WEATHER_TEST]{
             assert!(page.len()<=9);
         }
         assert!(page_allowed(Page::HealthEditor,config::Settings::default()));
+    }
+    #[test] fn extra_weather_hidden_unless_explicitly_enabled(){
+        let off=config::Settings::default();
+        let on=config::Settings{weather_extra:true,..off};
+        assert!(!page_allowed(Page::WeatherTest,off));
+        assert!(page_allowed(Page::WeatherTest,on));
+        assert_eq!(WEATHER.iter().filter(|&&item|visible(item,off)).count(),8);
+        assert_eq!(WEATHER.iter().filter(|&&item|visible(item,on)).count(),9);
+        assert_eq!(Page::WeatherTest.parent(),Some(Page::Weather));
+        for weather in [ExtraWeather::Thunderstorm,ExtraWeather::Hurricane]{
+            let action=Item::Action(Action::TestWeather(weather));
+            assert!(!visible(action,off));
+            assert!(visible(action,on));
+        }
     }
     #[test] fn hidden_by_default_and_independent_menu_groups(){
         let off=config::Settings::experiments_off();
