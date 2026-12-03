@@ -80,7 +80,7 @@ impl Page {
     }
     fn read_scope(self)->Option<stats::ReadScope>{
         match self{
-            Self::Statistics=>Some(stats::ReadScope::Capacity),
+            Self::Statistics|Self::CapacityTools=>Some(stats::ReadScope::Capacity),
             Self::HealthEditor=>Some(stats::ReadScope::Health),
             Self::VehicleStatus=>Some(stats::ReadScope::VehicleStatus),
             Self::VehicleSeats=>Some(stats::ReadScope::Seats),
@@ -98,11 +98,11 @@ impl Page {
             Self::Player|Self::Statistics|Self::Vehicle|Self::Teleport|Self::Equipment|Self::World|Self::Experiments=>Self::Home,
             Self::Assists|Self::HealthEditor=>Self::Player,
             Self::AssistProfile=>Self::Assists,
-            Self::Cash|Self::CapacityTools=>Self::Statistics,
+            Self::Cash|Self::CapacityTools|Self::Fitness=>Self::Statistics,
             Self::VehicleMaintenance|Self::VehicleProtection|Self::VehicleSpawn=>Self::Vehicle,
             Self::VehicleSeats|Self::VehicleStatus=>Self::VehicleProtection,
             Self::Locations|Self::Coordinates|Self::WaypointManager=>Self::Teleport,
-            Self::Fitness|Self::FocusTest=>Self::Experiments,
+            Self::FocusTest=>Self::Experiments,
             Self::WeaponCatalog|Self::ClipTest=>Self::Equipment,
             Self::AmmoPools=>Self::Equipment,
             Self::Weather=>Self::World,
@@ -111,8 +111,8 @@ impl Page {
     }
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",Self::CapacityTools=>"Capacity shortcuts",
-            Self::HealthEditor=>"Health / appearance",Self::Assists=>"Automatic assists",Self::AssistProfile=>"Assist preferences",Self::Experiments=>"Experiments / Diagnostics",Self::FocusTest=>"Special ability test",Self::WeaponCatalog=>"Weapon catalog",Self::VehicleSpawn=>"Spawn vehicle",Self::ClipTest=>"No reload test",
-            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance",Self::VehicleProtection=>"Vehicle access / protection",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport & waypoints",Self::WaypointManager=>"Waypoint manager",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather",Self::WeatherTest=>"Extra weather (test)"}
+            Self::HealthEditor=>"Health / appearance",Self::Assists=>"Automatic assists",Self::AssistProfile=>"Assist preferences",Self::Experiments=>"Experiments / Diagnostics",Self::FocusTest=>"Special ability diagnostics",Self::WeaponCatalog=>"Weapon catalog",Self::VehicleSpawn=>"Spawn vehicle",Self::ClipTest=>"No reload test",
+            Self::Fitness=>"Fitness levels (saved)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance",Self::VehicleProtection=>"Vehicle access / protection",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport & waypoints",Self::WaypointManager=>"Waypoint manager",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather",Self::WeatherTest=>"Extra weather (test)"}
     }
 }
 #[derive(Clone,Copy)]
@@ -122,7 +122,7 @@ enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),Max
     AssistPreference(assist::Mode),ApplyAssistProfile,SaveToggles,AutoSync,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
-const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),Item::Action(Action::Focus),
+const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),
     Item::Action(Action::TestAllBuffs(true)),Item::Action(Action::TestAllBuffs(false)),
     Item::Action(Action::TogglePlayerDamageProtection),Item::Action(Action::ClearWanted),
     Item::Page(Page::HealthEditor),Item::Page(Page::Assists),Item::Back];
@@ -138,11 +138,11 @@ const ASSIST_PROFILE:&[Item]=&[
     Item::AssistPreference(assist::Mode::Wanted),Item::AssistPreference(assist::Mode::Ammo),
     Item::AssistPreference(assist::Mode::Vitals),Item::ApplyAssistProfile,
     Item::SaveToggles,Item::AutoSync,Item::Back];
-const STATS:&[Item]=&[Item::Action(Action::InspectStats),Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
-    Item::ApplyRanks,Item::Page(Page::CapacityTools),Item::Page(Page::Cash),Item::Back];
-const CAPACITY_TOOLS:&[Item]=&[Item::RankStep,Item::Action(Action::BoostCapacities(false)),Item::Action(Action::BoostCapacities(true)),Item::Back];
-const EXPERIMENTS:&[Item]=&[Item::Page(Page::Fitness),Item::Page(Page::FocusTest),
-    Item::ExportLog,Item::Back];
+const STATS:&[Item]=&[Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
+    Item::ApplyRanks,Item::Page(Page::CapacityTools),Item::Page(Page::Fitness),Item::Page(Page::Cash),Item::Back];
+const CAPACITY_TOOLS:&[Item]=&[Item::RankStep,Item::Action(Action::BoostCapacities(false)),Item::Action(Action::BoostCapacities(true)),
+    Item::Action(Action::InspectStats),Item::Back];
+const EXPERIMENTS:&[Item]=&[Item::Page(Page::FocusTest),Item::ExportLog,Item::Back];
 const CLIP_TEST:&[Item]=&[Item::Action(Action::TestInfiniteClip(true)),Item::Action(Action::TestInfiniteClip(false)),Item::ExportLog,Item::Back];
 const VEHICLE_SPAWN:&[Item]=&[Item::SpawnState,Item::VehicleCategory,Item::VehicleChoice,Item::SpawnDistance,Item::SpawnVehicle,Item::Action(Action::CancelSpawn),Item::Action(Action::RecheckSpawn),Item::ExportLog,Item::Back];
 const WEAPON_CATALOG:&[Item]=&[Item::InventoryState,Item::Action(Action::InspectWeapons),Item::FirearmCategory,Item::FirearmChoice,Item::FirearmInfo,
@@ -204,6 +204,7 @@ fn visible(item:Item,cfg:config::Settings)->bool{
     }
 }
 static EXPERIMENT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
+static STAT_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static VEHICLE_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static PLAYER_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
 static HEALTH_EDITOR_ROWS:OnceLock<Vec<Item>>=OnceLock::new();
@@ -220,7 +221,7 @@ fn items(p:Page)->&'static [Item] {
         // category is absent. The settings cannot change after startup.
         Page::Home=>if cfg.any(){HOME}else{&HOME[..HOME.len()-1]},
         Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
-        Page::Player=>PLAYER_ROWS.get_or_init(||PLAYER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::HealthEditor=>HEALTH_EDITOR_ROWS.get_or_init(||HEALTH_EDITOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Assists=>ASSISTS,Page::AssistProfile=>ASSIST_PROFILE,Page::Statistics=>STATS,Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>VEHICLE_MAINTENANCE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
+        Page::Player=>PLAYER_ROWS.get_or_init(||PLAYER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::HealthEditor=>HEALTH_EDITOR_ROWS.get_or_init(||HEALTH_EDITOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Assists=>ASSISTS,Page::AssistProfile=>ASSIST_PROFILE,Page::Statistics=>STAT_ROWS.get_or_init(||STATS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>VEHICLE_MAINTENANCE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
         Page::FocusTest=>FOCUS_TEST,Page::WeaponCatalog=>WEAPON_ROWS.get_or_init(||WEAPON_CATALOG.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleSpawn=>VEHICLE_SPAWN,Page::ClipTest=>CLIP_TEST,
         Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT_ROWS.get_or_init(||TELEPORT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::WaypointManager=>WAYPOINT_MANAGER,Page::Equipment=>EQUIPMENT_ROWS.get_or_init(||EQUIPMENT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER_ROWS.get_or_init(||WEATHER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::WeatherTest=>WEATHER_TEST
     }
@@ -656,12 +657,11 @@ impl Nav {
             },
             Item::Rank(i)=>{
                 let index=usize::from(i);
-                let value=self.stats().map_or("refresh first".into(),|data|{
-                    let [a,b]=data.ranks[index];
-                    let saved=data.saved_ranks[index].map_or("?/?".into(),|[c,d]|format!("{c}/{d}"));
-                    if let Some(edit)=self.draft[index]{
-                        format!("L {a}/{b} S {saved} -> {}",edit.value)
-                    }else{format!("L {a}/{b} S {saved}")}
+                let value=self.stats().map_or("reading...".into(),|data|{
+                    let current=stats::capacity_display(data.ranks[index],data.saved_ranks[index]);
+                    if let Some(edit)=self.draft[index].filter(|e|data.baseline(index)==Some(e.expected)){
+                        format!("{current} -> {}",edit.value)
+                    }else{current}
                 });
                 (format!("{}: {}",stats::NAMES[index],value),
                     native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy())
@@ -1373,10 +1373,16 @@ mod config_menu_tests{
         let rows:Vec<_>=EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect();
         assert_eq!(return_selection(&rows,Page::FocusTest),0);
         assert_eq!(return_selection(EQUIPMENT,Page::WeaponCatalog),4);
-        assert_eq!(return_selection(&rows,Page::Fitness),0);
+        let stats_on=config::Settings{fitness_saved:true,..cfg};
+        let stat_rows:Vec<_>=STATS.iter().copied().filter(|&i|visible(i,stats_on)).collect();
+        assert_eq!(return_selection(&stat_rows,Page::Fitness),6);
+        assert!(stat_rows.iter().any(|i|matches!(i,Item::Page(Page::Fitness))));
+        assert!(!rows.iter().any(|i|matches!(i,Item::Page(Page::Fitness))));
     }
     #[test] fn live_read_scope_matches_only_relevant_pages(){
         for (page,scope) in [
+            (Page::Statistics,stats::ReadScope::Capacity),
+            (Page::CapacityTools,stats::ReadScope::Capacity),
             (Page::VehicleStatus,stats::ReadScope::VehicleStatus),
             (Page::VehicleSeats,stats::ReadScope::Seats),
             (Page::World,stats::ReadScope::Clock),
@@ -1493,7 +1499,7 @@ mod config_menu_tests{
         assert!(matches!(ASSIST_PROFILE.last(),Some(Item::Back)));
     }
     #[test] fn basic_pages_fit_window(){
-        for page in [PLAYER,HEALTH_EDITOR,ASSISTS,ASSIST_PROFILE,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WAYPOINT_MANAGER,WORLD,WEATHER,WEATHER_TEST]{
+        for page in [PLAYER,HEALTH_EDITOR,ASSISTS,ASSIST_PROFILE,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,FITNESS,FOCUS_TEST,TELEPORT,WAYPOINT_MANAGER,WORLD,WEATHER,WEATHER_TEST]{
             assert!(page.len()<=MAX_ROWS);
         }
         assert!(page_allowed(Page::HealthEditor,config::Settings::default()));
@@ -1529,7 +1535,7 @@ mod config_menu_tests{
         assert!(page_allowed(Page::Experiments,diag));
         assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,diag)).count(),2);
         let all=config::Settings{fitness_saved:true,focus:true,infinite_clip:true,weapon_acquisition:true,diagnostics:true,..off};
-        assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,all)).count(),4);
+        assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,all)).count(),3);
     }
     #[test] fn regular_weapon_catalog_retains_equip_when_acquisition_disabled(){
         let on=config::Settings::experiments_off();
@@ -1539,16 +1545,26 @@ mod config_menu_tests{
         assert!(visible(Item::EquipWeapon,on)&&visible(Item::EquipWeapon,off));
         assert!(visible(Item::Page(Page::WeaponCatalog),off));
     }
-    #[test] fn focus_refill_has_one_player_entry_and_respects_ini(){
+    #[test] fn focus_diagnostics_and_fitness_have_single_config_gated_locations(){
         let off=config::Settings::experiments_off();
-        let on=config::Settings::default();
-        assert_eq!(PLAYER.iter().filter(|&&i|matches!(i,Item::Action(Action::Focus))&&visible(i,on)).count(),1);
-        assert_eq!(PLAYER.iter().filter(|&&i|matches!(i,Item::Action(Action::Focus))&&visible(i,off)).count(),0);
-        assert!(!FOCUS_TEST.iter().any(|i|matches!(i,Item::Action(Action::Focus))));
+        let focus=config::Settings{focus:true,..off};
+        assert!(!config::Settings::default().focus);
+        assert!(!page_allowed(Page::FocusTest,off)&&page_allowed(Page::FocusTest,focus));
+        assert!(FOCUS_TEST.iter().any(|i|matches!(i,Item::Action(Action::InspectFocus))));
+        assert!(!PLAYER.iter().any(|i|matches!(i,Item::Action(Action::InspectFocus))));
         assert!(HEALTH_EDITOR.iter().any(|i|matches!(i,Item::Action(Action::Vitals))));
         let rows:Vec<_>=PLAYER.iter().copied().filter(|&i|visible(i,off)).collect();
         assert_eq!(return_selection(&rows,Page::HealthEditor),3);
         assert!(matches!(rows.last(),Some(Item::Back)));
+        let fitness=config::Settings{fitness_saved:true,..off};
+        assert!(!page_allowed(Page::Experiments,fitness));
+        assert_eq!(Page::Fitness.parent(),Some(Page::Statistics));
+        assert_eq!(STATS.iter().filter(|&&i|visible(i,fitness)).count(),MAX_ROWS);
+        assert_eq!(STATS.iter().filter(|&&i|visible(i,off)).count(),MAX_ROWS-1);
+        assert_eq!(STATS.iter().filter(|i|matches!(i,Item::Page(Page::Fitness))).count(),1);
+        assert_eq!(STATS.iter().filter(|i|matches!(i,Item::Rank(_))).count(),4);
+        assert!(!EXPERIMENTS.iter().any(|i|matches!(i,Item::Page(Page::Fitness))));
+        assert!(CAPACITY_TOOLS.iter().any(|i|matches!(i,Item::Action(Action::InspectStats))));
     }
     #[test] fn buffs_are_hidden_until_enabled_in_ini(){
         let defaults=config::Settings::experiments_off();
@@ -1562,7 +1578,7 @@ mod config_menu_tests{
             PLAYER.iter().filter(|&&i|visible(i,defaults)).count()+2);
         assert_eq!(PLAYER.iter().filter(|i|matches!(i,Item::Action(Action::TestAllBuffs(_)))).count(),2);
         assert!(!HEALTH_EDITOR.iter().any(|i|matches!(i,Item::Action(Action::TestAllBuffs(_)))));
-        assert_eq!(PLAYER.len(),MAX_ROWS);
+        assert_eq!(PLAYER.len(),MAX_ROWS-1);
         assert_eq!(HEALTH_EDITOR.len(),MAX_ROWS);
         for action in [Action::Health,Action::Stamina]{
             assert_eq!(HEALTH_EDITOR.iter().filter(|i|matches!(i,Item::Action(a) if *a==action)).count(),1);

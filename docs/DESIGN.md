@@ -83,7 +83,7 @@ The user requested the proven Menyoo cash transaction path in the small trainer.
 
 ## Fitness editor scope
 
-A separate Fitness submenu provides per-attribute editable saved levels and Max all Fitness, using the existing native integer stat ABI. Independent Save Garage research (NotHGM/save-garage, c68c09eb, engine/levels.py) corroborates the ranges and the separate ScriptCharacterPhysique record. Only factual layout/behavior observations were consulted; no GPL source was copied. The currentlevel setters are experimental and verify only immediate saved-stat readback. Live progression and the secondary record require additional verified Xbox-build research; saved-only writes may be overwritten. No rank or cosmetic physique value is presented as Strength/Cardio/Focus level. The user can set a draft with Left/Right, apply with Enter, or maximize all three after reading them; failed reads disable the affected edits.
+A separate Statistics / Fitness levels (saved) submenu provides per-attribute editable saved levels and Max all Fitness, using the existing native integer stat ABI. Independent Save Garage research (NotHGM/save-garage, c68c09eb, engine/levels.py) corroborates the ranges and the separate ScriptCharacterPhysique record. Only factual layout/behavior observations were consulted; no GPL source was copied. The currentlevel setters are experimental and verify only immediate saved-stat readback. Live progression and the secondary record require additional verified Xbox-build research; saved-only writes may be overwritten. No rank or cosmetic physique value is presented as Strength/Cardio/Focus level. The user can set a draft with Left/Right, apply with Enter, or maximize all three after reading them; failed reads disable the affected edits.
 
 ## Isolated experiments
 
@@ -98,7 +98,7 @@ Four in-memory saved locations per protagonist and a previous-origin slot reuse 
 ### Vehicle health and owned reserve maintenance
 The checked repair path uses engine/body/tank getters with the observed Scarlett normalized 0–1 scale, not a GTA V 1000-point scale. Auto repair is a resource-scheduler mode pinned to the current vehicle GUID, and never reapplies to a replacement vehicle. The protection submenu exposes readback-checked lock states and the tyre burst flag. Equipment max reserve iterates a bounded 50-key conventional-firearm catalog, validates each candidate in the running build, checks current protagonist ownership and uses the reported maximum for each distinct readable ammo type. The upstream tested ammo setter uses a zero final argument. No persistent weapon grant is assumed; the collection native replaces existing weapons and upstream blocks the uncertain async weapon/vehicle creation paths. No new internal worker or fixed RVA introduced.
 
-The old unnamed normalized Focus setter is removed: NativeDB identifies a different charge handler with script-observed arguments and an amount getter with unknown units. Only enabled, inactive ability slots receive a one-shot test; raw before/after values are logged. No guessed legacy buff semantics or weapon grant worker. The owned firearm browser filters the existing catalog by category and exposes a checked per-selection reserve refill.
+The old unnamed normalized Focus setter and the later one-shot charge test are removed; user gameplay testing did not confirm a refill. Only optional read-only ability diagnostics remain, with unknown getter units. No guessed legacy buff semantics or weapon grant worker. The owned firearm browser filters the existing catalog by category and exposes a checked per-selection reserve refill.
 
 The UI thread owns a versioned location file; script actions only mutate mutex-protected in-memory slots and increment a revision. Flush snapshots the slot array without holding the mutex during disk I/O, checks the baseline file, then writes a same-directory temporary file and renames it. Invalid, oversized or externally changed files detected before a write are not overwritten. There is no multi-instance writer lock. The previous origin remains transient.
 
@@ -126,8 +126,8 @@ The upstream invalid sentinel is treated as rejected, distinct from an accepted 
 The keyboard event word now uses a conditional compare-exchange loop with the same acquire/release ordering, retaining the declared Rust 1.88 minimum rather than requiring the renamed atomic update API.
 
 
-### Focus shortcut
-Player / Refill Focus (test) is the existing gated special-ability charge action, now exposed alongside the other refills. The separate diagnostic page retains the raw before/after slots and export; the individual body-vitals refill moves into Health / appearance to maintain the nine-row layout. The charge uses only observed script arguments and refuses active or disabled abilities. Report observed increases, partial changes, unchanged amounts or decreases without assuming a known maximum. No additional unverified native or auto-charge is introduced.
+### Statistics and Focus cleanup
+Statistics retains one editor per capacity, collapsing equal live/saved values only in display. The optional saved Fitness editor moves under Statistics with its existing config gate and write/readback rules. Capacity shortcuts retains the step, bulk operations and manual refresh. The failed Focus refill action is removed from the executable path; optional read-only special ability diagnostics remain under Experiments and default off. Neither saved Fitness Focus nor Focus capacity is a verified HUD refill. No new native hashes, RVAs or hooks.
 
 
 ### Fitness native capture removal

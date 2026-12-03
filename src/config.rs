@@ -85,7 +85,7 @@ impl Default for Settings {
         Self{enabled:true,theme:Theme::Vice,scale_percent:100,anchor:Anchor::Left,assists:AssistProfile::default(),
             capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
             repeat_interval_ms:75,double_confirm_weapon:true,double_confirm_spawn:true,confirmation_timeout_ms:5000,keys:DEFAULT_KEYS,fitness_saved:true,
-            focus:true,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
+            focus:false,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
             vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,nearby_vehicle_radius_m:6,buffs:true,weather_extra:false,diagnostics:true}
     }
 }
@@ -95,7 +95,7 @@ impl Settings {
         std::time::Duration::from_millis(u64::from(self.confirmation_timeout_ms))
     }
     pub(crate) fn any(self)->bool{
-        self.fitness_saved||self.focus||
+        self.focus||
         self.infinite_clip||self.buffs||self.weather_extra||self.diagnostics
     }
 }
@@ -555,7 +555,7 @@ mod tests{
     }
     #[test] fn independent_settings_and_bom(){
         let s=parse("\u{feff};comment\r\n[experiments]\r\nfocus = true\r\nfitness_saved = false\r\n").unwrap();
-        assert_eq!(s,Settings{fitness_saved:false,..Settings::default()});
+        assert_eq!(s,Settings{fitness_saved:false,focus:true,..Settings::default()});
         assert!(s.any());
         assert!(parse("[experiments]\nweapon_acquisition=true").unwrap().weapon_acquisition);
         assert!(parse("[experiments]\ndiagnostics=true").unwrap().diagnostics);

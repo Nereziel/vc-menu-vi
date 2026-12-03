@@ -21,6 +21,16 @@ pub(crate) const FITNESS_READ:&[u64]=&[SAVE_GET];
 pub(crate) const FITNESS_WRITE:&[u64]=&[SAVE_GET,SAVE_SET];
 pub(crate) const NAMES:[&str;4]=["Health capacity","Stamina capacity","Melee stamina capacity","Focus capacity"];
 
+// Collapse matching values without hiding mismatches or missing save data.
+pub(crate) fn capacity_display(live:[u8;2],saved:Option<[u8;2]>)->String{
+    fn pair_label([a,b]:[u8;2])->String{
+        if a==b{a.to_string()}else{format!("{a}/{b}")}
+    }
+    if saved==Some(live)&&live[0]==live[1]{return live[0].to_string();}
+    let saved=saved.map_or_else(||"?".into(),pair_label);
+    format!("L {} S {saved}",pair_label(live))
+}
+
 #[repr(C,align(16))]
 struct StatId { kind:u32,item:u32,scope:u32,index:i32 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -401,6 +411,14 @@ fn apply_fitness(s:&Session<'_>,p:Player,edits:[Option<(u8,u8)>;3])
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn capacity_display_collapses_only_matching_values(){
+        assert_eq!(capacity_display([100,100],Some([100,100])),"100");
+        assert_eq!(capacity_display([0,0],Some([0,0])),"0");
+        assert_eq!(capacity_display([40,40],Some([50,50])),"L 40 S 50");
+        assert_eq!(capacity_display([20,30],Some([20,30])),"L 20/30 S 20/30");
+        assert_eq!(capacity_display([20,30],Some([40,50])),"L 20/30 S 40/50");
+        assert_eq!(capacity_display([20,20],None),"L 20 S ?");
+    }
     #[test] fn live_read_lease_limits_frequency_and_rejects_old_targets(){
         let now=Instant::now();
         let p=Player{ped:crate::native::Guid([12,34]),index:0,character:1};

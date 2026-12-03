@@ -17,7 +17,6 @@ const VITAL_MAX:u64=0x9B2B5774602469A3;
 const VITAL_SET:u64=0xC3357AF4A6E5DEC9;
 const FOCUS_ENABLED:u64=0xA062B76B21937A68;
 const FOCUS_GET:u64=0xCB46515410D66217;
-const FOCUS_CHARGE:u64=0x8C63A2329E25363C;
 const FOCUS_ACTIVE:u64=0x82569A0F4E9DDC34;
 // Port the three candidate Health/Stamina/Focus buff calls from the earlier
 // MIT Menyoo native_fitness.rs. NativeDB confirms Ped + BOOL + BOOL cells,
@@ -122,7 +121,7 @@ impl ExtraWeather{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
-    Health,Stamina,Vitals,Focus,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
+    Health,Stamina,Vitals,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
@@ -138,7 +137,7 @@ impl Action {
         match self {
             Self::InspectFitness=>cfg.fitness_saved,
             Self::SetFitness(..)|Self::MaxFitness(..)=>cfg.fitness_saved,
-            Self::Focus|Self::InspectFocus=>cfg.focus,
+            Self::InspectFocus=>cfg.focus,
             Self::TestAllBuffs(_)=>cfg.buffs,
             Self::TestWeather(_)=>cfg.weather_extra,
             Self::Forward=>cfg.forward_teleport,
@@ -173,7 +172,6 @@ impl Action {
             Self::ServiceVehicle=>"Service vehicle (repair, clean, fuel)",
             Self::TestInfiniteClip(true)=>"No reload ON (test)",
             Self::TestInfiniteClip(false)=>"No reload OFF (test)",
-            Self::Focus=>"Refill Focus (test)",
             Self::InspectFocus=>"Read special ability state",
             Self::InspectWeapons=>"Refresh full catalog (optional)",
             Self::InspectAmmoPools=>"Refresh ammo types (optional)",
@@ -246,7 +244,6 @@ impl Action {
             Self::CloseVehicleDoors=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_DOORS_SHUT,VEHICLE_STOPPED,IN_AIR,SPEED],
             Self::Stamina=>&[HEALTH_GET,STAMINA_GET,STAMINA_MAX,STAMINA_SET],
             Self::Vitals=>&[HEALTH_GET,VITAL_GET,VITAL_MAX,VITAL_SET],
-            Self::Focus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET,FOCUS_CHARGE],
             Self::TestAllBuffs(_)=>BUFF_REQUIRED,
             Self::InspectFocus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET],
             Self::InspectWeapons|Self::InspectAmmoPools=>equipment::INSPECT_REQUIRED,
@@ -308,7 +305,7 @@ impl Action {
 #[derive(Clone,Copy,Debug)]
 struct FocusSlot {enabled:bool,active:bool,amount:f32}
 #[derive(Clone,Copy)]
-struct FocusView {player:Player,before:[FocusSlot;2],after:Option<[FocusSlot;2]>}
+struct FocusView {player:Player,slots:[FocusSlot;2]}
 static FOCUS_VIEW:std::sync::Mutex<Option<FocusView>>=std::sync::Mutex::new(None);
 fn read_focus(s:&Session<'_>,p:Player)->Result<[FocusSlot;2],&'static str>{
     let [a,b]=p.ped.0;
@@ -325,34 +322,16 @@ fn read_focus(s:&Session<'_>,p:Player)->Result<[FocusSlot;2],&'static str>{
     s.check_player(p)?;
     Ok(result)
 }
-// The getter's units and maximum are unknown. Report only an observed
-// increase, never claim that a charge filled the HUD or invent a maximum.
-fn focus_charge_result(before:[FocusSlot;2],after:[FocusSlot;2])->Result<&'static str,&'static str>{
-    let mut increased=false;
-    let mut unchanged=false;
-    for (a,b) in before.into_iter().zip(after){
-        if !a.enabled{continue;}
-        if !b.enabled||b.active{return Err("Focus charge issued; ability state changed. Check HUD.");}
-        if b.amount+0.001<a.amount{return Err("Focus charge issued; sampled amount decreased. Check HUD.");}
-        if b.amount>a.amount+0.001{increased=true;}else{unchanged=true;}
-    }
-    match (increased,unchanged){
-        (true,false)=>Ok("Focus amount increased; full meter not verified."),
-        (true,true)=>Ok("Focus partially increased; another slot unchanged. Check HUD."),
-        _=>Err("Focus charge issued; no amount increase confirmed. Check HUD."),
-    }
-}
-fn store_focus(player:Player,before:[FocusSlot;2],after:Option<[FocusSlot;2]>){
-    *FOCUS_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(FocusView{player,before,after});
+// Read-only diagnostics; the old charge native did not refill the HUD.
+fn store_focus(player:Player,slots:[FocusSlot;2]){
+    *FOCUS_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(FocusView{player,slots});
 }
 pub(crate) fn focus_label(player:Option<Player>,slot:usize)->String{
     let view=(*FOCUS_VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|Some(v.player)==player);
     let Some(v)=view else{return format!("Ability {slot}: sample first");};
-    let Some(b)=v.before.get(slot) else{return "Invalid ability slot".into();};
+    let Some(b)=v.slots.get(slot) else{return "Invalid ability slot".into();};
     let state=if b.active{"active"}else if b.enabled{"enabled"}else{"disabled"};
-    if let Some(after)=v.after{
-        format!("Ability {slot} ({state}): {:.2} -> {:.2}",b.amount,after[slot].amount)
-    }else{format!("Ability {slot} ({state}): {:.2}",b.amount)}
+    format!("Ability {slot} ({state}): {:.2}",b.amount)
 }
 
 pub(crate) fn vehicle(s:&Session<'_>,p:Player)->Result<Guid,&'static str> {
@@ -1345,29 +1324,14 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             if enable {Ok("No reload requested (unverified). Turn OFF before switching player.")}
             else {Ok("No reload OFF requested (unverified). Restart if necessary.")}
         },
-        Action::InspectFocus|Action::Focus=>{
+        Action::InspectFocus=>{
+            *FOCUS_VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
             let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
             if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
-            let before=read_focus(s,p)?;
-            experiments::note(format!("{} ability BEFORE: {:?}",p.name(),before));
-            store_focus(p,before,None);
-            if action==Action::InspectFocus{return Ok("Raw ability values sampled; units and maximum unconfirmed.");}
-            if !before.iter().any(|slot|slot.enabled){return Err("No enabled ability in slots 0 or 1.");}
-            if before.iter().any(|slot|slot.enabled && slot.active){return Err("Wait until the special ability is inactive before testing.");}
-            for (slot,v) in before.into_iter().enumerate(){
-                if !v.enabled{continue;}
-                s.check_player(p)?;
-                let args=[lo,hi,slot as u64];
-                if !s.flag(FOCUS_ENABLED,&args)? || s.flag(FOCUS_ACTIVE,&args)?{
-                    return Err("Ability state changed; an earlier charge may have applied.");
-                }
-                // Observed script-call arguments, not an assumed absolute maximum.
-                s.call(FOCUS_CHARGE,&[lo,hi,slot as u64,u64::from(1.0f32.to_bits()),0,0],0)?;
-            }
-            let after=read_focus(s,p)?;
-            store_focus(p,before,Some(after));
-            experiments::note(format!("{} ability AFTER: {:?}",p.name(),after));
-            focus_charge_result(before,after)
+            let slots=read_focus(s,p)?;
+            experiments::note(format!("{} raw ability slots (read-only): {:?}",p.name(),slots));
+            store_focus(p,slots);
+            Ok("Raw ability values sampled; units and maximum unconfirmed.")
         },
         Action::ClearWanted=>{
             let current=s.scalar(WANTED_GET,&p.ped.0)?;
@@ -1487,7 +1451,7 @@ mod tests{
     #[test] fn config_gates_all_experimental_actions(){
         let off=config::Settings::experiments_off();
         for action in [Action::InspectFitness,Action::SetFitness(0,1,0),Action::MaxFitness([0;3]),
-            Action::Focus,Action::InspectFocus,
+            Action::InspectFocus,
             Action::TestInfiniteClip(true),Action::TestInfiniteClip(false),Action::TestAllBuffs(true),Action::TestAllBuffs(false)]{
             assert!(action.experimental());
             assert!(!action.allowed(off));
@@ -1516,16 +1480,13 @@ mod tests{
         assert!(Action::AcquireWeapon(0).allowed(off));
         let diag=config::Settings{diagnostics:true,..off};
         assert!(Action::AcquireWeapon(0).allowed(diag));
-        assert!(!Action::Focus.allowed(diag));
+        assert!(!Action::InspectFocus.allowed(diag));
     }
-    #[test] fn focus_result_reports_observed_change_not_full_meter(){
-        let slot=|amount|FocusSlot{enabled:true,active:false,amount};
-        let off=FocusSlot{enabled:false,active:false,amount:0.0};
-        assert!(focus_charge_result([slot(1.0),off],[slot(2.0),off]).is_ok());
-        assert!(focus_charge_result([slot(1.0),off],[slot(1.0),off]).is_err());
-        assert!(focus_charge_result([slot(2.0),off],[slot(1.0),off]).is_err());
-        assert!(focus_charge_result([slot(1.0),slot(1.0)],[slot(2.0),slot(1.0)]).unwrap().contains("partially"));
-        assert!(focus_charge_result([slot(1.0),off],[off,off]).is_err());
+    #[test] fn focus_diagnostics_are_read_only_and_opt_in(){
+        let cfg=config::Settings{focus:true,..config::Settings::experiments_off()};
+        assert!(Action::InspectFocus.allowed(cfg));
+        assert!(!Action::InspectFocus.allowed(config::Settings::default()));
+        assert_eq!(Action::InspectFocus.required(),&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET]);
     }
     #[test] fn closest_vehicle_abi_and_nearby_distance_guard(){
         let p=teleport::Vec3::new(1.0,2.0,3.0);
@@ -1551,7 +1512,7 @@ mod tests{
         let cfg=config::Settings{buffs:true,..config::Settings::experiments_off()};
         assert!(Action::TestAllBuffs(true).allowed(cfg));
         assert!(Action::TestAllBuffs(false).allowed(cfg));
-        assert!(!Action::Focus.allowed(cfg));
+        assert!(!Action::InspectFocus.allowed(cfg));
         assert_eq!(Action::TestAllBuffs(true).required(),BUFF_REQUIRED);
         assert_eq!(Action::TestAllBuffs(false).required(),BUFF_REQUIRED);
         assert!(BUFFS.iter().enumerate().all(|(i,h)|!BUFFS[..i].contains(h)));
