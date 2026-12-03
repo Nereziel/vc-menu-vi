@@ -34,8 +34,18 @@ Backspace or the Back row returns to the parent menu with the submenu entry sele
 Backspace at the root closes the menu. Insert preserves the current page and selection
 when closing/reopening. Native discovery starts on the first opening. If the
 supported image is not yet mapped, restart and open the menu after loading
-the game. This first UI is a nonactivating Win32 tool window **inside the host
+the game. The UI is a nonactivating Win32 tool window **inside the host
 process**, not an injected DX12-rendered overlay: use windowed/borderless mode.
+The redesigned menu uses a dark Vice-inspired palette, gradient banner, player badge,
+breadcrumb/target context, selected-row accent, right-aligned values, separate ON/OFF
+indicators, and distinct read-only/disabled rows. The window height adapts to the number
+of visible entries (up to nine); it stays within the host when there is enough room.
+Text is ellipsized within its own bounds and the status area is wrapped.
+Mouse clicks on the two adjustment arrows edit the highlighted field; the remaining
+row area retains normal selection/confirmation. Mouse clicks must match the painted
+page and player. GDI fonts are cached on the UI thread, and repainting uses a temporary
+compatible bitmap/DC with direct-paint fallback and explicit resource cleanup.
+No new hook, overlay dependency or game-native call is needed for the visual changes.
 Holding a directional key repeats after 350 ms, then every 75 ms by default. Confirm, back and toggle
 remain single-press actions; repeats stop on loss of focus or closing the menu.
 The seven bindings and directional repeat behavior are configurable in the INI.
@@ -53,7 +63,7 @@ display, controller support and DPI scaling are not implemented.
 
 ## Optional configuration
 
-`vc-menu-vi.ini` is loaded once after the first successful DXGI factory call, before the trainer UI or keyboard hook starts. It is located beside the actual loaded `dxgi.dll`, regardless of the working directory. If missing, a default template is created without overwriting an existing file. The build artifact also contains the template. The normal menu works without a pre-existing INI. All experimental pages and actions are enabled by default; set individual INI flags to false to disable them. Edit the file with the host closed and restart to apply changes.
+`vc-menu-vi.ini` is loaded once after the first successful DXGI factory call, before the trainer UI or keyboard hook starts. It is located beside the actual loaded `dxgi.dll`, regardless of the working directory. If missing, a default template is created without overwriting an existing file. The build artifact also contains the template. The normal menu works without a pre-existing INI. Existing experimental pages and actions are enabled by default except extra weather; set individual INI flags to false to disable them. Edit the file with the host closed and restart to apply changes.
 
 ```ini
 [menu]
@@ -89,6 +99,7 @@ fitness_native = false
 focus = true
 buffs = true
 infinite_clip = true
+weather_extra = false
 diagnostics = true
 ```
 
@@ -160,7 +171,7 @@ are paused. Other experimental actions remain unverified and require explicit ac
 
 ```text
 src/dxgi.rs       System32 proxy and lazy menu bootstrap
-src/menu.rs       compact Win32 UI
+src/menu.rs       styled, buffered Win32 UI
 src/resolver.rs   pure PE runtime-function/native-stub pattern resolver
 src/native.rs     exact-build detection, dynamic hash cache, native call frame,
                   MinHook script UpdateAll dispatcher, single bounded mailbox

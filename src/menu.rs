@@ -1,21 +1,51 @@
 //! Compact, categorized, in-process Win32 UI. Insert is the default toggle key.
 use crate::{acquisition,assist,cash,config,equipment,experiments,input,native,spawn,stats,teleport,trainer::{self,Action,Weather,ExtraWeather},vehicle_catalog};
-use std::{cell::Cell,sync::{Mutex,OnceLock}};
+use std::{cell::{Cell,OnceCell},sync::{Mutex,OnceLock}};
 use std::time::{Duration,Instant};
 use windows_sys::Win32::{
     Foundation::{HWND,LPARAM,LRESULT,RECT,WPARAM},
     Graphics::Gdi::{BeginPaint,EndPaint,CreateSolidBrush,DeleteObject,FillRect,GetStockObject,
-        SelectObject,SetBkMode,SetTextColor,TextOutW,DEFAULT_GUI_FONT,PAINTSTRUCT,TRANSPARENT,
-        HDC,InvalidateRect},
+        SelectObject,SetBkMode,SetTextColor,CreateFontW,DrawTextW,DEFAULT_GUI_FONT,PAINTSTRUCT,TRANSPARENT,
+        HDC,HFONT,InvalidateRect,CreateCompatibleDC,CreateCompatibleBitmap,DeleteDC,BitBlt,SRCCOPY,
+        DT_SINGLELINE,DT_VCENTER,DT_RIGHT,DT_CENTER,DT_NOPREFIX,DT_END_ELLIPSIS,DT_WORDBREAK},
     System::Threading::GetCurrentProcessId,
     UI::{Input::KeyboardAndMouse::GetAsyncKeyState,
         WindowsAndMessaging::*},
 };
 
-const WIDTH:i32=420;
-const ROW:i32=29;
-const FIRST:i32=88;
-const HEIGHT:i32=FIRST+ROW*9+90;
+const WIDTH:i32=448;
+const ROW:i32=32;
+const FIRST:i32=132;
+const FOOTER:i32=100;
+const MAX_ROWS:usize=9;
+const INSET:i32=10;
+const MAX_HEIGHT:i32=FIRST+ROW*MAX_ROWS as i32+FOOTER;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Layout{rows:usize}
+impl Layout{
+    fn new(rows:usize)->Self{Self{rows}}
+    fn bottom(self)->i32{FIRST+ROW*self.rows as i32}
+    fn height(self)->i32{self.bottom()+FOOTER}
+    fn row(self,i:usize)->RECT{rect(INSET,FIRST+i as i32*ROW,WIDTH-INSET,FIRST+(i+1) as i32*ROW)}
+    fn hit(self,x:i32,y:i32)->Option<usize>{
+        if (INSET..WIDTH-INSET).contains(&x)&&(FIRST..self.bottom()).contains(&y){
+            Some(((y-FIRST)/ROW) as usize)
+        }else{None}
+    }
+    fn position(self,host:RECT)->(i32,i32,i32){
+        // Fit inside the host whenever it has enough space.
+        let x=(host.left+24).min((host.right-WIDTH-8).max(host.left));
+        let y=(host.top+48).min((host.bottom-self.height()-8).max(host.top));
+        (x,y,self.height())
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Painted{page:Page,player:Option<native::Player>,layout:Layout}
+thread_local!{
+    static PAINTED:Cell<Option<Painted>>=const{Cell::new(None)};
+    static FONTS:OnceCell<Fonts>=const{OnceCell::new()};
+}
 // Accessed only by the UI thread, including its window procedure. A queued
 // mouse click must still belong to the exact visible foreground host.
 thread_local!{static MOUSE_HOST:Cell<usize>=const{Cell::new(0)};}
@@ -719,27 +749,208 @@ impl Nav {
         }
     }
 }
-fn wide(s:&str)->Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
-fn rgb(r:u32,g:u32,b:u32)->u32 { r|(g<<8)|(b<<16) }
-fn paint_rect(dc:HDC,r:RECT,color:u32) {
-    let brush=unsafe { CreateSolidBrush(color) };
-    if !brush.is_null() { unsafe { FillRect(dc,&r,brush); DeleteObject(brush as _); } }
+fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
+const fn rgb(r:u32,g:u32,b:u32)->u32{r|(g<<8)|(b<<16)}
+const BG:u32=rgb(15,17,26);
+const PANEL:u32=rgb(24,27,40);
+const PANEL_ALT:u32=rgb(27,30,44);
+const LINE:u32=rgb(44,48,64);
+const TEXT:u32=rgb(240,242,250);
+const MUTED:u32=rgb(153,161,182);
+const DISABLED:u32=rgb(105,112,133);
+const ACCENT:u32=rgb(245,105,182);
+const CYAN:u32=rgb(105,221,214);
+const AMBER:u32=rgb(244,192,114);
+const SELECTED:u32=rgb(59,34,65);
+fn rect(left:i32,top:i32,right:i32,bottom:i32)->RECT{RECT{left,top,right,bottom}}
+fn paint_rect(dc:HDC,r:RECT,color:u32){
+    let brush=unsafe{CreateSolidBrush(color)};
+    if !brush.is_null(){unsafe{FillRect(dc,&r,brush);DeleteObject(brush as _);}}
 }
-fn text(dc:HDC,x:i32,y:i32,s:&str,color:u32) {
-    let v:Vec<u16>=s.encode_utf16().collect();
-    unsafe { SetTextColor(dc,color); TextOutW(dc,x,y,v.as_ptr(),v.len() as i32); }
+fn text_in(dc:HDC,mut r:RECT,s:&str,color:u32,flags:u32){
+    let mut v=wide(s);
+    unsafe{SetTextColor(dc,color);DrawTextW(dc,v.as_mut_ptr(),(v.len()-1) as i32,&mut r,
+        flags|DT_NOPREFIX|DT_END_ELLIPSIS);}
 }
-fn wrapped(dc:HDC,x:i32,y:i32,s:&str) {
-    let mut line=String::new();
-    let mut y=y;
-    for word in s.split_whitespace() {
-        if line.len()+word.len()+1>58 && !line.is_empty() {
-            text(dc,x,y,&line,rgb(202,211,224)); y+=17; line.clear();
+fn single(dc:HDC,r:RECT,s:&str,color:u32,align:u32){
+    text_in(dc,r,s,color,align|DT_SINGLELINE|DT_VCENTER);
+}
+struct Fonts{body:HFONT,strong:HFONT,title:HFONT,small:HFONT}
+impl Fonts{
+    fn new()->Self{
+        fn make(height:i32,weight:i32)->HFONT{
+            let face=wide("Segoe UI");
+            // DEFAULT_CHARSET, default precision, CLEARTYPE_QUALITY.
+            unsafe{CreateFontW(-height,0,0,0,weight,0,0,0,1,0,0,5,0,face.as_ptr())}
         }
-        if y>HEIGHT-36 { break; }
-        if !line.is_empty() { line.push(' '); } line.push_str(word);
+        Self{body:make(15,400),strong:make(15,600),title:make(28,700),small:make(12,500)}
     }
-    if !line.is_empty() && y<=HEIGHT-36 { text(dc,x,y,&line,rgb(202,211,224)); }
+    fn select(dc:HDC,font:HFONT){
+        let font=if font.is_null(){unsafe{GetStockObject(DEFAULT_GUI_FONT)}}else{font as _};
+        if !font.is_null(){unsafe{SelectObject(dc,font);}}
+    }
+}
+impl Drop for Fonts{
+    fn drop(&mut self){
+        for font in [self.body,self.strong,self.title,self.small]{
+            if !font.is_null(){unsafe{DeleteObject(font as _);}}
+        }
+    }
+}
+// Off-screen frame, with direct-paint fallback and balanced GDI lifetimes.
+fn buffered(dc:HDC,height:i32,draw:impl FnOnce(HDC)){
+    let memory=unsafe{CreateCompatibleDC(dc)};
+    if memory.is_null(){draw(dc);return;}
+    let bitmap=unsafe{CreateCompatibleBitmap(dc,WIDTH,height)};
+    if bitmap.is_null(){unsafe{DeleteDC(memory);}draw(dc);return;}
+    let old=unsafe{SelectObject(memory,bitmap as _)};
+    if old.is_null()||old as isize == -1{
+        unsafe{DeleteObject(bitmap as _);DeleteDC(memory);}
+        draw(dc);return;
+    }
+    draw(memory);
+    unsafe{
+        BitBlt(dc,0,0,WIDTH,height,memory,0,0,SRCCOPY);
+        SelectObject(memory,old);
+        DeleteObject(bitmap as _);
+        DeleteDC(memory);
+    }
+}
+fn gradient(dc:HDC,r:RECT,a:[u32;3],b:[u32;3]){
+    for i in 0..24{
+        let color=[0,1,2].map(|c|(a[c]*(23-i)+b[c]*i)/23);
+        let x=r.left+(r.right-r.left)*i as i32/24;
+        let next=r.left+(r.right-r.left)*(i+1) as i32/24;
+        paint_rect(dc,rect(x,r.top,next,r.bottom),rgb(color[0],color[1],color[2]));
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RowKind{Page,Back,Action,Adjust,Toggle,Info}
+fn row_kind(item:Item)->RowKind{
+    match item{
+        Item::Page(_)=>RowKind::Page,
+        Item::Back=>RowKind::Back,
+        Item::Action(Action::ToggleAssist(_)|Action::TogglePlayerDamageProtection|
+            Action::ToggleVehicleDamageProtection|Action::ToggleTyreProtection)=>RowKind::Toggle,
+        Item::Rank(_)|Item::RankStep|Item::Level(_)|Item::HealthTarget|Item::CashStep|Item::CashAmount|
+        Item::ClockHour|Item::ClockMinute|Item::SeatChoice|Item::VehicleCategory|Item::VehicleChoice|
+        Item::SpawnDistance|Item::AmmoPoolChoice|Item::ReserveTarget|Item::FirearmCategory|
+        Item::FirearmChoice|Item::Slot|Item::CoordStep|Item::CoordAxis(_)=>RowKind::Adjust,
+        Item::FitnessWarning|Item::CashBalance|Item::CashState|Item::ClockInfo|Item::WeatherInfo|
+        Item::WeatherMetrics|Item::WeatherRaw|Item::HealthInfo|Item::SeatCurrent|Item::SeatInfo|
+        Item::VehicleModelInfo|Item::VehicleHealthInfo(_)|Item::VehicleSpeedInfo|Item::VehicleLockInfo|
+        Item::VehicleDamageInfo|Item::SlotInfo|Item::StorageInfo|Item::PositionInfo|
+        Item::WaypointInfo|Item::WaypointDistance|Item::FocusInfo(_)|Item::FirearmInfo|
+        Item::AmmoPoolInfo|Item::InventoryState|Item::SpawnState=>RowKind::Info,
+        _=>RowKind::Action,
+    }
+}
+fn row_parts(kind:RowKind,label:&str)->(String,Option<String>){
+    let clean=label.replace("  < >","");
+    if kind==RowKind::Page{return (clean.trim_end_matches('>').trim_end().to_owned(),None);}
+    if matches!(kind,RowKind::Adjust|RowKind::Toggle|RowKind::Info){
+        if let Some((name,value))=clean.split_once(": "){
+            if !name.is_empty()&&!value.is_empty(){return (name.to_owned(),Some(value.to_owned()));}
+        }
+    }
+    if let Some((name,state))=clean.rsplit_once(" ["){
+        if let Some(state)=state.strip_suffix(']'){
+            return (name.to_owned(),Some(state.to_owned()));
+        }
+    }
+    (clean,None)
+}
+fn adjust_click(x:i32)->Option<i32>{
+    let right=WIDTH-INSET-9;
+    if (right-45..right).contains(&x){Some(if x<right-23{-1}else{1})}else{None}
+}
+fn paint_row(dc:HDC,fonts:&Fonts,item:Item,label:&str,available:bool,selected:bool,r:RECT,index:usize){
+    let kind=row_kind(item);
+    let r=rect(r.left,r.top+1,r.right,r.bottom-1);
+    let base=if selected{SELECTED}else if index%2==0{PANEL}else{PANEL_ALT};
+    paint_rect(dc,r,base);
+    if selected{paint_rect(dc,rect(r.left,r.top,r.left+3,r.bottom),ACCENT);}
+    let (name,value)=row_parts(kind,label);
+    let color=if kind==RowKind::Info{MUTED}else if !available{DISABLED}
+        else if label.starts_with("CONFIRM "){AMBER}else{TEXT};
+    let marker=match kind{RowKind::Info=>"•",RowKind::Page=>"›",RowKind::Back=>"‹",_=>"·"};
+    Fonts::select(dc,fonts.strong);
+    single(dc,rect(r.left+5,r.top,r.left+22,r.bottom),marker,
+        if selected{ACCENT}else if available{MUTED}else{DISABLED},DT_CENTER);
+    let left=r.left+25;
+    let right=r.right-9;
+    let is_adjust=kind==RowKind::Adjust;
+    let end=if is_adjust{right-49}else if matches!(kind,RowKind::Page|RowKind::Back){right-22}else{right};
+    Fonts::select(dc,if selected{fonts.strong}else{fonts.body});
+    if kind==RowKind::Toggle&&value.as_deref().is_some_and(|v|matches!(v,"ON"|"OFF"|"?")){
+        let state=value.as_deref().unwrap_or("?");
+        let badge=rect(end-58,r.top+5,end,r.bottom-5);
+        let bg=if !available{LINE}else if state=="ON"{rgb(30,75,73)}else{rgb(45,48,63)};
+        paint_rect(dc,badge,bg);
+        single(dc,rect(left,r.top,badge.left-9,r.bottom),&name,color,0);
+        Fonts::select(dc,fonts.small);
+        single(dc,badge,state,if available&&state=="ON"{CYAN}else{MUTED},DT_CENTER);
+    }else if let Some(value)=value{
+        // Non-overlapping columns, with ellipsis for unusually long values.
+        let value_w=(value.chars().count() as i32*8+12).clamp(64,(end-left-100).max(64));
+        let split=end-value_w;
+        single(dc,rect(left,r.top,split-9,r.bottom),&name,color,0);
+        let vcolor=if !available&&kind!=RowKind::Info{DISABLED}
+            else if kind==RowKind::Info{TEXT}else if selected{ACCENT}else{CYAN};
+        single(dc,rect(split,r.top,end,r.bottom),&value,vcolor,DT_RIGHT);
+    }else{single(dc,rect(left,r.top,end,r.bottom),&name,color,0);}
+    if is_adjust{
+        let c=if available{if selected{ACCENT}else{MUTED}}else{DISABLED};
+        single(dc,rect(right-45,r.top,right-23,r.bottom),"‹",c,DT_CENTER);
+        single(dc,rect(right-23,r.top,right,r.bottom),"›",c,DT_CENTER);
+    }else if matches!(kind,RowKind::Page|RowKind::Back){
+        single(dc,rect(right-19,r.top,right,r.bottom),if kind==RowKind::Back{"‹"}else{"›"},
+            if selected{ACCENT}else{MUTED},DT_CENTER);
+    }
+}
+fn paint_menu(dc:HDC,n:&Nav,layout:Layout,fonts:&Fonts){
+    let stock=unsafe{GetStockObject(DEFAULT_GUI_FONT)};
+    let previous=if stock.is_null(){stock}else{unsafe{SelectObject(dc,stock)}};
+    unsafe{SetBkMode(dc,TRANSPARENT as i32);}
+    paint_rect(dc,rect(0,0,WIDTH,layout.height()),BG);
+    gradient(dc,rect(0,0,WIDTH,64),[60,30,61],[25,32,55]);
+    gradient(dc,rect(0,0,WIDTH,4),[249,117,185],[139,121,246]);
+    Fonts::select(dc,fonts.title);
+    single(dc,rect(16,7,WIDTH-128,44),"VC MENU VI",TEXT,0);
+    Fonts::select(dc,fonts.small);
+    single(dc,rect(17,42,WIDTH-130,63),"STORY MODE  /  NATIVE TRAINER",rgb(210,186,222),0);
+    let player=n.player.map_or("WAITING",native::Player::name);
+    let pill=rect(WIDTH-112,17,WIDTH-15,44);
+    paint_rect(dc,pill,rgb(29,34,48));
+    paint_rect(dc,rect(pill.left+8,pill.top+11,pill.left+13,pill.top+16),if n.player.is_some(){CYAN}else{AMBER});
+    single(dc,rect(pill.left+17,pill.top,pill.right-4,pill.bottom),&player.to_uppercase(),if n.player.is_some(){CYAN}else{MUTED},DT_CENTER);
+    single(dc,rect(16,65,WIDTH-16,86),&native::state(),MUTED,0);
+    paint_rect(dc,rect(INSET,88,WIDTH-INSET,112),PANEL);
+    Fonts::select(dc,fonts.strong);
+    single(dc,rect(17,88,WIDTH-86,112),n.page.name(),TEXT,0);
+    Fonts::select(dc,fonts.small);
+    single(dc,rect(WIDTH-83,88,WIDTH-17,112),&format!("{:02} / {:02}",n.selected+1,layout.rows),ACCENT,DT_RIGHT);
+    let context=if n.page==Page::Home{config::warning().map(str::to_owned)}
+        else if n.page==Page::VehicleProtection{n.lock_shown.map(|v|v.target_label())}
+        else{None};
+    let context=context.unwrap_or_else(||n.page.parent().map_or("MAIN MENU  /  SELECT CATEGORY".into(),
+        |parent|format!("{}  /  {}",parent.name(),n.page.name())));
+    single(dc,rect(17,112,WIDTH-17,FIRST),&context,MUTED,0);
+    for (i,item) in items(n.page).iter().copied().enumerate(){
+        let (label,available)=n.row(item);
+        paint_row(dc,fonts,item,&label,available,i==n.selected,layout.row(i),i);
+    }
+    let bottom=layout.bottom();
+    paint_rect(dc,rect(INSET,bottom+7,WIDTH-INSET,bottom+62),PANEL);
+    paint_rect(dc,rect(INSET,bottom+7,WIDTH-INSET,bottom+8),LINE);
+    Fonts::select(dc,fonts.small);
+    single(dc,rect(18,bottom+9,WIDTH-18,bottom+25),"STATUS",ACCENT,0);
+    text_in(dc,rect(18,bottom+26,WIDTH-18,bottom+61),&native::message(),TEXT,DT_WORDBREAK);
+    let [toggle,up,down,left,right,confirm,back]=config::get().keys.map(config::key_label);
+    single(dc,rect(16,bottom+65,WIDTH-16,bottom+81),
+        &format!("{up}/{down} Navigate    {left}/{right} Adjust    {confirm} Select"),MUTED,DT_CENTER);
+    single(dc,rect(16,bottom+81,WIDTH-16,bottom+98),&format!("{back} Back    {toggle} Close"),MUTED,DT_CENTER);
+    if !previous.is_null()&&previous as isize != -1{unsafe{SelectObject(dc,previous);}}
 }
 unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT {
     match msg {
@@ -753,6 +964,7 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
                 n.confirmation.clear();
                 return 0;
             }
+            let x=(l as u32 as u16 as i16) as i32;
             let y=((l as u32>>16) as u16 as i16) as i32;
             let page=n.page;
             let player=n.player;
@@ -763,11 +975,20 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
                 unsafe{InvalidateRect(hwnd,std::ptr::null(),0);}
                 return 0;
             }
-            if y>=FIRST && y<FIRST+ROW*items(n.page).len() as i32{
-                let selected=((y-FIRST)/ROW) as usize;
+            let layout=Layout::new(items(n.page).len());
+            // Refuse a click queued for a page/player not actually painted.
+            if PAINTED.with(Cell::get)!=Some(Painted{page:n.page,player:n.player,layout}){
+                n.confirmation.clear();
+                unsafe{InvalidateRect(hwnd,std::ptr::null(),0);}
+                return 0;
+            }
+            if let Some(selected)=layout.hit(x,y){
                 if selected!=n.selected{n.confirmation.clear();}
                 n.selected=selected;
-                n.activate();
+                let item=items(n.page)[selected];
+                if let Some(d)=adjust_click(x).filter(|_|row_kind(item)==RowKind::Adjust){
+                    if n.row(item).1{n.adjust(d);}
+                }else{n.activate();}
                 unsafe{InvalidateRect(hwnd,std::ptr::null(),0);}
             }
             0
@@ -786,30 +1007,12 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
                     trainer::sampled_protection(n.player,trainer::ProtectionScope::Vehicle)
                 }else{None};
                 n.waypoint_shown=if n.page==Page::WaypointManager{teleport::sampled_waypoint(n.player)}else{None};
-                paint_rect(dc,RECT {left:0,top:0,right:WIDTH,bottom:HEIGHT},rgb(22,25,32));
-                paint_rect(dc,RECT {left:0,top:0,right:WIDTH,bottom:4},rgb(74,164,217));
-                let font=unsafe { GetStockObject(DEFAULT_GUI_FONT) };
-                let previous=unsafe { SelectObject(dc,font) };
-                unsafe { SetBkMode(dc,TRANSPARENT as i32); }
-                text(dc,14,13,"VC MENU VI   /   NATIVE TRAINER",rgb(239,244,251));
-                text(dc,14,37,&native::state(),rgb(151,187,209));
-                let subtitle=if n.page==Page::Home {config::warning().map(str::to_owned)}
-                    else if n.page==Page::VehicleProtection{n.lock_shown.map(|v|v.target_label())}
-                    else{None};
-                text(dc,14,62,&subtitle.unwrap_or_else(||format!("{}   |   Story Mode",n.page.name())),rgb(151,187,209));
-                for (i,item) in items(n.page).iter().copied().enumerate() {
-                    let y=FIRST+i as i32*ROW;
-                    if i==n.selected { paint_rect(dc,RECT{left:6,top:y,right:WIDTH-6,bottom:y+ROW-1},rgb(44,79,103)); }
-                    let (label,available)=n.row(item);
-                    text(dc,14,y+6,&label,if available {rgb(239,244,251)} else {rgb(125,132,147)});
-                }
-                let bottom=FIRST+ROW*items(n.page).len() as i32;
-                paint_rect(dc,RECT {left:8,top:bottom+6,right:WIDTH-8,bottom:bottom+7},rgb(75,85,98));
-                wrapped(dc,14,bottom+12,&native::message());
-                let [toggle,up,down,left,right,confirm,back]=config::get().keys.map(config::key_label);
-                let help=format!("{toggle} Close | {up}/{down} | {left}/{right} | {confirm} OK | {back} Back");
-                text(dc,14,HEIGHT-20,&help,rgb(151,187,209));
-                if !previous.is_null() { unsafe { SelectObject(dc,previous); } }
+                let layout=Layout::new(items(n.page).len());
+                FONTS.with(|fonts|{
+                    let fonts=fonts.get_or_init(Fonts::new);
+                    buffered(dc,layout.height(),|surface|paint_menu(surface,&n,layout,fonts));
+                });
+                PAINTED.with(|p|p.set(Some(Painted{page:n.page,player:n.player,layout})));
             }
             unsafe { EndPaint(hwnd,&ps); }
             0
@@ -824,7 +1027,7 @@ fn foreground_game(menu:HWND)->Option<(HWND,RECT)> {
     unsafe { GetWindowThreadProcessId(hwnd,&mut pid); }
     if pid!=unsafe { GetCurrentProcessId() } || unsafe { IsIconic(hwnd) }!=0 { return None; }
     let mut r=RECT::default();
-    if unsafe { GetWindowRect(hwnd,&mut r) }==0 || r.right-r.left<WIDTH || r.bottom-r.top<200 { return None; }
+    if unsafe { GetWindowRect(hwnd,&mut r) }==0 || r.right-r.left<420 || r.bottom-r.top<200 { return None; }
     Some((hwnd,r))
 }
 // Repeat directional navigation only, never confirmation, back or toggle.
@@ -864,7 +1067,7 @@ pub(crate) fn run(module:usize) {
     };
     if unsafe { RegisterClassW(&wc) }==0 { return; }
     let hwnd=unsafe { CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE,
-        class.as_ptr(),title.as_ptr(),WS_POPUP,30,30,WIDTH,HEIGHT,
+        class.as_ptr(),title.as_ptr(),WS_POPUP,30,30,WIDTH,MAX_HEIGHT,
         std::ptr::null_mut(),std::ptr::null_mut(),module as _,std::ptr::null()) };
     if hwnd.is_null() { return; }
     let mut location_file=teleport::LocationFile::load();
@@ -890,6 +1093,7 @@ pub(crate) fn run(module:usize) {
         let same_host=host.is_some()&&host==previous_host;
         if !same_host{
             MOUSE_HOST.with(|v|v.set(0));
+            PAINTED.with(|p|p.set(None));
             let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
             n.confirmation.clear();n.seats=SeatSelection::new();n.lock_shown=None;n.waypoint_shown=None;
         }
@@ -920,6 +1124,7 @@ pub(crate) fn run(module:usize) {
         if foreground.is_some() {
             if edges[0] {
                 open=!open;
+                PAINTED.with(|p|p.set(None));
                 {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.confirmation.clear();n.seats=SeatSelection::new();n.lock_shown=None;n.waypoint_shown=None;}
                 if open { native::request_init(); }
             }
@@ -959,16 +1164,21 @@ pub(crate) fn run(module:usize) {
         stats::read_interest(read);
         MOUSE_HOST.with(|v|v.set(if open{host.map_or(0,|window|window as usize)}else{0}));
         if let Some((_,r))=foreground.filter(|_|open) {
-            let pos=(r.left+24,r.top+48);
-            if !shown || location!=Some(pos) {
-                unsafe { SetWindowPos(hwnd,HWND_TOPMOST,pos.0,pos.1,WIDTH,HEIGHT,SWP_NOACTIVATE|SWP_SHOWWINDOW); }
-                shown=true; location=Some(pos);
+            let layout={let n=NAV.lock().unwrap_or_else(|e|e.into_inner());Layout::new(items(n.page).len())};
+            let pos=layout.position(r);
+            let changed=!shown||location!=Some(pos);
+            if changed{
+                PAINTED.with(|p|p.set(None));
+                if unsafe{SetWindowPos(hwnd,HWND_TOPMOST,pos.0,pos.1,WIDTH,pos.2,SWP_NOACTIVATE|SWP_SHOWWINDOW)}!=0{
+                    shown=true;location=Some(pos);
+                }
             }
-            if edges.iter().any(|e|*e) || refresh.elapsed()>=Duration::from_millis(200) {
+            if changed||edges.iter().any(|e|*e)||refresh.elapsed()>=Duration::from_millis(200){
                 unsafe { InvalidateRect(hwnd,std::ptr::null(),0); }
                 refresh=std::time::Instant::now();
             }
         } else if shown {
+            PAINTED.with(|p|p.set(None));
             {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.confirmation.clear();}
             unsafe { ShowWindow(hwnd,SW_HIDE); } shown=false;
         }
@@ -1101,9 +1311,46 @@ mod config_menu_tests{
         assert!(selection.confirmed_action().is_none());
         assert_eq!(selection.slot,0);
     }
-    #[test] fn basic_pages_fit_fixed_window(){
+    #[test] fn layout_resizes_and_hit_tests_only_visible_rows(){
+        let short=Layout::new(4);
+        let full=Layout::new(MAX_ROWS);
+        assert_eq!(full.height(),MAX_HEIGHT);
+        assert_eq!(full.height()-short.height(),5*ROW);
+        assert_eq!(short.hit(INSET,FIRST),Some(0));
+        assert_eq!(short.hit(WIDTH-INSET-1,FIRST+ROW-1),Some(0));
+        assert_eq!(short.hit(INSET,FIRST+ROW),Some(1));
+        assert_eq!(short.hit(INSET,short.bottom()-1),Some(3));
+        assert_eq!(short.hit(INSET-1,FIRST),None);
+        assert_eq!(short.hit(WIDTH-INSET,FIRST),None);
+        assert_eq!(short.hit(INSET,FIRST-1),None);
+        assert_eq!(short.hit(INSET,short.bottom()),None);
+        let host=rect(100,50,1000,900);
+        let (x,y,h)=full.position(host);
+        assert!(x>=host.left&&x+WIDTH<=host.right&&y>=host.top&&y+h<=host.bottom);
+        let small=rect(100,50,520,250);
+        assert_eq!(full.position(small),(100,50,MAX_HEIGHT));
+        let right=WIDTH-INSET-9;
+        assert_eq!(adjust_click(right-46),None);
+        assert_eq!(adjust_click(right-45),Some(-1));
+        assert_eq!(adjust_click(right-24),Some(-1));
+        assert_eq!(adjust_click(right-23),Some(1));
+        assert_eq!(adjust_click(right),None);
+    }
+    #[test] fn row_presentation_distinguishes_controls_and_readouts(){
+        assert_eq!(row_kind(Item::Page(Page::Player)),RowKind::Page);
+        assert_eq!(row_kind(Item::Rank(0)),RowKind::Adjust);
+        assert_eq!(row_kind(Item::WeatherInfo),RowKind::Info);
+        assert_eq!(row_kind(Item::Action(Action::ToggleAssist(assist::Mode::Ammo))),RowKind::Toggle);
+        assert_eq!(row_parts(RowKind::Page,"Player  >"),("Player".into(),None));
+        assert_eq!(row_parts(RowKind::Adjust,"Amount step: $100  < >"),("Amount step".into(),Some("$100".into())));
+        assert_eq!(row_parts(RowKind::Adjust,"1 / 4: Driver  < > / OK select"),("1 / 4".into(),Some("Driver / OK select".into())));
+        assert_eq!(row_parts(RowKind::Toggle,"Auto refill ammo: ON"),("Auto refill ammo".into(),Some("ON".into())));
+        assert_eq!(row_parts(RowKind::Action,"Unlock nearby vehicle [locked]"),("Unlock nearby vehicle".into(),Some("locked".into())));
+        assert_eq!(row_parts(RowKind::Info,"No active map waypoint"),("No active map waypoint".into(),None));
+    }
+    #[test] fn basic_pages_fit_window(){
         for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WAYPOINT_MANAGER,WORLD,WEATHER,WEATHER_TEST]{
-            assert!(page.len()<=9);
+            assert!(page.len()<=MAX_ROWS);
         }
         assert!(page_allowed(Page::HealthEditor,config::Settings::default()));
     }
