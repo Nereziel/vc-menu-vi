@@ -11,6 +11,7 @@ const HEADING:u64=0x91D0AAF83DCF226A;
 const FORWARD:u64=0xA44F6468DBED263F;
 const ACTIVE_WAYPOINT:u64=0x3954A11BDFD4E440;
 const WAYPOINT:u64=0x3C0878C4D64CF2F8;
+const WAYPOINT_OFF:u64=0xFDF2CBC60573BE17;
 const FOCUS:u64=0x99BABF1DDA091077;
 const CLEAR_FOCUS:u64=0x1B6C104179335083;
 const COLLISION_REQUEST:u64=0xAF2E76B07C5728E9;
@@ -32,6 +33,8 @@ pub(crate) const WAYPOINT_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALT
 pub(crate) const FORWARD_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS,HEADING,FORWARD,
     FOCUS,CLEAR_FOCUS,COLLISION_REQUEST,COLLISION_READY,MOVE];
 pub(crate) const POSITION_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS];
+pub(crate) const WAYPOINT_READ:&[u64]=&[HEALTH,ACTIVE_WAYPOINT,WAYPOINT,COORDS];
+pub(crate) const WAYPOINT_CLEAR:&[u64]=&[HEALTH,ACTIVE_WAYPOINT,WAYPOINT,WAYPOINT_OFF];
 pub(crate) const SAVE_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS,HEADING];
 pub(crate) const RETURN_REQUIRED:&[u64]=&[VEHICLE,IN_VEHICLE,ANY_VEHICLE,HEALTH,COORDS,HEADING,FOCUS,CLEAR_FOCUS,
     COLLISION_REQUEST,COLLISION_READY,MOVE];
@@ -186,6 +189,89 @@ impl PositionSample{
     }
 }
 static SAMPLE:Mutex<Option<PositionSample>>=Mutex::new(None);
+pub(crate) type WaypointKey=[u32;2];
+fn waypoint_key(v:Vec3)->WaypointKey{[v.x.to_bits(),v.y.to_bits()]}
+#[derive(Clone,Copy,Debug)]
+pub(crate) enum WaypointSample{Inactive,Active{position:Vec3,distance:f32}}
+impl WaypointSample{
+    pub(crate) fn key(self)->Option<WaypointKey>{
+        match self{Self::Inactive=>None,Self::Active{position,..}=>Some(waypoint_key(position))}
+    }
+    pub(crate) fn label(self)->String{
+        match self{
+            Self::Inactive=>"No active map waypoint".into(),
+            Self::Active{position,..}=>format!("Waypoint X/Y: {:.1}, {:.1}",position.x,position.y),
+        }
+    }
+    pub(crate) fn distance_label(self)->String{
+        match self{
+            Self::Inactive=>"Distance: unavailable".into(),
+            Self::Active{distance,..}=>format!("Distance (horizontal): {distance:.0} m"),
+        }
+    }
+}
+#[derive(Clone,Copy)]
+struct WaypointView{player:Player,sample:WaypointSample,at:Instant}
+impl WaypointView{
+    fn fresh(self,p:Option<Player>,now:Instant)->bool{
+        Some(self.player)==p&&now.saturating_duration_since(self.at)<Duration::from_secs(3)
+    }
+}
+static WAYPOINT_VIEW:Mutex<Option<WaypointView>>=Mutex::new(None);
+pub(crate) fn sampled_waypoint(player:Option<Player>)->Option<WaypointSample>{
+    (*WAYPOINT_VIEW.lock().unwrap_or_else(|e|e.into_inner()))
+        .filter(|v|v.fresh(player,Instant::now())).map(|v|v.sample)
+}
+pub(crate) fn publish_waypoint(p:Player,sample:Option<WaypointSample>){
+    let mut view=WAYPOINT_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(sample)=sample{*view=Some(WaypointView{player:p,sample,at:Instant::now()});}
+    else if view.as_ref().is_some_and(|v|v.player==p){*view=None;}
+}
+fn read_waypoint(s:&Session<'_>)->Result<Option<Vec3>,&'static str>{
+    if !s.flag(ACTIVE_WAYPOINT,&[])?{return Ok(None);}
+    let w=Vec3::decode(s.call(WAYPOINT,&[],2)?)?;
+    if w.x==0.0&&w.y==0.0{return Err("Waypoint position unavailable.");}
+    if !s.flag(ACTIVE_WAYPOINT,&[])?{return Err("Waypoint changed while reading.");}
+    Ok(Some(w))
+}
+fn require_waypoint(s:&Session<'_>,expected:Option<WaypointKey>)->Result<Vec3,&'static str>{
+    let position=read_waypoint(s)?.ok_or("Set a map waypoint first.")?;
+    if expected.is_some_and(|key|key!=waypoint_key(position)){return Err("Waypoint changed; confirm the new pin again.");}
+    Ok(position)
+}
+pub(crate) fn waypoint_values(s:&Session<'_>,p:Player)->Result<WaypointSample,&'static str>{
+    s.preflight(WAYPOINT_READ)?;
+    s.check_player(p)?;
+    if !(1..=1_000_000).contains(&s.scalar(HEALTH,&p.ped.0)?){return Err("Player unavailable.");}
+    let sample=if let Some(position)=read_waypoint(s)?{
+        let here=coords(s,p.ped)?;
+        // Z can be a map-pin sentinel. Distance and identity use XY only.
+        let distance=(position.x-here.x).hypot(position.y-here.y);
+        require_waypoint(s,Some(waypoint_key(position)))?;
+        WaypointSample::Active{position,distance}
+    }else{WaypointSample::Inactive};
+    s.check_player(p)?;
+    Ok(sample)
+}
+pub(crate) fn inspect_waypoint(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    let result=waypoint_values(s,p);
+    publish_waypoint(p,result.ok());
+    result.map(|v|if v.key().is_some(){"Active waypoint sampled."}else{"No active map waypoint."})
+}
+pub(crate) fn clear_waypoint(s:&Session<'_>,p:Player,expected:WaypointKey)->Result<&'static str,&'static str>{
+    s.preflight(WAYPOINT_CLEAR)?;
+    s.check_player(p)?;
+    if !(1..=1_000_000).contains(&s.scalar(HEALTH,&p.ped.0)?){return Err("Player unavailable.");}
+    require_waypoint(s,Some(expected))?;
+    s.check_player(p)?;
+    publish_waypoint(p,None);
+    require_waypoint(s,Some(expected))?;
+    s.call(WAYPOINT_OFF,&[],0)?;
+    s.check_player(p)?;
+    if s.flag(ACTIVE_WAYPOINT,&[])?{return Err("Waypoint removal not confirmed; no retry.");}
+    publish_waypoint(p,Some(WaypointSample::Inactive));
+    Ok("Map waypoint cleared and verified.")
+}
 fn owner(character:u32)->Option<usize>{
     match character {0x2FE5AF54=>Some(0),0x257E5BAC=>Some(1),_=>None}
 }
@@ -313,8 +399,11 @@ fn validate_companion_placement(s:&Session<'_>,p:Player,anchor:CompanionAnchor,d
     Ok(())
 }
 pub(crate) fn coords(s:&Session<'_>,e:Guid)->Result<Vec3,&'static str>{
+    coords_with_alive(s,e,true)
+}
+pub(crate) fn coords_with_alive(s:&Session<'_>,e:Guid,alive:bool)->Result<Vec3,&'static str>{
     let [a,b]=e.0;
-    Vec3::decode(s.call(COORDS,&[a,b,1],2)?)
+    Vec3::decode(s.call(COORDS,&[a,b,u64::from(alive)],2)?)
 }
 pub(crate) fn valid_heading(h:f32)->bool{h.is_finite()&&h.abs()<=std::f32::consts::TAU+0.001}
 pub(crate) fn heading(s:&Session<'_>,e:Guid)->Result<f32,&'static str>{
@@ -360,16 +449,15 @@ pub(crate) fn sample(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>
     result.map(|_|"Current coordinates sampled; adjust X/Y and choose ground teleport.")
 }
 #[derive(Clone,Copy)]
-pub(crate) enum Destination { Waypoint,Companion,Forward,Return(u8),Previous,Coordinates(i32,i32) }
+pub(crate) enum Destination { Waypoint,PreviewedWaypoint(WaypointKey),Companion,Forward,Return(u8),Previous,Coordinates(i32,i32) }
 pub(crate) fn begin(s:&Session<'_>,p:Player,d:Destination)->Result<&'static str,&'static str>{
     if busy() { return Err("Teleport or streaming cleanup already pending."); }
     let e=target(s,p)?;
     let mut companion=None;
     let (position,heading,ground)=match d {
-        Destination::Waypoint=>{
-            if !s.flag(ACTIVE_WAYPOINT,&[])? { return Err("Set a map waypoint first."); }
-            let w=Vec3::decode(s.call(WAYPOINT,&[],2)?)?;
-            if w.x==0.0 && w.y==0.0 { return Err("Waypoint position unavailable."); }
+        Destination::Waypoint|Destination::PreviewedWaypoint(_)=>{
+            let expected=match d{Destination::PreviewedWaypoint(key)=>Some(key),_=>None};
+            let w=require_waypoint(s,expected)?;
             (w,heading(s,e)?,true)
         },
         Destination::Companion=>{
@@ -403,6 +491,7 @@ pub(crate) fn begin(s:&Session<'_>,p:Player,d:Destination)->Result<&'static str,
     if !position.valid() { return Err("Invalid teleport coordinates."); }
     s.check_player(p)?;
     if target(s,p)?!=e { return Err("Vehicle changed before teleport."); }
+    if let Destination::PreviewedWaypoint(key)=d{require_waypoint(s,Some(key))?;}
     let [x,y]=position.slots();
     // Acquire the cleanup obligation before requesting streaming focus.
     CLEANUP.store(true,Ordering::Release);
@@ -507,6 +596,20 @@ pub(crate) fn tick(s:&Session<'_>)->Option<String>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn waypoint_identity_uses_xy_and_sample_expires(){
+        let now=Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:1};
+        let position=Vec3::new(123.0,456.0,-200.0);
+        let sample=WaypointSample::Active{position,distance:10.0};
+        assert_eq!(sample.key(),Some(waypoint_key(Vec3::new(123.0,456.0,40.0))));
+        assert_ne!(sample.key(),Some(waypoint_key(Vec3::new(124.0,456.0,-200.0))));
+        assert_eq!(WaypointSample::Inactive.key(),None);
+        let view=WaypointView{player:p,sample,at:now};
+        assert!(view.fresh(Some(p),now+Duration::from_secs(2)));
+        assert!(!view.fresh(Some(p),now+Duration::from_secs(3)));
+        assert!(!view.fresh(Some(Player{character:2,..p}),now));
+        assert!(!view.fresh(None,now));
+    }
     #[test] fn position_sample_is_player_bound_and_expires(){
         let now=Instant::now();
         let p=Player{ped:Guid([1,2]),index:0,character:1};

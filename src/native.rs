@@ -415,7 +415,7 @@ fn submit_inner(action:Action,expected_player:Option<Player>) {
     if action==Action::CancelTeleport {
         if let Ok(mut p)=PENDING.try_lock() {
             let queued_move=p.as_ref().is_some_and(|r|matches!(r.action,
-                Action::Waypoint|Action::ToCompanion|Action::Forward|Action::ReturnPosition(_)|Action::PreviousPosition|Action::Coordinates(..)));
+                Action::Waypoint|Action::WaypointAt(_)|Action::ToCompanion|Action::Forward|Action::ReturnPosition(_)|Action::PreviousPosition|Action::Coordinates(..)));
             if !crate::teleport::busy() && !queued_move {
                 status("No teleport pending.");
                 return;

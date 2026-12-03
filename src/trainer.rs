@@ -38,6 +38,9 @@ const CLOSEST_VEHICLE:u64=0xC9BAE7E4AD0BA2FC;
 // Candidate flags from the GTA V native reference; VI semantics are still
 // unverified. Only the closest independently validated return is eligible.
 const CLOSEST_FLAGS:[u64;3]=[70,127,0];
+// ViceHook 0.3.0 uses GET_ENTITY_COORDS(ped,false), radius 50, model 0,
+// flags 70. This is only a query radius; every action keeps the INI limit.
+const CLOSEST_SEARCH_RADIUS_M:u8=50;
 const NEARBY_VEHICLE_REQUIRED:&[u64]=&[ANY_VEHICLE,ON_FOOT,IS_ENTITY_VEHICLE,ENTITY_COORDS,CLOSEST_VEHICLE,crate::native::EXISTS];
 const SEAT_COUNT:u64=0x00C5E83C65A878C9;
 const MAX_PASSENGERS:u64=0xEA19D1F9563AA0E3;
@@ -113,7 +116,7 @@ pub(crate) enum Action {
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
     VehicleLock(bool,Option<VehicleTarget>),ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
-    Waypoint,ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
+    Waypoint,WaypointAt(teleport::WaypointKey),InspectWaypoint,ClearWaypoint(teleport::WaypointKey),ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
     InspectWeather,SetWeather(Weather),ClearWeather,
     RefillAllVitals,TestAllBuffs(bool),BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
@@ -194,7 +197,9 @@ impl Action {
             Self::GrantCash(100_000)=>"Add $100,000 (transaction)",
             Self::GrantCash(1_000_000)=>"Add $1,000,000 (transaction)",
             Self::GrantCash(_)=>"Add selected cash (transaction)",
-            Self::Waypoint=>"Teleport to map waypoint",
+            Self::Waypoint|Self::WaypointAt(_)=>"Teleport to map waypoint",
+            Self::InspectWaypoint=>"Refresh map waypoint",
+            Self::ClearWaypoint(_)=>"Clear map waypoint",
             Self::ToCompanion=>"Teleport near other protagonist",
             Self::Forward=>"Forward 5 m",
             Self::SavePosition(_)=>"Save current position in slot",
@@ -263,7 +268,9 @@ impl Action {
             Self::InspectFitness=>stats::FITNESS_READ,
             Self::SetFitness(..)|Self::MaxFitness(..)=>stats::FITNESS_WRITE,
             Self::InspectCash|Self::GrantCash(_)=>&[], // pinned internal worker checks in cash.rs
-            Self::Waypoint=>teleport::WAYPOINT_REQUIRED,
+            Self::Waypoint|Self::WaypointAt(_)=>teleport::WAYPOINT_REQUIRED,
+            Self::InspectWaypoint=>teleport::WAYPOINT_READ,
+            Self::ClearWaypoint(_)=>teleport::WAYPOINT_CLEAR,
             Self::ToCompanion=>teleport::COMPANION_REQUIRED,
             Self::Forward=>teleport::FORWARD_REQUIRED,
             Self::SavePosition(_)=>teleport::SAVE_REQUIRED,
@@ -400,7 +407,7 @@ fn check_nearby_target(s:&Session<'_>,p:Player,v:Guid,radius:u8)->Result<(),&'st
     if !s.flag(crate::native::EXISTS,&v.0)?||!s.flag(IS_ENTITY_VEHICLE,&v.0)?{
         return Err("Nearby vehicle no longer valid.");
     }
-    if !nearby_position_ok(teleport::coords(s,p.ped)?,teleport::coords(s,v)?,radius){
+    if !nearby_position_ok(teleport::coords_with_alive(s,p.ped,false)?,teleport::coords_with_alive(s,v,false)?,radius){
         return Err("Nearby vehicle out of range; move closer.");
     }
     s.check_player(p)
@@ -413,21 +420,24 @@ fn lock_target(s:&Session<'_>,p:Player,cfg:config::Settings)->Result<VehicleTarg
 fn find_nearby_vehicle(s:&Session<'_>,p:Player,radius:u8)->Result<VehicleTarget,&'static str>{
     s.preflight(NEARBY_VEHICLE_REQUIRED).map_err(|_|"Nearby vehicle lookup unavailable.")?;
     check_on_foot(s,p)?;
-    let origin=teleport::coords(s,p.ped)?;
+    let origin=teleport::coords_with_alive(s,p.ped,false)?;
     let mut best:Option<(Guid,f32)>=None;
+    let mut outside_range=false;
     let mut seen=[None;CLOSEST_FLAGS.len()];
     for (i,flags) in CLOSEST_FLAGS.into_iter().enumerate(){
         s.check_player(p)?;
-        let Some(v)=vehicle_candidate(s,CLOSEST_VEHICLE,&closest_vehicle_args(origin,radius,flags))?else{continue;};
+        let Some(v)=vehicle_candidate(s,CLOSEST_VEHICLE,&closest_vehicle_args(origin,CLOSEST_SEARCH_RADIUS_M,flags))?else{continue;};
         if seen[..i].contains(&Some(v)){continue;}
         seen[i]=Some(v);
         if !s.flag(IS_ENTITY_VEHICLE,&v.0)?{continue;}
-        let position=teleport::coords(s,v)?;
-        if !nearby_position_ok(origin,position,radius){continue;}
+        let position=teleport::coords_with_alive(s,v,false)?;
+        if !nearby_position_ok(origin,position,radius){outside_range=true;continue;}
         let distance=origin.distance(position);
         if best.is_none_or(|(_,old)|distance<old){best=Some((v,distance));}
     }
-    let (v,_)=best.ok_or("No valid nearby vehicle (filters 70/127/0); stand closer.")?;
+    let (v,_)=best.ok_or(if outside_range{
+        "Vehicle detected beyond action range or vertical limit."
+    }else{"No valid vehicle detected (50 m search)."})?;
     check_nearby_target(s,p,v,radius)?;
     Ok(VehicleTarget{vehicle:v,nearby:true})
 }
@@ -505,7 +515,7 @@ pub(crate) struct ProtectionSample{
 }
 impl ProtectionSample{
     pub(crate) fn target_label(self)->String{
-        let Some(target)=self.target else{return if self.target_error.is_some(){"No confirmed vehicle".into()}else{"Waiting for vehicle".into()};};
+        let Some(target)=self.target else{return self.target_error.unwrap_or("Waiting for vehicle").into();};
         let prefix=if target.nearby{"Nearby"}else{"Current"};
         let name=self.model.map_or("vehicle".into(),|model|
             crate::vehicle_catalog::name_for_model(model).map_or_else(||format!("{model:016X}"),str::to_owned));
@@ -591,7 +601,7 @@ fn read_protection(s:&Session<'_>,p:Player,scope:ProtectionScope)->Result<Protec
         .ok().map(|r|r[0]).filter(|model|*model!=0&&*model!=u64::MAX);
     if target.nearby{
         // Preview only lock state. Do not expose nearby tyre/damage toggles.
-        sample.distance=Some(teleport::coords(s,p.ped)?.distance(teleport::coords(s,v)?));
+        sample.distance=Some(teleport::coords_with_alive(s,p.ped,false)?.distance(teleport::coords_with_alive(s,v,false)?));
         check_nearby_target(s,p,v,cfg.nearby_vehicle_radius_m)?;
     }else{
         sample.damage_protected=s.preflight(&[CAN_DAMAGE]).and_then(|_|s.flag(CAN_DAMAGE,&v.0)).ok().map(|v|!v);
@@ -1345,6 +1355,9 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::InspectCash=>cash::refresh(s,p),
         Action::GrantCash(amount)=>cash::grant(s,p,amount),
         Action::Waypoint=>teleport::begin(s,p,Destination::Waypoint),
+        Action::WaypointAt(key)=>teleport::begin(s,p,Destination::PreviewedWaypoint(key)),
+        Action::InspectWaypoint=>teleport::inspect_waypoint(s,p),
+        Action::ClearWaypoint(key)=>teleport::clear_waypoint(s,p,key),
         Action::ToCompanion=>teleport::begin(s,p,Destination::Companion),
         Action::Forward=>teleport::begin(s,p,Destination::Forward),
         Action::SavePosition(slot)=>teleport::save(s,p,slot),
@@ -1443,6 +1456,11 @@ mod tests{
         let p=teleport::Vec3::new(1.0,2.0,3.0);
         let [a,b]=p.slots();
         assert_eq!(CLOSEST_FLAGS,[70,127,0]);
+        assert_eq!(CLOSEST_SEARCH_RADIUS_M,50);
+        assert_eq!(closest_vehicle_args(p,CLOSEST_SEARCH_RADIUS_M,70),[a,b,u64::from(50.0f32.to_bits()),0,70]);
+        // The larger query radius must never become the allowed write radius.
+        assert!(!nearby_position_ok(p,teleport::Vec3::new(21.0,2.0,3.0),6));
+        assert!(!nearby_position_ok(p,teleport::Vec3::new(21.0,2.0,3.0),CLOSEST_SEARCH_RADIUS_M));
         for flags in CLOSEST_FLAGS{assert_eq!(closest_vehicle_args(p,6,flags),[a,b,u64::from(6.0f32.to_bits()),0,flags]);}
         assert_eq!(raw_candidate([0,0]),None);
         assert_eq!(raw_candidate([u64::MAX,0]),None);

@@ -20,7 +20,7 @@ const HEIGHT:i32=FIRST+ROW*9+90;
 // mouse click must still belong to the exact visible foreground host.
 thread_local!{static MOUSE_HOST:Cell<usize>=const{Cell::new(0)};}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,HealthEditor,Assists,Statistics,CapacityTools,Fitness,Cash,Vehicle,VehicleMaintenance,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,Equipment,AmmoPools,World,Weather,Experiments,FocusTest,WeaponCatalog,VehicleSpawn,ClipTest }
+enum Page { Home,Player,HealthEditor,Assists,Statistics,CapacityTools,Fitness,Cash,Vehicle,VehicleMaintenance,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,WaypointManager,Equipment,AmmoPools,World,Weather,Experiments,FocusTest,WeaponCatalog,VehicleSpawn,ClipTest }
 impl Page {
     fn protection_scope(self)->Option<trainer::ProtectionScope>{
         match self{
@@ -39,6 +39,7 @@ impl Page {
             Self::Weather=>Some(stats::ReadScope::Weather),
             Self::Cash=>Some(stats::ReadScope::Cash),
             Self::Coordinates=>Some(stats::ReadScope::Position),
+            Self::WaypointManager=>Some(stats::ReadScope::Waypoint),
             _=>None,
         }
     }
@@ -50,7 +51,7 @@ impl Page {
             Self::Cash|Self::CapacityTools=>Self::Statistics,
             Self::VehicleMaintenance|Self::VehicleProtection|Self::VehicleSpawn=>Self::Vehicle,
             Self::VehicleSeats|Self::VehicleStatus=>Self::VehicleProtection,
-            Self::Locations|Self::Coordinates=>Self::Teleport,
+            Self::Locations|Self::Coordinates|Self::WaypointManager=>Self::Teleport,
             Self::Fitness|Self::FocusTest=>Self::Experiments,
             Self::WeaponCatalog|Self::ClipTest=>Self::Equipment,
             Self::AmmoPools=>Self::Equipment,
@@ -60,12 +61,12 @@ impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",Self::CapacityTools=>"Capacity shortcuts",
             Self::HealthEditor=>"Health / appearance",Self::Assists=>"Automatic assists",Self::Experiments=>"Experiments / Diagnostics",Self::FocusTest=>"Special ability test",Self::WeaponCatalog=>"Weapon catalog",Self::VehicleSpawn=>"Spawn vehicle",Self::ClipTest=>"No reload test",
-            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance",Self::VehicleProtection=>"Vehicle access / protection",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather"}
+            Self::Fitness=>"Fitness (saved stats)",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance",Self::VehicleProtection=>"Vehicle access / protection",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport & waypoints",Self::WaypointManager=>"Waypoint manager",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather"}
     }
 }
 #[derive(Clone,Copy)]
 enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,HealthInfo,HealthTarget,ApplyHealth,SeatCurrent,SeatChoice,SeatInfo,ApplySeat,VehicleModelInfo,VehicleHealthInfo(u8),VehicleSpeedInfo,VehicleLockInfo,VehicleDamageInfo,
-    Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,
+    Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,WaypointInfo,WaypointDistance,GoWaypoint,ClearWaypoint,
     FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,AmmoPoolChoice,AmmoPoolInfo,ReserveTarget,ApplyReserve,MaxSelectedPool,AcquireWeapon,EquipWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
     ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
@@ -107,7 +108,9 @@ const VEHICLE_STATUS:&[Item]=&[Item::Action(Action::InspectVehicleStatus),Item::
     Item::VehicleLockInfo,Item::VehicleDamageInfo,Item::Back];
 const VEHICLE_SEATS:&[Item]=&[Item::Action(Action::InspectSeats),Item::SeatCurrent,Item::SeatChoice,Item::SeatInfo,Item::ApplySeat,Item::Back];
 const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Action(Action::ToCompanion),Item::Action(Action::Forward),Item::Page(Page::Locations),Item::Page(Page::Coordinates),
-    Item::Action(Action::PreviousPosition),Item::Action(Action::CancelTeleport),Item::Back];
+    Item::Action(Action::PreviousPosition),Item::Page(Page::WaypointManager),Item::Action(Action::CancelTeleport),Item::Back];
+const WAYPOINT_MANAGER:&[Item]=&[Item::Action(Action::InspectWaypoint),Item::WaypointInfo,Item::WaypointDistance,
+    Item::GoWaypoint,Item::ClearWaypoint,Item::Action(Action::CancelTeleport),Item::Back];
 const LOCATIONS:&[Item]=&[Item::Slot,Item::SlotInfo,Item::StorageInfo,Item::SaveSlot,Item::LoadSlot,Item::ClearSlot,Item::Back];
 const COORDINATES:&[Item]=&[Item::Action(Action::InspectPosition),Item::PositionInfo,Item::CoordStep,
     Item::CoordAxis(0),Item::CoordAxis(1),Item::GoCoordinates,Item::Action(Action::CancelTeleport),Item::Back];
@@ -156,7 +159,7 @@ fn items(p:Page)->&'static [Item] {
         Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
         Page::Player=>PLAYER_ROWS.get_or_init(||PLAYER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::HealthEditor=>HEALTH_EDITOR_ROWS.get_or_init(||HEALTH_EDITOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Assists=>ASSISTS,Page::Statistics=>STATS,Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>VEHICLE_MAINTENANCE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
         Page::FocusTest=>FOCUS_TEST,Page::WeaponCatalog=>WEAPON_ROWS.get_or_init(||WEAPON_CATALOG.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleSpawn=>VEHICLE_SPAWN,Page::ClipTest=>CLIP_TEST,
-        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT_ROWS.get_or_init(||TELEPORT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::Equipment=>EQUIPMENT_ROWS.get_or_init(||EQUIPMENT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER
+        Page::Fitness=>FITNESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT_ROWS.get_or_init(||TELEPORT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::WaypointManager=>WAYPOINT_MANAGER,Page::Equipment=>EQUIPMENT_ROWS.get_or_init(||EQUIPMENT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER
     }
 }
 // Restore the actual submenu entry, not its index in the unfiltered list.
@@ -215,14 +218,14 @@ impl SeatSelection{
         (self.painted==Some(action)).then_some(action)
     }
 }
-struct Nav { page:Page,selected:usize,draft:stats::RankEdits,rank_step:usize,fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,confirmation:Confirmation,vehicle_category:u8,vehicle_ordinal:usize,spawn_distance:usize,cash_amount:u32,cash_step:usize,clock_draft:Option<[u8;2]>,health_draft:Option<(u32,u32)>,pool_choice:Option<u32>,reserve_draft:Option<(u32,i32,i32)>,seats:SeatSelection,lock_shown:Option<trainer::ProtectionSample> }
-static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],rank_step:1,fitness_draft:[None;3],player:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,confirmation:Confirmation::new(),vehicle_category:0,vehicle_ordinal:0,spawn_distance:1,cash_amount:1000,cash_step:1,clock_draft:None,health_draft:None,pool_choice:None,reserve_draft:None,seats:SeatSelection::new(),lock_shown:None});
+struct Nav { page:Page,selected:usize,draft:stats::RankEdits,rank_step:usize,fitness_draft:[Option<(u8,u8)>;3],player:Option<native::Player>,slot:u8,coord_step:usize,coord_draft:Option<[i32;2]>,weapon_category:u8,weapon_ordinal:usize,confirmation:Confirmation,vehicle_category:u8,vehicle_ordinal:usize,spawn_distance:usize,cash_amount:u32,cash_step:usize,clock_draft:Option<[u8;2]>,health_draft:Option<(u32,u32)>,pool_choice:Option<u32>,reserve_draft:Option<(u32,i32,i32)>,seats:SeatSelection,lock_shown:Option<trainer::ProtectionSample>,waypoint_shown:Option<teleport::WaypointSample> }
+static NAV:Mutex<Nav>=Mutex::new(Nav {page:Page::Home,selected:0,draft:[None;4],rank_step:1,fitness_draft:[None;3],player:None,slot:0,coord_step:2,coord_draft:None,weapon_category:0,weapon_ordinal:0,confirmation:Confirmation::new(),vehicle_category:0,vehicle_ordinal:0,spawn_distance:1,cash_amount:1000,cash_step:1,clock_draft:None,health_draft:None,pool_choice:None,reserve_draft:None,seats:SeatSelection::new(),lock_shown:None,waypoint_shown:None});
 impl Nav {
     fn sync(&mut self) {
         if !page_allowed(self.page,config::get()){self.page=Page::Home;self.selected=0;self.confirmation.clear();}
         self.selected=self.selected.min(items(self.page).len()-1);
         let p=native::player_snapshot();
-        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.confirmation.clear(); self.coord_draft=None; self.slot=0; self.clock_draft=None; self.health_draft=None; self.pool_choice=None; self.reserve_draft=None; self.seats=SeatSelection::new(); self.lock_shown=None; }
+        if self.player!=p { self.player=p; self.draft=[None;4]; self.fitness_draft=[None;3]; self.confirmation.clear(); self.coord_draft=None; self.slot=0; self.clock_draft=None; self.health_draft=None; self.pool_choice=None; self.reserve_draft=None; self.seats=SeatSelection::new(); self.lock_shown=None; self.waypoint_shown=None; }
         self.confirmation.expire(Instant::now(),config::get().confirmation_timeout());
         if self.confirmation.pending.is_some()&&!self.row(items(self.page)[self.selected]).1{self.confirmation.clear();}
         if self.health_draft.is_some_and(|(_,expected)|trainer::sampled_health(self.player).map(|v|v[1])!=Some(expected)){
@@ -369,7 +372,7 @@ impl Nav {
         if !matches!(items(self.page)[self.selected],Item::AcquireWeapon|Item::SpawnVehicle){self.confirmation.clear();}
         match items(self.page)[self.selected] {
             Item::Page(p)=>{ if !page_allowed(p,config::get()){return;} self.page=p; self.selected=0; self.draft=[None;4]; self.fitness_draft=[None;3];
-                self.lock_shown=None;
+                self.lock_shown=None;self.waypoint_shown=None;
                 if p==Page::VehicleSeats {self.seats=SeatSelection::new();}
                 if p==Page::AmmoPools {self.reserve_draft=None;}
                 if p==Page::HealthEditor {self.health_draft=None;}
@@ -453,6 +456,17 @@ impl Nav {
                     }
                 }
             },
+            Item::GoWaypoint|Item::ClearWaypoint=>{
+                let item=items(self.page)[self.selected];
+                if !self.row(item).1{return;}
+                if let Some((p,key))=self.player.zip(self.waypoint_shown.and_then(|v|v.key())){
+                    if teleport::sampled_waypoint(Some(p)).and_then(|v|v.key())!=Some(key){
+                        native::status("Waypoint preview changed; confirm again.");return;
+                    }
+                    let action=if matches!(item,Item::GoWaypoint){Action::WaypointAt(key)}else{Action::ClearWaypoint(key)};
+                    native::submit_for_player(action,p);
+                }
+            },
             Item::SaveSlot|Item::LoadSlot|Item::ClearSlot|Item::GoCoordinates=>{
                 let item=items(self.page)[self.selected];
                 if self.row(item).1 {
@@ -520,7 +534,7 @@ impl Nav {
                     }
                 }
             },
-            Item::Slot|Item::SlotInfo|Item::StorageInfo|Item::CoordStep|Item::CoordAxis(_)|Item::PositionInfo|
+            Item::Slot|Item::SlotInfo|Item::StorageInfo|Item::CoordStep|Item::CoordAxis(_)|Item::PositionInfo|Item::WaypointInfo|Item::WaypointDistance|
             Item::FocusInfo(_)|Item::FirearmCategory|Item::FirearmChoice|Item::FirearmInfo=>{},
             Item::ExportLog=>{
                 native::status(match experiments::export(){Ok(p)=>format!("Diagnostics saved: {}",p.display()),Err(e)=>e});
@@ -655,6 +669,14 @@ impl Nav {
                 (label.into(),self.row(Item::Action(action)).1 && (matches!(item,Item::SaveSlot)||self.player.is_some_and(|p|teleport::has_saved(p,self.slot))))
             },
             Item::PositionInfo=>(teleport::sample_label(self.player),false),
+            Item::WaypointInfo=>(self.waypoint_shown.map_or("Waypoint: waiting for sample".into(),|v|v.label()),false),
+            Item::WaypointDistance=>(self.waypoint_shown.map_or("Distance: unavailable".into(),|v|v.distance_label()),false),
+            Item::GoWaypoint|Item::ClearWaypoint=>{
+                let go=matches!(item,Item::GoWaypoint);
+                let label=if go{"Teleport to displayed waypoint"}else{"Clear displayed waypoint"};
+                (label.into(),self.waypoint_shown.and_then(|v|v.key()).is_some_and(|key|
+                    self.row(Item::Action(if go{Action::WaypointAt(key)}else{Action::ClearWaypoint(key)})).1))
+            },
             Item::CoordStep=>(format!("Coordinate step: {} m  < >",teleport::STEPS[self.coord_step]),true),
             Item::CoordAxis(i)=>(format!("{}: {}  < >",if i==0{"X"}else{"Y"},self.xy().map_or("refresh first".into(),|xy|xy[usize::from(i)].to_string())),
                 self.xy().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy()),
@@ -755,6 +777,7 @@ unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT 
                 n.lock_shown=if n.page==Page::VehicleProtection{
                     trainer::sampled_protection(n.player,trainer::ProtectionScope::Vehicle)
                 }else{None};
+                n.waypoint_shown=if n.page==Page::WaypointManager{teleport::sampled_waypoint(n.player)}else{None};
                 paint_rect(dc,RECT {left:0,top:0,right:WIDTH,bottom:HEIGHT},rgb(22,25,32));
                 paint_rect(dc,RECT {left:0,top:0,right:WIDTH,bottom:4},rgb(74,164,217));
                 let font=unsafe { GetStockObject(DEFAULT_GUI_FONT) };
@@ -860,7 +883,7 @@ pub(crate) fn run(module:usize) {
         if !same_host{
             MOUSE_HOST.with(|v|v.set(0));
             let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());
-            n.confirmation.clear();n.seats=SeatSelection::new();n.lock_shown=None;
+            n.confirmation.clear();n.seats=SeatSelection::new();n.lock_shown=None;n.waypoint_shown=None;
         }
         let mut poll_modified=false;
         if let Some(capture)=capture.as_ref().filter(|c|c.available()){
@@ -889,7 +912,7 @@ pub(crate) fn run(module:usize) {
         if foreground.is_some() {
             if edges[0] {
                 open=!open;
-                {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.confirmation.clear();n.seats=SeatSelection::new();n.lock_shown=None;}
+                {let mut n=NAV.lock().unwrap_or_else(|e|e.into_inner());n.confirmation.clear();n.seats=SeatSelection::new();n.lock_shown=None;n.waypoint_shown=None;}
                 if open { native::request_init(); }
             }
             if open {
@@ -1056,6 +1079,7 @@ mod config_menu_tests{
             (Page::Weather,stats::ReadScope::Weather),
             (Page::Cash,stats::ReadScope::Cash),
             (Page::Coordinates,stats::ReadScope::Position),
+            (Page::WaypointManager,stats::ReadScope::Waypoint),
         ]{assert_eq!(page.read_scope(),Some(scope));}
         for page in [Page::Home,Page::Vehicle,Page::VehicleSpawn,Page::Fitness,Page::Equipment]{
             assert_eq!(page.read_scope(),None);
@@ -1069,7 +1093,7 @@ mod config_menu_tests{
         assert_eq!(selection.slot,0);
     }
     #[test] fn basic_pages_fit_fixed_window(){
-        for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WORLD,WEATHER]{
+        for page in [PLAYER,HEALTH_EDITOR,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,TELEPORT,WAYPOINT_MANAGER,WORLD,WEATHER]{
             assert!(page.len()<=9);
         }
         assert!(page_allowed(Page::HealthEditor,config::Settings::default()));
