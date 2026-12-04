@@ -171,26 +171,47 @@ pub(crate) fn equip(s:&Session<'_>,p:Player,index:u8)->Result<&'static str,&'sta
 }
 // Shared write path for all, selected, and currently equipped owned firearms.
 // The setter raises reserve ammo and caps it in the game's own inventory path.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RaiseOutcome{
+    Skipped,
+    Confirmed,
+    Pending{target:Target,issued:Instant,amount:i32},
+}
+fn require_confirmed(outcome:RaiseOutcome)->Result<bool,&'static str>{
+    match outcome{
+        RaiseOutcome::Skipped=>Ok(false),
+        RaiseOutcome::Confirmed=>Ok(true),
+        RaiseOutcome::Pending{..}=>Err("Requested reserve not confirmed; earlier writes may have applied."),
+    }
+}
 fn raise_target(s:&Session<'_>,p:Player,t:Target,minimum:i32,require_current:bool)->Result<bool,&'static str>{
+    require_confirmed(raise_target_observed(s,p,t,minimum,require_current,false)?)
+}
+fn raise_target_observed(s:&Session<'_>,p:Player,t:Target,minimum:i32,require_current:bool,automatic:bool)->Result<RaiseOutcome,&'static str>{
     if !(1..=t.max).contains(&minimum){return Err("Requested reserve outside current capacity.");}
     s.check_player(p)?;
     if target(s,p,t.weapon)?!=Some(t){return Err("Owned firearm or ammo capacity changed; earlier writes may have applied.");}
     let before=current(s,p,t.ammo)?;
-    if require_current && current_weapon(s,p)?!=Some(t.weapon){return Ok(false);}
+    if require_current && current_weapon(s,p)?!=Some(t.weapon){return Ok(RaiseOutcome::Skipped);}
     if before<minimum{
         s.check_player(p)?;
+        if automatic&&crate::native::assist_stop_pending(){return Ok(RaiseOutcome::Skipped);}
         let [a,b]=p.ped.0;
         // The fourth logical argument (reason) is zero in the upstream in-game test.
-        let result=s.call(AMMO_SET,&[a,b,u64::from(t.ammo),minimum as u64,0],0)
-            .and_then(|_|{s.check_player(p)?;current(s,p,t.ammo)});
+        let result=s.call(AMMO_SET,&[a,b,u64::from(t.ammo),minimum as u64,0],0);
+        let issued=Instant::now();
+        let result=result.and_then(|_|{s.check_player(p)?;current(s,p,t.ammo)});
         match result{
-            Ok(after)=>{update_amount(p,t.ammo,after);if after<minimum{return Err("Requested reserve not confirmed; earlier writes may have applied.");}},
+            Ok(after)=>{
+                update_amount(p,t.ammo,after);
+                if after<minimum{return Ok(RaiseOutcome::Pending{target:t,issued,amount:after});}
+            },
             Err(reason)=>{invalidate();return Err(reason);}
         }
     }else{
         update_amount(p,t.ammo,before);
     }
-    Ok(true)
+    Ok(RaiseOutcome::Confirmed)
 }
 fn apply_targets(s:&Session<'_>,p:Player,targets:&[Target])->Result<&'static str,&'static str>{
     // Validate every planned reserve before writing; overlapping ammo pools are merged.
@@ -202,10 +223,13 @@ fn apply_targets(s:&Session<'_>,p:Player,targets:&[Target])->Result<&'static str
 // Unarmed, melee, invalid or unsupported weapons are skipped rather than
 // repeatedly calling an ambiguous current-weapon refill handler.
 pub(crate) fn refill_current(s:&Session<'_>,p:Player)->Result<bool,&'static str>{
+    require_confirmed(refill_current_observed(s,p,false)?)
+}
+fn refill_current_observed(s:&Session<'_>,p:Player,automatic:bool)->Result<RaiseOutcome,&'static str>{
     s.preflight(CURRENT_REQUIRED)?;
     alive(s,p)?;
-    let Some(w)=current_weapon(s,p)? else{return Ok(false);};
-    let Some(t)=target(s,p,w)? else{return Ok(false);};
+    let Some(w)=current_weapon(s,p)? else{return Ok(RaiseOutcome::Skipped);};
+    let Some(t)=target(s,p,w)? else{return Ok(RaiseOutcome::Skipped);};
     // Full reserves are the common idle-assist case. The target was just
     // validated; do not repeat its ownership/type/capacity reads unless a
     // write may be needed. No cached capacity is used for this decision.
@@ -214,12 +238,76 @@ pub(crate) fn refill_current(s:&Session<'_>,p:Player)->Result<bool,&'static str>
         let same_weapon=current_weapon(s,p)?==Some(w);
         s.check_player(p)?;
         if same_weapon{update_amount(p,t.ammo,amount);}
-        return Ok(same_weapon);
+        return Ok(if same_weapon{RaiseOutcome::Confirmed}else{RaiseOutcome::Skipped});
     }
     // A real increase still uses the fully revalidated shared write path.
-    let result=raise_target(s,p,t,t.max,true)?;
+    let result=raise_target_observed(s,p,t,t.max,true,automatic)?;
     s.check_player(p)?;
     Ok(result)
+}
+
+// Only the periodic mode retains an unconfirmed receipt. The manual
+// action and pool/bulk editors retain their immediate-readback contract.
+const AMMO_VERIFY_WINDOW:Duration=Duration::from_secs(3);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct PendingAmmo{player:Player,target:Target,deadline:Instant}
+impl PendingAmmo{
+    fn new(player:Player,target:Target,issued:Instant)->Self{
+        Self{player,target,deadline:issued+AMMO_VERIFY_WINDOW}
+    }
+    fn matches(self,p:Player,target:Option<Target>)->bool{
+        self.player==p&&target==Some(self.target)
+    }
+    fn verify(self,amount:i32,now:Instant)->Result<bool,&'static str>{
+        if amount>=self.target.max{return Ok(true);}
+        if now>=self.deadline{return Err("Automatic reserve increase not confirmed within verification window.");}
+        Ok(false)
+    }
+}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) struct AmmoAttempt{pending:Option<PendingAmmo>}
+impl AmmoAttempt{
+    pub(crate) fn verification_pending(self)->bool{self.pending.is_some()}
+}
+pub(crate) fn auto_refill_current(s:&Session<'_>,p:Player,previous:AmmoAttempt)->Result<AmmoAttempt,&'static str>{
+    if let Some(receipt)=previous.pending{
+        // Revalidate the original owned representative and its exact
+        // live ammo type/capacity. No write and no full-catalog scan.
+        // Switching equipped weapons does not authorize another request
+        // while this receipt is pending.
+        s.preflight(INSPECT_REQUIRED)?;
+        alive(s,p)?;
+        if receipt.player!=p{return Err("Ammo verification player changed.");}
+        let live=target(s,p,receipt.target.weapon)?;
+        s.check_player(p)?;
+        if !receipt.matches(p,live){
+            invalidate();
+            crate::experiments::note(format!("Auto ammo: {} {} verification abandoned; original ownership or capacity changed",p.name(),ammo_label(receipt.target.ammo)));
+            return Ok(AmmoAttempt::default());
+        }
+        let amount=current(s,p,receipt.target.ammo)?;
+        s.check_player(p)?;
+        update_amount(p,receipt.target.ammo,amount);
+        let result=receipt.verify(amount,Instant::now());
+        match result{
+            Ok(true)=>{
+                crate::experiments::note(format!("Auto ammo: {} {} reserve confirmed {} / {}",p.name(),ammo_label(receipt.target.ammo),amount,receipt.target.max));
+                return Ok(AmmoAttempt::default());
+            },
+            Ok(false)=>return Ok(previous),
+            Err(e)=>{
+                crate::experiments::note(format!("Auto ammo: {} {} final reserve {} / {}; {e}",p.name(),ammo_label(receipt.target.ammo),amount,receipt.target.max));
+                return Err(e);
+            },
+        }
+    }
+    match refill_current_observed(s,p,true)?{
+        RaiseOutcome::Pending{target,issued,amount}=>{
+            crate::experiments::note(format!("Auto ammo: {} {} request issued, reserve {} / {}; awaiting readback",p.name(),ammo_label(target.ammo),amount,target.max));
+            Ok(AmmoAttempt{pending:Some(PendingAmmo::new(p,target,issued))})
+        },
+        RaiseOutcome::Skipped|RaiseOutcome::Confirmed=>Ok(AmmoAttempt::default()),
+    }
 }
 #[derive(Clone,Copy,Debug)]
 enum State {Unknown,Unavailable,NotOwned,Owned,Reserve(i32,i32,u32)}
@@ -343,14 +431,12 @@ pub(crate) fn tick_ammo(s:&Session<'_>,paused:bool){
     let job=AMMO_BROWSER.lock().unwrap_or_else(|e|e.into_inner()).due(now);
     let Some((p,generation,scan))=job else{return;};
     let old=(*VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|v.player==p);
-    // Refresh amounts independently while a new topology is being scanned.
-    let mut next_view=old.filter(|v|now.saturating_duration_since(v.amounts_at)>=AMOUNT_INTERVAL);
+    // Finish the bounded topology batch first. A completed scan already
+    // needs a fresh read of every distinct pool, so it supersedes the
+    // periodic amount-only refresh of the old view in this same update.
+    let mut next_view=None;
     let mut old_invalid=false;
-    if let Some(v)=next_view.as_mut(){
-        if read_amounts(s,p,&mut v.states).is_ok(){v.amounts_at=Instant::now();}
-        else{next_view=None;old_invalid=true;}
-    }
-    let needs_scan=old_invalid||scan.is_some()||old.is_none_or(|v|now.saturating_duration_since(v.at)>=TOPOLOGY_INTERVAL);
+    let needs_scan=scan.is_some()||old.is_none_or(|v|now.saturating_duration_since(v.at)>=TOPOLOGY_INTERVAL);
     let mut remaining=None;
     let mut failure=false;
     if needs_scan{
@@ -363,6 +449,18 @@ pub(crate) fn tick_ammo(s:&Session<'_>,paused:bool){
                 next_view=Some(View{player:p,states:scan.states,at,amounts_at:at});
             }else{failure=true;}
         }else{remaining=Some(scan);}
+    }
+    // Keep an old topology's amounts fresh during intermediate batches,
+    // but do not read them twice when the new topology is already ready.
+    // If the old read fails, dropping that view triggers a new scan on
+    // the next eligible update rather than doing unbounded work here.
+    if next_view.is_none(){
+        if let Some(mut view)=old.filter(|v|now.saturating_duration_since(v.amounts_at)>=AMOUNT_INTERVAL){
+            if read_amounts(s,p,&mut view.states).is_ok(){
+                view.amounts_at=Instant::now();
+                next_view=Some(view);
+            }else{old_invalid=true;}
+        }
     }
     let now=Instant::now();
     let mut browser=AMMO_BROWSER.lock().unwrap_or_else(|e|e.into_inner());
@@ -452,6 +550,29 @@ mod tests{
     #[test] fn equip_uses_reviewed_cells(){
         let p=Player{ped:crate::native::Guid([12,34]),index:0,character:1};
         assert_eq!(equip_args(p,0x63701876),[12,34,0x63701876,1,0,0,0,4]);
+    }
+    #[test] fn automatic_ammo_receipt_needs_exact_live_pool_and_confirmed_amount(){
+        let now=Instant::now();
+        let p=Player{ped:crate::native::Guid([12,34]),index:0,character:1};
+        let other=Player{character:2,..p};
+        let t=Target{ammo:5,max:100,weapon:10};
+        let r=PendingAmmo::new(p,t,now);
+        assert!(r.matches(p,Some(t)));
+        assert!(!r.matches(other,Some(t)));
+        assert!(!r.matches(p,None));
+        assert!(!r.matches(p,Some(Target{max:200,..t})));
+        assert!(!r.matches(p,Some(Target{ammo:7,..t})));
+        assert!(!r.matches(p,Some(Target{weapon:11,..t})));
+        assert_eq!(r.verify(50,now),Ok(false));
+        assert_eq!(r.verify(99,now+Duration::from_millis(2999)),Ok(false));
+        assert_eq!(r.verify(100,now+Duration::from_millis(1500)),Ok(true));
+        assert_eq!(r.verify(101,now+AMMO_VERIFY_WINDOW),Ok(true));
+        assert!(r.verify(99,now+AMMO_VERIFY_WINDOW).is_err());
+        assert!(AmmoAttempt{pending:Some(r)}.verification_pending());
+        assert!(!AmmoAttempt::default().verification_pending());
+        assert!(require_confirmed(RaiseOutcome::Pending{target:t,issued:now,amount:50}).is_err());
+        assert_eq!(require_confirmed(RaiseOutcome::Confirmed),Ok(true));
+        assert_eq!(require_confirmed(RaiseOutcome::Skipped),Ok(false));
     }
     #[test] fn ammo_amount_changes_preserve_topology_and_update_shared_pool(){
         let mut states=[State::Reserve(1,50,5),State::Reserve(2,100,5),State::Reserve(3,10,7)];

@@ -155,6 +155,7 @@ impl Schedule{
 #[derive(Clone,Copy,Default)]
 struct EntryState{
     unlock:trainer::UnlockAttempt,alarm:trainer::AlarmAttempt,driver:trainer::EngineAttempt,keys:Option<Guid>,hotwire:Option<Guid>,
+    ammo:equipment::AmmoAttempt,
 }
 #[derive(Clone,Copy)]
 struct Active {
@@ -168,6 +169,7 @@ impl Active{
     fn disable(&mut self,mode:Mode){
         self.mask&=!mode.bit();
         self.schedule.deferred_primary&=!mode.bit();
+        if mode==Mode::Ammo{self.entry.ammo=equipment::AmmoAttempt::default();}
         if mode==Mode::VehicleRepair{self.vehicle=None;}
         if mode==Mode::VehicleUnlock{self.entry.unlock=trainer::UnlockAttempt::default();}
         if mode==Mode::VehicleAlarm{self.entry.alarm=trainer::AlarmAttempt::default();}
@@ -289,6 +291,7 @@ pub(crate) fn enabled(p:Option<Player>,mode:Mode)->bool{
 pub(crate) fn verification_pending(p:Option<Player>,mode:Mode)->bool{
     STATE.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|a|
         Some(a.player)==p&&a.mask&mode.bit()!=0&&match mode{
+            Mode::Ammo=>a.entry.ammo.verification_pending(),
             Mode::VehicleUnlock=>a.entry.unlock.verification_pending(),
             Mode::VehicleAlarm=>a.entry.alarm.verification_pending(),
             Mode::VehicleStart=>a.entry.driver.verification_pending(),
@@ -336,7 +339,10 @@ fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>,entry:&mut En
         Mode::Health=>trainer::execute(s,p,Action::Health).map(|_|()),
         Mode::Stamina=>trainer::execute(s,p,Action::Stamina).map(|_|()),
         Mode::Wanted=>trainer::execute(s,p,Action::ClearWanted).map(|_|()),
-        Mode::Ammo=>equipment::refill_current(s,p).map(|_|()),
+        Mode::Ammo=>{
+            entry.ammo=equipment::auto_refill_current(s,p,entry.ammo)?;
+            Ok(())
+        },
         Mode::Vitals=>trainer::maintain_vitals(s,p),
         Mode::ArmorStock=>crate::acquisition::armor::maintain_stock(s,p),
         Mode::VehicleRepair=>trainer::repair_vehicle(s,p,vehicle.ok_or("No pinned vehicle.")?,false),
@@ -439,12 +445,13 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     // Entry modes never write on enable. Seed the current driver seat so
     // enabling Auto start does not restart an engine deliberately stopped.
     let driver=if mode==Mode::VehicleStart{trainer::current_driver_vehicle(s,p)?}else{None};
+    let mut initial=EntryState::default();
     if mode==Mode::ArmorStock{
         // A manually confirmed grant must precede automatic stock requests.
         // Enabling the loop is read-only; the first check is scheduled later.
         crate::acquisition::armor::check_stock_ready(s,p)?;
     }else if !mode.entry_mode(){
-        maintain(s,p,mode,vehicle,&mut EntryState::default())?;
+        maintain(s,p,mode,vehicle,&mut initial)?;
     }
     s.check_player(p)?;
     check_stop()?;
@@ -453,6 +460,7 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     let a=state.get_or_insert_with(||Active::new(p,now));
     a.schedule.sync_intervals(config::assist_intervals());
     a.mask|=mode.bit();
+    if mode==Mode::Ammo{a.entry.ammo=initial.ammo;}
     if mode==Mode::VehicleRepair{a.vehicle=vehicle;}
     if mode==Mode::VehicleUnlock{a.entry.unlock=trainer::UnlockAttempt::default();}
     if mode==Mode::VehicleAlarm{a.entry.alarm=trainer::AlarmAttempt::default();}
