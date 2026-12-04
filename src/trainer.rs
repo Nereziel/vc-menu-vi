@@ -1,5 +1,6 @@
 //! Deliberately small, native-first set of Story Mode actions.
 use crate::{acquisition,assist,cash,config,equipment,experiments,spawn,native::{Guid,Player,Session},stats,teleport::{self,Destination}};
+use std::time::{Duration,Instant};
 
 const HEALTH_GET:u64=0x158C3F087DC97878;
 const HEALTH_SET:u64=0x742054EA53D89812;
@@ -504,7 +505,7 @@ pub(crate) fn focus_label(player:Option<Player>,slot:usize)->String{
 pub(crate) fn focus_context_label(player:Option<Player>,level:bool)->String{
     let state=FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner());
     let Some(v)=state.view.filter(|v|Some(v.player)==player)else{
-        return if level{"Focus level (saved): sample first"}else{"Focus capacity: sample first"}.into();
+        return (if level{"Focus level (saved): sample first"}else{"Focus capacity: sample first"}).into();
     };
     let historical=state.comparison.is_some_and(|c|c.after.is_some()&&Some(c.before.player)==player);
     let stale=if historical{" (after)"}else if v.at.elapsed()>=FOCUS_SAMPLE_AGE{" (stale)"}else{""};
