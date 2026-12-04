@@ -419,7 +419,7 @@ impl Nav {
             Item::SeatChoice=>self.seats.choose(d),
             Item::RankStep=>self.rank_step=(self.rank_step as i32+d).rem_euclid(stats::RANK_STEPS.len() as i32) as usize,
             Item::Level(i)=>{
-                if native::has_all(stats::FITNESS_WRITE) && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() {
+                if native::has_all(stats::FITNESS_WRITE) && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy() {
                     if let Some((current,expected))=self.level(i) {
                         let value=(i32::from(current)+d).clamp(0,i32::from(stats::LEVEL_MAX[i as usize])) as u8;
                         self.fitness_draft[i as usize]=Some((value,expected));
@@ -461,7 +461,7 @@ impl Nav {
             Item::Slot=>self.slot=(i32::from(self.slot)+d).rem_euclid(i32::from(teleport::SLOT_COUNT)) as u8,
             Item::CoordStep=>self.coord_step=(self.coord_step as i32+d).rem_euclid(teleport::STEPS.len() as i32) as usize,
             Item::CoordAxis(i)=>{
-                if !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy(){
+                if !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy(){
                     if let Some(mut xy)=self.xy(){
                         let i=usize::from(i);
                         xy[i]=(xy[i]+d*teleport::STEPS[self.coord_step]).clamp(-teleport::XY_LIMIT,teleport::XY_LIMIT);
@@ -711,7 +711,7 @@ impl Nav {
                 } else if a==Action::CancelTeleport {
                     teleport::busy()
                 } else {
-                    self.player.is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy()
+                    self.player.is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy()
                         && (a!=Action::PreviousPosition || self.player.is_some_and(teleport::has_previous))
                         && match a {Action::SelectVehicleAhead|Action::ClearVehicleSelection if self.page==Page::VehicleSeats=>config::get().nearby_vehicle_entry,
                             Action::InspectCash=>cash::available(),Action::GrantCash(amount)=>cash::valid_amount(amount)&&cash::can_grant(),
@@ -763,7 +763,7 @@ impl Nav {
                     }else{current}
                 });
                 (format!("{}: {}",stats::NAMES[index],value),
-                    native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy())
+                    native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy())
             },
             Item::ApplyRanks=>{
                 let edits=self.capacity_drafts();
@@ -806,7 +806,7 @@ impl Nav {
             Item::FirearmInfo=>(self.selected_weapon().map_or("No firearm selected".into(),|i|
                 if acquisition::unresolved(self.player,i){"Unconfirmed request; checking ownership".into()}
                 else{acquisition::weapon_state_label(self.player,i).into()}),false),
-            Item::InventoryState=>(acquisition::state_label().into(),false),
+            Item::InventoryState=>(equipment::equip_status().unwrap_or_else(||acquisition::state_label().into()),false),
             Item::SpawnState=>(spawn::state_label().into(),false),
             Item::VehicleCategory=>(format!("Category: {}  < >",vehicle_catalog::CATEGORIES[usize::from(self.vehicle_category)]),true),
             Item::VehicleChoice=>(format!("{} / {}: {}  < >",self.vehicle_ordinal+1,vehicle_catalog::count(self.vehicle_category),self.selected_vehicle().and_then(vehicle_catalog::get).map_or("None",|p|p.name)),true),
@@ -825,7 +825,8 @@ impl Nav {
                 }else if armed{"CONFIRM acquire selected firearm".into()}else{"Acquire selected firearm".into()},
                 self.selected_weapon().is_some_and(|i|acquisition::sampled_acquirable(self.player,i)&&self.row(Item::Action(Action::AcquireWeapon(i))).1))
             },
-            Item::EquipWeapon=>("Equip selected firearm".into(),self.selected_weapon().is_some_and(|i|acquisition::sampled_owned(self.player,i)&&self.row(Item::Action(Action::EquipWeapon(i))).1)),
+            Item::EquipWeapon=>(if equipment::equip_busy(){"Equip pending [VERIFY]".into()}else{"Equip selected firearm".into()},
+                self.selected_weapon().is_some_and(|i|acquisition::sampled_owned(self.player,i)&&self.row(Item::Action(Action::EquipWeapon(i))).1)),
             Item::AmmoPoolChoice=>{
                 let pools=equipment::sampled_pools(self.player);
                 let i=pools.iter().position(|p|Some(p.ammo)==self.pool_choice).unwrap_or(0);
@@ -856,7 +857,7 @@ impl Nav {
             },
             Item::CoordStep=>(format!("Coordinate step: {} m  < >",teleport::STEPS[self.coord_step]),true),
             Item::CoordAxis(i)=>(format!("{}: {}  < >",if i==0{"X"}else{"Y"},self.xy().map_or("refresh first".into(),|xy|xy[usize::from(i)].to_string())),
-                self.xy().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy()),
+                self.xy().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy()),
             Item::GoCoordinates=>self.coord_draft.map_or(("Adjust X/Y first".into(),false),|[x,y]|
                 (format!("Teleport to {x}, {y} (ground)"),self.row(Item::Action(Action::Coordinates(x,y))).1)),
             Item::CashBalance=>(cash::balance_label(self.player),false),
@@ -881,10 +882,10 @@ impl Nav {
                     else {format!("{} / {max}",expected+1)}
                 });
                 (format!("{}: {label}",stats::LEVEL_NAMES[i as usize]),
-                    native::has_all(stats::FITNESS_WRITE) && self.level(i).is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy())
+                    native::has_all(stats::FITNESS_WRITE) && self.level(i).is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy())
             },
             Item::MaxFitness=>("Max all saved levels (test)".into(),
-                native::has_all(stats::FITNESS_WRITE) && self.all_levels().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy()),
+                native::has_all(stats::FITNESS_WRITE) && self.all_levels().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy()),
             Item::AssistPreference(mode)=>(format!("{}: {}",mode.label(),if assist::preferred(mode){"ON"}else{"OFF"}),true),
             Item::AssistInterval(mode)=>(format!("{}: {} ms  < >",mode.interval_label(),config::assist_intervals()[mode.index()]),true),
             Item::ArmorStatus=>(acquisition::armor::stock_status(self.player).into(),false),

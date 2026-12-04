@@ -154,20 +154,104 @@ fn equip_args(p:Player,weapon:u32)->[u64;8]{
     let [a,b]=p.ped.0;
     [a,b,u64::from(weapon),1,0,0,0,4]
 }
+// One explicit equip request, followed by bounded read-only verification
+// on the serialized dispatcher. The current-weapon native reports
+// selection, not necessarily draw animation or the HUD's visible state.
+const EQUIP_POLL:Duration=Duration::from_millis(100);
+const EQUIP_WINDOW:Duration=Duration::from_secs(3);
+const EQUIP_MATCHES:u8=2;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct EquipReceipt{
+    player:Player,index:u8,weapon:u32,issued:Instant,next:Instant,
+    matches:u8,last:Option<u32>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum EquipPoll{Waiting,Confirmed,Expired}
+impl EquipReceipt{
+    fn new(player:Player,index:u8,weapon:u32,now:Instant)->Self{
+        Self{player,index,weapon,issued:now,next:now+EQUIP_POLL,matches:0,last:None}
+    }
+    fn expired(self,now:Instant)->bool{
+        now.saturating_duration_since(self.issued)>=EQUIP_WINDOW
+    }
+    fn observe(&mut self,weapon:Option<u32>,now:Instant)->EquipPoll{
+        self.last=weapon;
+        if self.expired(now){return EquipPoll::Expired;}
+        if now<self.next{return EquipPoll::Waiting;}
+        self.matches=if weapon==Some(self.weapon){self.matches.saturating_add(1)}else{0};
+        self.next=now+EQUIP_POLL;
+        if self.matches>=EQUIP_MATCHES{EquipPoll::Confirmed}else{EquipPoll::Waiting}
+    }
+}
+static EQUIP_JOB:Mutex<Option<EquipReceipt>>=Mutex::new(None);
+pub(crate) fn equip_busy()->bool{
+    EQUIP_JOB.lock().unwrap_or_else(|e|e.into_inner()).is_some()
+}
+pub(crate) fn equip_status()->Option<String>{
+    let job=*EQUIP_JOB.lock().unwrap_or_else(|e|e.into_inner());
+    job.map(|j|format!("Equip VERIFY: {}",weapon_name(j.index)))
+}
+fn can_equip_owned(s:&Session<'_>,p:Player,w:u32)->Result<bool,&'static str>{
+    Ok(s.flag(VALID,&[u64::from(w)])?&&s.flag(GUN,&[u64::from(w)])?&&owned(s,p,w)?)
+}
 pub(crate) fn equip(s:&Session<'_>,p:Player,index:u8)->Result<&'static str,&'static str>{
+    if equip_busy(){return Err("Previous firearm selection is pending.");}
     s.preflight(EQUIP_REQUIRED)?;
     alive(s,p)?;
     let w=weapon_hash(index).ok_or("Unknown catalog firearm.")?;
-    if !s.flag(VALID,&[u64::from(w)])?||!s.flag(GUN,&[u64::from(w)])?||!owned(s,p,w)?{
+    if !can_equip_owned(s,p,w)?{
         return Err("Selected firearm unavailable or not owned.");
     }
-    if current_weapon(s,p)?==Some(w){return Ok("Selected firearm already equipped.");}
+    let current=current_weapon(s,p)?;
     s.check_player(p)?;
+    if current==Some(w){return Ok("Selected firearm already selected.");}
     if !owned(s,p,w)?{return Err("Selected firearm no longer owned.");}
-    s.call(SET_CURRENT_WEAPON,&equip_args(p,w),0)?;
     s.check_player(p)?;
-    if current_weapon(s,p)?==Some(w){Ok("Selected firearm equipped and verified.")}
-    else{Err("Equip requested; current weapon not confirmed.")}
+    s.call(SET_CURRENT_WEAPON,&equip_args(p,w),0)?;
+    let receipt=EquipReceipt::new(p,index,w,Instant::now());
+    *EQUIP_JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(receipt);
+    crate::experiments::note(format!("Equip: {} {} (0x{w:08X}) requested once; awaiting current selection",p.name(),weapon_name(index)));
+    Ok("Equip requested; verifying current weapon.")
+}
+fn finish_equip(j:EquipReceipt,reason:&str)->String{
+    *EQUIP_JOB.lock().unwrap_or_else(|e|e.into_inner())=None;
+    let message=format!("Equip {}: {reason}",weapon_name(j.index));
+    crate::experiments::note(format!("{} {} last observed={:?} matching_reads={}",j.player.name(),message,j.last,j.matches));
+    message
+}
+pub(crate) fn tick_equip(s:&Session<'_>)->Option<String>{
+    let mut job=(*EQUIP_JOB.lock().unwrap_or_else(|e|e.into_inner()))?;
+    let now=Instant::now();
+    if job.expired(now){
+        return Some(finish_equip(job,"selection unconfirmed (timeout); no retry."));
+    }
+    // Even before the next poll, use the existing player observation to
+    // cancel an obviously stale job; each actual sample checks live identity.
+    if crate::native::player_snapshot()!=Some(job.player){
+        return Some(finish_equip(job,"selection unconfirmed; player changed or unavailable."));
+    }
+    if now<job.next{return None;}
+    let observed=(||{
+        alive(s,job.player)?;
+        if !can_equip_owned(s,job.player,job.weapon)?{
+            return Err("selected firearm no longer available or owned");
+        }
+        let weapon=current_weapon(s,job.player)?;
+        s.check_player(job.player)?;
+        Ok(weapon)
+    })();
+    let weapon=match observed{
+        Ok(weapon)=>weapon,
+        Err(reason)=>return Some(finish_equip(job,&format!("selection unconfirmed; {reason}."))),
+    };
+    match job.observe(weapon,Instant::now()){
+        EquipPoll::Confirmed=>Some(finish_equip(job,"current selection verified.")),
+        EquipPoll::Expired=>Some(finish_equip(job,"selection unconfirmed (timeout); no retry.")),
+        EquipPoll::Waiting=>{
+            *EQUIP_JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(job);
+            None
+        },
+    }
 }
 // Shared write path for all, selected, and currently equipped owned firearms.
 // The setter raises reserve ammo and caps it in the game's own inventory path.
@@ -550,6 +634,27 @@ mod tests{
     #[test] fn equip_uses_reviewed_cells(){
         let p=Player{ped:crate::native::Guid([12,34]),index:0,character:1};
         assert_eq!(equip_args(p,0x63701876),[12,34,0x63701876,1,0,0,0,4]);
+    }
+    #[test] fn equip_receipt_requires_spaced_consecutive_matches_before_deadline(){
+        let now=Instant::now();
+        let p=Player{ped:crate::native::Guid([12,34]),index:0,character:1};
+        let w=GUNS[0].hash;
+        let mut j=EquipReceipt::new(p,0,w,now);
+        assert_eq!(j.observe(Some(w),now),EquipPoll::Waiting);
+        assert_eq!(j.matches,0);
+        let first=now+EQUIP_POLL;
+        assert_eq!(j.observe(Some(w),first),EquipPoll::Waiting);
+        assert_eq!(j.matches,1);
+        assert_eq!(j.observe(Some(w),first),EquipPoll::Waiting);
+        assert_eq!(j.matches,1);
+        let second=first+EQUIP_POLL;
+        assert_eq!(j.observe(None,second),EquipPoll::Waiting);
+        assert_eq!(j.matches,0);
+        assert_eq!(j.observe(Some(w),second+EQUIP_POLL),EquipPoll::Waiting);
+        assert_eq!(j.observe(Some(w),second+EQUIP_POLL+EQUIP_POLL),EquipPoll::Confirmed);
+        let mut late=EquipReceipt::new(p,0,w,now);
+        assert_eq!(late.observe(Some(w),now+EQUIP_WINDOW),EquipPoll::Expired);
+        assert_eq!(late.matches,0);
     }
     #[test] fn automatic_ammo_receipt_needs_exact_live_pool_and_confirmed_amount(){
         let now=Instant::now();
