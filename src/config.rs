@@ -254,23 +254,36 @@ fn load_file(path:&Path)->Loaded{
         Err(_)=>fail("Config unreadable; capture/optional features OFF"),
     }
 }
-// Use the actual loaded proxy path, not the working directory or host EXE.
-// The smoke test can then use an isolated copy without touching the user's INI.
-fn config_path(module:usize)->Option<PathBuf>{
+// Resolve the real DLL directory once, outside DllMain. All trainer files
+// share this root regardless of loader, executable name or working directory.
+static DATA_DIR:OnceLock<Option<PathBuf>>=OnceLock::new();
+fn dll_directory(dll:&Path)->Option<PathBuf>{
+    if !dll.is_absolute()||dll.file_name().is_none(){return None;}
+    dll.parent().map(Path::to_owned)
+}
+fn module_directory(module:usize)->Option<PathBuf>{
     if module==0{return None;}
     let mut buf=vec![0u16;32768];
     let n=unsafe{GetModuleFileNameW(module as _,buf.as_mut_ptr(),buf.len() as u32)} as usize;
     if n==0||n>=buf.len(){return None;}
-    let dll=PathBuf::from(OsString::from_wide(&buf[..n]));
-    Some(dll.with_file_name(FILE_NAME))
+    dll_directory(&PathBuf::from(OsString::from_wide(&buf[..n])))
+}
+pub(crate) fn data_directory()->Option<&'static Path>{
+    DATA_DIR.get().and_then(|path|path.as_deref())
+}
+pub(crate) fn data_path(name:&str)->Option<PathBuf>{
+    data_directory().map(|dir|dir.join(name))
 }
 // Called from the successful DXGI factory path or the opt-in hosted
 // bootstrap thread, outside DllMain and before starting the UI or
 // installing any hooks. Never reload.
 pub(crate) fn init(module:usize)->Settings{
-    LOADED.get_or_init(||match config_path(module){
-        Some(path)=>load_file(&path),
-        None=>fail("Config proxy path unavailable; capture/optional features OFF"),
+    LOADED.get_or_init(||{
+        DATA_DIR.get_or_init(||module_directory(module));
+        match data_path(FILE_NAME){
+            Some(path)=>load_file(&path),
+            None=>fail("Trainer DLL directory unavailable; capture/optional features OFF"),
+        }
     }).settings
 }
 // Only explicit successful choices update selected. Safety stops and
@@ -451,9 +464,9 @@ fn write_profile_file(path:&Path,baseline:&str,data:&str)->io::Result<()>{
 // small preference mutex; no disk I/O or native calls under that mutex.
 pub(crate) struct ProfileFile{path:PathBuf,baseline:String}
 impl ProfileFile{
-    pub(crate) fn load(module:usize)->Option<Self>{
+    pub(crate) fn load()->Option<Self>{
         if warning().is_some(){return None;}
-        let path=config_path(module)?;
+        let path=data_path(FILE_NAME)?;
         let baseline=read_profile_file(&path).ok()?;
         if parse(&baseline).ok()!=Some(get()){return None;}
         let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
@@ -496,6 +509,14 @@ impl ProfileFile{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn trainer_data_root_follows_the_loaded_dll(){
+        let proxy=Path::new(r"C:\Games\Story\dxgi.dll");
+        let hosted=Path::new(r"C:\Users\Tester\AppData\Local\darner\mods\vc-menu-vi.dll");
+        assert_eq!(dll_directory(proxy).unwrap().join(FILE_NAME),proxy.with_file_name(FILE_NAME));
+        assert_eq!(dll_directory(hosted).unwrap().join(FILE_NAME),hosted.with_file_name(FILE_NAME));
+        assert!(dll_directory(Path::new("dxgi.dll")).is_none());
+        assert!(dll_directory(Path::new(r"C:\")).is_none());
+    }
     #[test] fn armor_items_are_an_explicit_opt_in(){
         assert!(!Settings::default().armor_items);
         assert!(!Settings::experiments_off().armor_items);

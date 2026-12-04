@@ -1233,7 +1233,7 @@ pub(crate) fn run(module:usize) {
         std::ptr::null_mut(),std::ptr::null_mut(),module as _,std::ptr::null()) };
     if hwnd.is_null() { return; }
     let mut location_file=teleport::LocationFile::load();
-    let mut profile_file=config::ProfileFile::load(module);
+    let mut profile_file=config::ProfileFile::load();
     let capture=input::KeyboardCapture::start(module);
     let mut using_capture=capture.as_ref().is_some_and(|c|c.available());
     let mut down=[false;7];

@@ -67,6 +67,7 @@ impl Vec3 {
 struct Saved { position:Vec3,heading:f32 }
 type Slots=[[Option<Saved>;SLOT_COUNT as usize];2];
 const EMPTY:Slots=[[None;SLOT_COUNT as usize];2];
+const FILE_NAME:&str="vc-menu-vi-locations-v1.txt";
 const FILE_HEADER:&str="VCMENU_LOCATIONS_V1";
 const FILE_LIMIT:u64=4096;
 struct Store {slots:Slots,revision:u64,writable:bool,status:&'static str}
@@ -131,23 +132,41 @@ fn atomic_write(path:&Path,data:&str,revision:u64)->io::Result<()>{
     if result.is_err(){let _=fs::remove_file(&tmp);}
     result
 }
+// The new location is authoritative. Import a valid legacy file only when
+// the new file is absent; the baseline is still the new path's actual state.
+struct LocationSource{baseline:Option<String>,slots:Slots,imported:bool}
+fn load_source(path:&Path,legacy:Option<&Path>)->Result<LocationSource,&'static str>{
+    let baseline=read_location_file(path).map_err(|_|"Storage: file unreadable; session only")?;
+    if let Some(data)=baseline.as_deref(){
+        let slots=decode_slots(data).map_err(|_|"Storage: invalid file; session only")?;
+        return Ok(LocationSource{baseline,slots,imported:false});
+    }
+    if let Some(legacy)=legacy.filter(|old|*old!=path){
+        if let Some(data)=read_location_file(legacy).map_err(|_|"Storage: legacy file unreadable")?{
+            let slots=decode_slots(&data).map_err(|_|"Storage: legacy file invalid; session only")?;
+            return Ok(LocationSource{baseline:None,slots,imported:true});
+        }
+    }
+    Ok(LocationSource{baseline:None,slots:EMPTY,imported:false})
+}
 // Owned by the UI thread, not the script dispatcher. Disk I/O never holds
 // the shared slot mutex. Check for external file changes before each write.
 pub(crate) struct LocationFile {path:PathBuf,baseline:Option<String>,attempted:u64}
 impl LocationFile{
     pub(crate) fn load()->Option<Self>{
         let result=(||->Result<Self,&'static str>{
-            let path=std::env::current_exe().map_err(|_|"Storage: host path unavailable")?.with_file_name("vc-menu-vi-locations-v1.txt");
-            let baseline=read_location_file(&path).map_err(|_|"Storage: file unreadable; session only")?;
-            let slots=match baseline.as_deref(){
-                Some(s)=>decode_slots(s).map_err(|_|"Storage: invalid file; session only")?,
-                None=>EMPTY,
-            };
+            let path=crate::config::data_path(FILE_NAME).ok_or("Storage: DLL path unavailable")?;
+            let legacy=std::env::current_exe().ok().map(|exe|exe.with_file_name(FILE_NAME));
+            let source=load_source(&path,legacy.as_deref())?;
+            if source.imported{
+                crate::experiments::note("Legacy host-side teleport locations loaded; next explicit change saves beside trainer DLL.");
+            }
             let mut store=SAVED.lock().unwrap_or_else(|e|e.into_inner());
-            store.slots=slots;
+            store.slots=source.slots;
             store.writable=true;
-            store.status=if baseline.is_some(){"Storage: loaded from disk"}else{"Storage: ready"};
-            Ok(Self{path,baseline,attempted:store.revision})
+            store.status=if source.imported{"Storage: legacy loaded; save to migrate"}
+                else if source.baseline.is_some(){"Storage: loaded from disk"}else{"Storage: ready"};
+            Ok(Self{path,baseline:source.baseline,attempted:store.revision})
         })();
         match result{
             Ok(file)=>Some(file),
@@ -647,6 +666,39 @@ mod tests {
             "VCMENU_LOCATIONS_V1\nlucia 1 1 2 3 4\nlucia 1 1 2 3 4\n",
         ]{assert!(decode_slots(malformed).is_err());}
         assert!(decode_slots(&"x".repeat(4097)).is_err());
+    }
+    #[test] fn legacy_locations_are_read_only_and_new_file_takes_precedence(){
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("vc-menu-vi-location-source-{}-{nonce}",std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path=dir.join("new.txt");
+        let legacy=dir.join("legacy.txt");
+        let original=format!("{FILE_HEADER}\nlucia 1 1 2 3 90\n");
+        let empty=format!("{FILE_HEADER}\n");
+        fs::write(&legacy,&original).unwrap();
+        let source=load_source(&path,Some(&legacy)).unwrap();
+        assert!(source.imported&&source.baseline.is_none());
+        assert_eq!(encode_slots(source.slots),original);
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(&legacy).unwrap(),original);
+        atomic_write(&path,&empty,1).unwrap();
+        let source=load_source(&path,Some(&legacy)).unwrap();
+        assert!(!source.imported);
+        assert_eq!(source.baseline.as_deref(),Some(empty.as_str()));
+        assert_eq!(encode_slots(source.slots),empty);
+        assert_eq!(fs::read_to_string(&legacy).unwrap(),original);
+        fs::write(&path,"invalid").unwrap();
+        assert!(load_source(&path,Some(&legacy)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(),"invalid");
+        fs::remove_file(&path).unwrap();
+        fs::write(&legacy,"invalid").unwrap();
+        assert!(load_source(&path,Some(&legacy)).is_err());
+        assert!(!path.exists());
+        fs::remove_file(&legacy).unwrap();
+        let source=load_source(&path,Some(&path)).unwrap();
+        assert!(!source.imported&&source.baseline.is_none());
+        assert_eq!(encode_slots(source.slots),empty);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test] fn replace_location_file(){
         let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
