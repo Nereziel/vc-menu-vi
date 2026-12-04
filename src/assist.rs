@@ -74,12 +74,12 @@ fn entry_prerequisites(work:Work,mask:u16)->[Option<Mode>;2]{
 struct Schedule{
     due:[Instant;MODES.len()],last_done:[Option<Instant>;MODES.len()],
     intervals:[u16;MODES.len()],cursor:usize,entry_cursor:usize,prefer_entry:bool,
-    not_before:Instant,next_alive:Instant,
+    not_before:Instant,next_alive:Instant,deferred_primary:u16,
 }
 impl Schedule{
     fn new(now:Instant)->Self{
         Self{due:[now;MODES.len()],last_done:[None;MODES.len()],intervals:config::DEFAULT_INTERVALS,
-            cursor:0,entry_cursor:0,prefer_entry:true,not_before:now,next_alive:now}
+            cursor:0,entry_cursor:0,prefer_entry:true,not_before:now,next_alive:now,deferred_primary:0}
     }
     fn sync_intervals(&mut self,intervals:[u16;MODES.len()]){
         if self.intervals==intervals{return;}
@@ -94,9 +94,19 @@ impl Schedule{
         let i=mode.index();
         self.last_done[i]=Some(now);
         self.due[i]=now+Duration::from_millis(u64::from(self.intervals[i]));
+        self.deferred_primary&=!mode.bit();
     }
     fn paired_due(&self,work:Work,mask:u16,now:Instant)->[Option<Mode>;2]{
+        // A primary deferred by a slow paired check gets its next fair
+        // scheduler turn without repeating prerequisites. It stays due.
+        if matches!(work,Work::Maintain(mode) if self.deferred_primary&mode.bit()!=0){
+            return [None,None];
+        }
         entry_prerequisites(work,mask).map(|m|m.filter(|mode|now>=self.due[mode.index()]))
+    }
+    fn defer_primary(&mut self,mode:Mode,now:Instant){
+        self.completed(Work::Watchdog,now);
+        self.deferred_primary|=mode.bit();
     }
     fn due_in_lane(&self,mask:u16,now:Instant,entry:bool)->Option<(usize,Mode)>{
         let cursor=if entry{self.entry_cursor}else{self.cursor};
@@ -157,6 +167,7 @@ impl Active{
     }
     fn disable(&mut self,mode:Mode){
         self.mask&=!mode.bit();
+        self.schedule.deferred_primary&=!mode.bit();
         if mode==Mode::VehicleRepair{self.vehicle=None;}
         if mode==Mode::VehicleUnlock{self.entry.unlock=trainer::UnlockAttempt::Idle;}
         if mode==Mode::VehicleAlarm{self.entry.alarm=trainer::AlarmAttempt::default();}
@@ -169,6 +180,109 @@ impl Active{
     }
 }
 static STATE:Mutex<Option<Active>>=Mutex::new(None);
+
+// Fixed-size, read-only-to-the-UI timing history for the most recently
+// observed maintenance player. Reset a mode at successful enable; do not
+// include the enabling write, watchdog, or off-time in measured cadence.
+#[derive(Clone,Copy)]
+struct ModeTiming{
+    runs:u64,failures:u64,deferrals:u64,last_finished:Option<Instant>,
+    gap:Option<Duration>,work:Duration,max_work:Duration,late:Duration,max_late:Duration,
+    minimum_ms:u16,last_error:Option<&'static str>,
+}
+impl ModeTiming{
+    const EMPTY:Self=Self{runs:0,failures:0,deferrals:0,last_finished:None,
+        gap:None,work:Duration::ZERO,max_work:Duration::ZERO,late:Duration::ZERO,
+        max_late:Duration::ZERO,minimum_ms:0,last_error:None};
+    fn record(&mut self,minimum_ms:u16,due:Instant,started:Instant,finished:Instant,result:Result<(),&'static str>){
+        self.runs=self.runs.saturating_add(1);
+        self.failures=self.failures.saturating_add(u64::from(result.is_err()));
+        self.gap=self.last_finished.map(|last|finished.saturating_duration_since(last));
+        self.last_finished=Some(finished);
+        self.minimum_ms=minimum_ms;
+        self.work=finished.saturating_duration_since(started);
+        self.max_work=self.max_work.max(self.work);
+        self.late=started.saturating_duration_since(due);
+        self.max_late=self.max_late.max(self.late);
+        self.last_error=result.err();
+    }
+}
+#[derive(Clone,Copy)]
+struct TimingBook{player:Option<Player>,modes:[ModeTiming;MODES.len()]}
+impl TimingBook{
+    const fn new()->Self{Self{player:None,modes:[ModeTiming::EMPTY;MODES.len()]}}
+    fn bind(&mut self,p:Player){
+        if self.player!=Some(p){*self=Self{player:Some(p),..Self::new()};}
+    }
+    fn reset(&mut self,p:Player,mask:u16){
+        self.bind(p);
+        for mode in MODES{
+            if mask&mode.bit()!=0{self.modes[mode.index()]=ModeTiming::EMPTY;}
+        }
+    }
+    fn mode(&mut self,p:Player,mode:Mode)->&mut ModeTiming{
+        self.bind(p);
+        &mut self.modes[mode.index()]
+    }
+    fn summary(&self)->String{
+        let Some(p)=self.player else{return "Timing: no loop samples".into();};
+        if self.modes.iter().all(|m|m.runs==0&&m.deferrals==0){
+            return "Timing: no loop samples".into();
+        }
+        let work=self.modes.iter().map(|m|m.max_work).max().unwrap_or_default();
+        let late=self.modes.iter().map(|m|m.max_late).max().unwrap_or_default();
+        format!("{} timing: max {}ms / late {}ms",p.name(),work.as_millis(),late.as_millis())
+    }
+    fn report(&self)->String{
+        use std::fmt::Write as _;
+        let mut out=String::from("Assist timing (periodic checks, not confirmed writes):\n");
+        let Some(p)=self.player else{out.push_str("No samples yet.\n");return out;};
+        let _=writeln!(out,"Last sampled player: {}; retained after stop; reset on mode enable / player change.",p.name());
+        let _=writeln!(out,"Completion gap includes scheduling/foreground delays; lateness is relative to the planned due time. Work excludes identity checks and other modes.");
+        for mode in MODES{
+            let v=self.modes[mode.index()];
+            if v.runs==0&&v.deferrals==0{continue;}
+            let gap=v.gap.map_or_else(||"n/a".into(),|g|g.as_millis().to_string());
+            let minimum=if v.runs==0{"n/a".into()}else{v.minimum_ms.to_string()};
+            let _=writeln!(out,"{}: checks={} failures={} deferred={} min_ms={} gap_ms={} work_ms={} max_work_ms={} late_ms={} max_late_ms={} last_error={}",
+                mode.interval_label(),v.runs,v.failures,v.deferrals,minimum,gap,
+                v.work.as_millis(),v.max_work.as_millis(),v.late.as_millis(),v.max_late.as_millis(),
+                v.last_error.unwrap_or("none"));
+        }
+        if self.modes.iter().all(|m|m.runs==0&&m.deferrals==0){out.push_str("No periodic checks completed yet.\n");}
+        out
+    }
+}
+static TIMINGS:Mutex<TimingBook>=Mutex::new(TimingBook::new());
+fn reset_timing(p:Player,mask:u16){
+    TIMINGS.lock().unwrap_or_else(|e|e.into_inner()).reset(p,mask);
+}
+pub(crate) fn timing_label()->String{
+    let book=*TIMINGS.lock().unwrap_or_else(|e|e.into_inner());
+    book.summary()
+}
+pub(crate) fn timing_report()->String{
+    let book=*TIMINGS.lock().unwrap_or_else(|e|e.into_inner());
+    book.report()
+}
+fn timed_maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>,entry:&mut EntryState,schedule:&Schedule)
+    ->(Result<(),&'static str>,Instant){
+    let started=Instant::now();
+    let result=maintain(s,p,mode,vehicle,entry);
+    let finished=Instant::now();
+    let i=mode.index();
+    TIMINGS.lock().unwrap_or_else(|e|e.into_inner()).mode(p,mode)
+        .record(schedule.intervals[i],schedule.due[i],started,finished,result);
+    (result,finished)
+}
+fn note_deferral(p:Player,mode:Mode){
+    let mut book=TIMINGS.lock().unwrap_or_else(|e|e.into_inner());
+    let timing=book.mode(p,mode);
+    timing.deferrals=timing.deferrals.saturating_add(1);
+}
+fn paired_budget_exhausted(started:Instant,now:Instant,completed_pairs:usize)->bool{
+    completed_pairs!=0&&now.saturating_duration_since(started)>=MIN_SPACING
+}
 pub(crate) fn enabled(p:Option<Player>,mode:Mode)->bool{
     STATE.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|a|Some(a.player)==p && a.mask&mode.bit()!=0)
 }
@@ -338,6 +452,8 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     if mode==Mode::VehicleHotwire{a.entry.hotwire=None;}
     a.last_tick=now;
     a.schedule.enabled(mode.bit(),now);
+    drop(state);
+    reset_timing(p,mode.bit());
     Ok(())
 }
 fn check_stop()->Result<(),&'static str>{
@@ -370,6 +486,7 @@ pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'st
     active.last_tick=now;
     active.schedule.enabled(mask,now);
     drop(state);
+    reset_timing(p,mask);
     config::select_assists(profile_bits(mask),true);
     Ok("Health, stamina and body vital assists enabled.")
 }
@@ -580,13 +697,13 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
     }
     if let Some(message)=restore_step(s,player,now,foreground_job){return (true,Some(message));}
     let intervals=config::assist_intervals();
-    let (p,work,vehicle,paired,mut entry)={
+    let (p,work,vehicle,paired,mut entry,schedule)={
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
         let Some(a)=state.as_mut()else{return (false,None);};
         a.last_tick=now;
         a.schedule.sync_intervals(intervals);
         let Some(work)=a.schedule.plan(a.mask,now,foreground_job)else{return (false,None);};
-        (a.player,work,a.vehicle,a.schedule.paired_due(work,a.mask,now),a.entry)
+        (a.player,work,a.vehicle,a.schedule.paired_due(work,a.mask,now),a.entry,a.schedule)
     };
     // The periodic snapshot can lag a switch by 300 ms. Reuse the
     // existing identity check (no extra native calls) so a transition
@@ -610,28 +727,40 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
     // Try enabled alarm/key steps before unlocking and key/hotwire steps
     // before starting. The same validated entry/driver path is used by
     // standalone steps, with their own per-target write limits.
+    let paired_started=Instant::now();
     let mut paired_results=[None;2];
+    let mut completed_pairs=0;
     for (i,mode) in paired.into_iter().enumerate(){
-        if crate::native::assist_stop_pending(){break;}
+        if crate::native::assist_stop_pending()
+            ||paired_budget_exhausted(paired_started,Instant::now(),completed_pairs){break;}
         if let Some(mode)=mode{
-            paired_results[i]=Some((mode,maintain(s,p,mode,vehicle,&mut entry)));
+            let (result,finished)=timed_maintain(s,p,mode,vehicle,&mut entry,&schedule);
+            paired_results[i]=Some((mode,result,finished));
+            completed_pairs+=1;
         }
     }
-    // A Stop all request may have arrived while a paired native was
-    // running. Do not start the primary step after that request.
+    // A running native cannot be interrupted. After it returns, do not
+    // begin more paired/primary work if the shared slot budget is spent.
+    // The primary keeps its original deadline and next fair turn.
     if crate::native::assist_stop_pending(){return (true,None);}
+    let defer=paired_budget_exhausted(paired_started,Instant::now(),completed_pairs);
     let result=match work{
-        Work::Maintain(mode)=>maintain(s,p,mode,vehicle,&mut entry),
-        Work::Watchdog=>Ok(()),
+        Work::Maintain(mode) if defer=>{note_deferral(p,mode);None},
+        Work::Maintain(mode)=>Some(timed_maintain(s,p,mode,vehicle,&mut entry,&schedule).0),
+        Work::Watchdog=>Some(Ok(())),
     };
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let mut message=None;
     if let Some(a)=state.as_mut(){
         let completed=Instant::now();
-        a.schedule.completed(work,completed);
+        if let (Work::Maintain(mode),None)=(work,result){
+            a.schedule.defer_primary(mode,completed);
+        }else{
+            a.schedule.completed(work,completed);
+        }
         a.entry=entry;
-        for (mode,result) in paired_results.into_iter().flatten(){
-            a.schedule.mark_done(mode,completed);
+        for (mode,result,finished) in paired_results.into_iter().flatten(){
+            a.schedule.mark_done(mode,finished);
             if let Err(e)=result{
                 a.disable(mode);
                 let error=format!("{} stopped: {e}",mode.label());
@@ -639,7 +768,7 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
                 message=Some(error);
             }
         }
-        if let (Work::Maintain(mode),Err(e))=(work,result){
+        if let (Work::Maintain(mode),Some(Err(e)))=(work,result){
             a.disable(mode);
             let error=format!("{} stopped: {e}",mode.label());
             crate::experiments::note(error.clone());
@@ -952,6 +1081,60 @@ mod tests{
         schedule.completed(work,now+ms(500));
         assert_eq!(schedule.plan(mask,now+ms(749),false),None);
         assert_eq!(schedule.due[health.index()],now+ms(750));
+    }
+    #[test] fn slow_pair_defers_primary_once_without_consuming_its_deadline(){
+        let now=Instant::now();
+        let unlock=Mode::VehicleUnlock;
+        let alarm=Mode::VehicleAlarm;
+        let health=Mode::Health;
+        let mask=unlock.bit()|alarm.bit()|health.bit();
+        let mut schedule=Schedule::new(now);
+        let work=Work::Maintain(unlock);
+        assert_eq!(schedule.plan(mask,now,false),Some(work));
+        assert_eq!(schedule.paired_due(work,mask,now),[Some(alarm),None]);
+        assert!(!paired_budget_exhausted(now,now+ms(249),1));
+        assert!(!paired_budget_exhausted(now,now+ms(500),0));
+        assert!(paired_budget_exhausted(now,now+ms(250),1));
+        schedule.mark_done(alarm,now+ms(300));
+        schedule.defer_primary(unlock,now+ms(300));
+        assert_eq!(schedule.due[unlock.index()],now);
+        assert_eq!(schedule.plan(mask,now+ms(549),false),None);
+        assert_eq!(schedule.plan(mask,now+ms(550),false),Some(Work::Maintain(health)));
+        schedule.completed(Work::Maintain(health),now+ms(550));
+        // Round-robin can service alarm again before unlock. When unlock
+        // is selected, it must run without another paired deferral.
+        assert_eq!(schedule.plan(mask,now+ms(800),false),Some(Work::Maintain(alarm)));
+        schedule.completed(Work::Maintain(alarm),now+ms(800));
+        assert_eq!(schedule.plan(mask,now+ms(1050),false),Some(Work::Maintain(health)));
+        schedule.completed(Work::Maintain(health),now+ms(1050));
+        assert_eq!(schedule.plan(mask,now+ms(1300),false),Some(work));
+        assert_eq!(schedule.paired_due(work,mask,now+ms(1300)),[None,None]);
+        schedule.completed(work,now+ms(1300));
+        assert_eq!(schedule.deferred_primary&unlock.bit(),0);
+        assert_eq!(schedule.paired_due(work,mask,now+ms(1550)),[Some(alarm),None]);
+    }
+    #[test] fn timing_records_real_checks_and_keeps_failures_visible(){
+        let now=Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:0x2FE5AF54};
+        let other=Player{ped:Guid([3,4]),character:0x257E5BAC,..p};
+        let mut book=TimingBook::new();
+        let mode=Mode::VehicleUnlock;
+        book.mode(p,mode).record(250,now,now+ms(100),now+ms(120),Ok(()));
+        assert_eq!(book.modes[mode.index()].gap,None);
+        book.mode(p,mode).record(250,now+ms(370),now+ms(500),now+ms(600),Err("test failure"));
+        let v=book.modes[mode.index()];
+        assert_eq!((v.runs,v.failures,v.gap),(2,1,Some(ms(480))));
+        assert_eq!((v.work,v.max_work,v.late,v.max_late),(ms(100),ms(100),ms(130),ms(130)));
+        assert_eq!(v.last_error,Some("test failure"));
+        assert!(book.report().contains("gap_ms=480"));
+        assert!(book.report().contains("last_error=test failure"));
+        book.mode(p,Mode::Health).record(500,now,now,now+ms(1),Ok(()));
+        book.reset(p,mode.bit());
+        assert_eq!(book.modes[mode.index()].runs,0);
+        assert_eq!(book.modes[Mode::Health.index()].runs,1);
+        book.reset(other,mode.bit());
+        assert_eq!(book.player,Some(other));
+        assert!(book.modes.iter().all(|v|v.runs==0));
     }
     #[test] fn paired_entry_steps_respect_their_own_interval(){
         let now=Instant::now();

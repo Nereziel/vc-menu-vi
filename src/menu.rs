@@ -126,7 +126,7 @@ impl Page {
 enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,WeatherMetrics,WeatherRaw,HealthInfo,HealthTarget,ApplyHealth,SeatCurrent,SeatChoice,SeatInfo,ApplySeat,VehicleModelInfo,VehicleHealthInfo(u8),VehicleSpeedInfo,VehicleLockInfo,VehicleDamageInfo,
     Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,WaypointInfo,WaypointDistance,GoWaypoint,ClearWaypoint,
     FocusInfo(u8),FocusContext(bool),FirearmCategory,FirearmChoice,FirearmInfo,AmmoPoolChoice,AmmoPoolInfo,ReserveTarget,ApplyReserve,MaxSelectedPool,AcquireWeapon,EquipWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
-    AssistPreference(assist::Mode),AssistInterval(assist::Mode),ArmorStatus,ArmorCount,VitalProfile,VitalPart(u8),ArmorDelta(u8),AssistSessionInfo,ApplyAssistProfile,ResumeOnSwitch,SaveToggles,AutoSync,ExportLog,Back }
+    AssistPreference(assist::Mode),AssistInterval(assist::Mode),ArmorStatus,ArmorCount,VitalProfile,VitalPart(u8),ArmorDelta(u8),AssistSessionInfo,AssistTimingInfo,ApplyAssistProfile,ResumeOnSwitch,SaveToggles,AutoSync,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
 const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),
@@ -171,7 +171,7 @@ const ASSIST_PROFILE:&[Item]=&[
     Item::SaveToggles,Item::AutoSync,Item::Back];
 const ASSIST_SESSION:&[Item]=&[
     Item::AssistSessionInfo,Item::ApplyAssistProfile,Item::Action(Action::PauseAssists),
-    Item::ResumeOnSwitch,Item::SaveToggles,Item::ExportLog,Item::Back];
+    Item::ResumeOnSwitch,Item::AssistTimingInfo,Item::SaveToggles,Item::ExportLog,Item::Back];
 const STATS:&[Item]=&[Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
     Item::ApplyRanks,Item::Page(Page::CapacityTools),Item::Page(Page::Fitness),Item::Page(Page::Cash),Item::Back];
 const CAPACITY_TOOLS:&[Item]=&[Item::RankStep,Item::Action(Action::BoostCapacities(false)),Item::Action(Action::BoostCapacities(true)),
@@ -694,7 +694,7 @@ impl Nav {
             Item::ExportLog=>{
                 native::status(match experiments::export(){Ok(p)=>format!("Diagnostics saved: {}",p.display()),Err(e)=>e});
             },
-            Item::FitnessWarning|Item::CashBalance|Item::CashState|Item::ArmorStatus|Item::ArmorCount|Item::VitalProfile|Item::VitalPart(_)|Item::ArmorDelta(_)|Item::AssistSessionInfo=>{},
+            Item::FitnessWarning|Item::CashBalance|Item::CashState|Item::ArmorStatus|Item::ArmorCount|Item::VitalProfile|Item::VitalPart(_)|Item::ArmorDelta(_)|Item::AssistSessionInfo|Item::AssistTimingInfo=>{},
         }
     }
     fn row(&self,item:Item)->(String,bool) {
@@ -891,6 +891,7 @@ impl Nav {
             Item::VitalPart(index)=>(crate::armor_parts::part_label(self.player,usize::from(index)),false),
             Item::ArmorDelta(index)=>(crate::armor_parts::comparison_part_label(self.player,usize::from(index)),false),
             Item::AssistSessionInfo=>(assist::session_label(self.player),false),
+            Item::AssistTimingInfo=>(assist::timing_label(),false),
             Item::ApplyAssistProfile=>{
                 let mask=config::selected_assists();
                 (format!("Apply all preferences [{}/{}]",mask.count_ones(),config::ASSIST_KEYS.len()),
@@ -1025,7 +1026,7 @@ fn row_kind(item:Item)->RowKind{
         Item::VehicleModelInfo|Item::VehicleHealthInfo(_)|Item::VehicleSpeedInfo|Item::VehicleLockInfo|
         Item::VehicleDamageInfo|Item::SlotInfo|Item::StorageInfo|Item::PositionInfo|
         Item::WaypointInfo|Item::WaypointDistance|Item::FocusInfo(_)|Item::FocusContext(_)|Item::FirearmInfo|
-        Item::AmmoPoolInfo|Item::InventoryState|Item::SpawnState|Item::ArmorStatus|Item::ArmorCount|Item::VitalProfile|Item::VitalPart(_)|Item::ArmorDelta(_)|Item::AssistSessionInfo=>RowKind::Info,
+        Item::AmmoPoolInfo|Item::InventoryState|Item::SpawnState|Item::ArmorStatus|Item::ArmorCount|Item::VitalProfile|Item::VitalPart(_)|Item::ArmorDelta(_)|Item::AssistSessionInfo|Item::AssistTimingInfo=>RowKind::Info,
         _=>RowKind::Action,
     }
 }
@@ -1646,6 +1647,8 @@ mod config_menu_tests{
         assert_eq!(ASSIST_SESSION.iter().filter(|i|matches!(i,Item::ResumeOnSwitch)).count(),1);
         assert_eq!(row_kind(Item::ResumeOnSwitch),RowKind::Toggle);
         assert_eq!(row_kind(Item::AssistSessionInfo),RowKind::Info);
+        assert_eq!(row_kind(Item::AssistTimingInfo),RowKind::Info);
+        assert_eq!(ASSIST_SESSION.iter().filter(|i|matches!(i,Item::AssistTimingInfo)).count(),1);
         assert!(!ASSIST_SESSION.iter().any(|i|matches!(i,Item::Action(Action::StopAssists))));
         assert!(ASSISTS.iter().any(|i|matches!(i,Item::Action(Action::StopAssists))));
         assert!(VEHICLE_ASSISTS.iter().any(|i|matches!(i,Item::Action(Action::StopAssists))));

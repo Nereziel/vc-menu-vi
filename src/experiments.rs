@@ -46,7 +46,8 @@ pub(crate) fn export()->Result<PathBuf,String>{
         if cfg!(feature="hosted-mod"){"hosted"}else{"DXGI proxy"},
         base.display(),native::message(),crate::config::warning().unwrap_or("none"),crate::teleport::storage_label());
     let marker="Recent experiment events (saved levels are zero-based):\n";
-    report=report.replacen(marker,&format!("{header}{marker}"),1);
+    let timing=crate::assist::timing_report();
+    report=report.replacen(marker,&format!("{header}{timing}\n{marker}"),1);
     for n in notes{report.push_str(&n);report.push('\n');}
     write_report(base,&report,stamp()).map_err(|e|format!("Could not save diagnostics in {}: {e}",base.display()))
 }
