@@ -28,13 +28,41 @@ The proxy forwards the 19 known DXGI exports to the system DLL. It does not
 chain other proxies. Delete the local DLL after closing the game to uninstall.
 Set `[menu]` / `enabled = false` in `vc-menu-vi.ini` before launch to use forwarding only.
 
+### Optional hosted mod build (experimental)
+
+The normal `build.cmd` and `dxgi.dll` remain the default. For a loader that
+loads a DLL for the entire process lifetime without calling its DXGI exports,
+run `build-mod.cmd` instead. It uses a separate Cargo target directory and
+copies the result to `vc-menu-vi.dll`, never overwriting the regular proxy.
+
+[Darner's documented mod loader](https://github.com/tyr0nsur/Darner/blob/e3dc83a1d3b8fd16de2302d496d4cb11b25bc38f/README.md)
+loads each DLL in `%LOCALAPPDATA%\darner\mods` before the title runs and
+[retains its LoadLibrary reference](https://github.com/tyr0nsur/Darner/blob/e3dc83a1d3b8fd16de2302d496d4cb11b25bc38f/crates/darner-gpu/src/streamline.rs).
+With the game closed, place **only the hosted vc-menu-vi.dll**, and optionally
+vc-menu-vi.ini, in that directory. The opt-in build queues a single bootstrap
+thread on process attach and returns without waiting; config, module pinning
+and UI initialization run on the worker, not inside DllMain. Native scanning
+and hooks remain lazy, on the first Insert menu opening after Story Mode
+loads. This does not bypass the existing supported-image/core-native checks.
+
+Do not load both the ordinary proxy and the hosted DLL, or another trainer
+that detours the same script dispatcher. Do not hot-reload or unload this
+DLL while the host is running. It needs a process-lifetime host reference;
+a temporary LoadLibrary/FreeLibrary probe is not a supported loader. Close
+the host to remove it. This new startup mode is experimental; it has not
+been launched in Darner or VIctory in this environment. It is not a ScriptHook
+VI hosted-start ABI adapter. A renamed ordinary proxy is not equivalent to
+the hosted build.
+
 By default, Insert opens/closes the menu; Up/Down navigates, Enter or a mouse click
 selects, Left/Right edits a capacity draft in steps of five, Enter applies it.
 Backspace or the Back row returns to the parent menu with the submenu entry selected.
 Backspace at the root closes the menu. Insert preserves the current page and selection
 when closing/reopening. Native discovery starts on the first opening. If the
-supported image is not yet mapped, restart and open the menu after loading
-the game. The UI is a nonactivating Win32 tool window **inside the host
+supported image is not yet mapped, close the menu and reopen it after Story
+Mode loads. Only this pre-install missing-image result is retryable; ambiguous
+images, invalid native signatures and any failed hook installation still
+require a restart. No background scan loop or repeated hook attempt. The UI is a nonactivating Win32 tool window **inside the host
 process**, not an injected DX12-rendered overlay: use windowed/borderless mode.
 The redesigned menu uses a dark Vice-inspired palette, gradient banner, player badge,
 breadcrumb/target context, selected-row accent, right-aligned values, separate ON/OFF
@@ -436,5 +464,5 @@ The [pinned Scarlett spawn analysis](https://github.com/oakboat/gta6master/blob/
 
 - [VIctoryTrainer](https://github.com/Keel62155/VIctoryTrainer) uses the hosted ScriptHook VI ABI. Its collection scanning can replace existing weapons; this trainer keeps its single-item path instead.
 - [FRO Trainer](https://github.com/fraustiz/fro-trainer/blob/6b2079d6db883f582b4198be983ec7d3a213130e/samples/trainer/trainer.hpp) describes the special-ability charge call as inferred and not game-confirmed. This does not resolve the previously failed Focus HUD refill, so it remains read-only here.
-- [Darner](https://github.com/tyr0nsur/Darner) documents loading DLLs from its mods directory. This DLL's current bootstrap occurs on successful DXGI factory forwarding, not merely on LoadLibrary. Do not assume placing a renamed proxy in that directory will start it. The scanner validates the mapped Scarlett 1.0.2.1 PE independently of host executable name. No runtime-specific compatibility is claimed without a launch test.
+- [Darner](https://github.com/tyr0nsur/Darner) documents loading DLLs from its mods directory. The opt-in hosted build supports process-lifetime LoadLibrary-style startup as described above; ordinary DXGI forwarding is unchanged. The scanner validates the mapped Scarlett 1.0.2.1 PE independently of host executable name. No runtime-specific compatibility is claimed without a launch test.
 - The original ZigZagBoi1/ScarlettPort source is access-blocked (HTTP 451); no new native findings from that repository are claimed.

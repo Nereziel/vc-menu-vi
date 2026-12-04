@@ -32,3 +32,19 @@ jobs:
             LICENSE
             THIRD_PARTY.md
             licenses/
+      - name: Hosted mod unit tests
+        run: cargo +stable test --lib --target x86_64-pc-windows-msvc --features hosted-mod
+      - name: Build opt-in hosted DLL
+        shell: cmd
+        run: call build-mod.cmd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vc-menu-vi-hosted-experimental-windows-x64
+          path: |
+            vc-menu-vi.dll
+            Cargo.lock
+            README.md
+            vc-menu-vi.ini
+            LICENSE
+            THIRD_PARTY.md
+            licenses/

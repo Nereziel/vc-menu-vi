@@ -10,6 +10,11 @@ description = "Small native-first offline trainer for the supported Scarlett bui
 name = "dxgi"
 crate-type = ["cdylib"]
 
+[features]
+default = []
+# Opt-in build for a process-lifetime DLL mod loader, not a DXGI replacement.
+hosted-mod = []
+
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 minhook = "=0.9.0"
 windows-sys = { version = "0.61", features = [

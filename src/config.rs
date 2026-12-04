@@ -264,8 +264,9 @@ fn config_path(module:usize)->Option<PathBuf>{
     let dll=PathBuf::from(OsString::from_wide(&buf[..n]));
     Some(dll.with_file_name(FILE_NAME))
 }
-// Called after successful DXGI factory forwarding, outside DllMain and before
-// pinning the proxy, starting the UI, or installing any hooks. Never reload.
+// Called from the successful DXGI factory path or the opt-in hosted
+// bootstrap thread, outside DllMain and before starting the UI or
+// installing any hooks. Never reload.
 pub(crate) fn init(module:usize)->Settings{
     LOADED.get_or_init(||match config_path(module){
         Some(path)=>load_file(&path),

@@ -16,6 +16,8 @@ const TIMESTAMP:u32=0x6AF783D4;
 const IMAGE_SIZE:u32=0x0B06D000;
 const MIN_HANDLERS:usize=1000;
 const MAX_REGIONS:usize=400_000;
+const TITLE_NOT_MAPPED:&str="Supported Scarlett 1.0.2.1 image not found.";
+const INIT_WAITING_TITLE:u8=4;
 pub(crate) const PLAYER_INDEX:u64=0x26A8372BB81C7A4F;
 pub(crate) const PLAYER_CHARACTER:u64=0x6BB683FC651CCE47;
 pub(crate) const CURRENT_CHAR:u64=0x726FFB7950D1EB82;
@@ -124,7 +126,7 @@ fn find_image()->Result<Image,&'static str> {
         if at>=0x0000_8000_0000_0000 { reached_end=true; break; }
     }
     if !reached_end { return Err("Mapped image scan exceeded its limit."); }
-    found.ok_or("Supported Scarlett 1.0.2.1 image not found.")
+    found.ok_or(TITLE_NOT_MAPPED)
 }
 
 struct Runtime { image:Image,handlers:HashMap<u64,Handler> }
@@ -203,14 +205,31 @@ pub(crate) fn state()->String {
         1=>"Scanning native handlers...".into(),
         2=>format!("{} handlers | {}",RUNTIME.get().map_or(0,|r|r.handlers.len()),
             player_snapshot().map_or("Waiting for Story Mode",Player::name)),
+        INIT_WAITING_TITLE=>"Title not mapped; reopen menu to retry.".into(),
         _=>"Initialization refused - restart to retry.".into(),
     }
 }
 
+// Only an initial absent-image observation may be retried. Never retry
+// an ambiguous scan, a partially installed runtime or a hook failure.
+fn may_initialize(state:u8)->bool{matches!(state,0|INIT_WAITING_TITLE)}
+fn scan_failure_state(reason:&str)->u8{
+    if reason==TITLE_NOT_MAPPED{INIT_WAITING_TITLE}else{3}
+}
 pub(crate) fn request_init() {
-    if INIT.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err() { return; }
+    let state=INIT.load(Ordering::Acquire);
+    if !may_initialize(state)||INIT.compare_exchange(state,1,Ordering::AcqRel,Ordering::Acquire).is_err(){return;}
     if std::thread::Builder::new().name("vc-native-init".into()).spawn(||{
-        match install() {
+        let image=match find_image(){
+            Ok(image)=>image,
+            Err(reason)=>{
+                let next=scan_failure_state(reason);
+                status(if next==INIT_WAITING_TITLE{"Supported title not mapped yet. Close and reopen after Story Mode loads."}else{reason});
+                INIT.store(next,Ordering::Release);
+                return;
+            }
+        };
+        match install(image) {
             Ok(())=>{ status("Ready. Actions run in script update."); INIT.store(2,Ordering::Release); },
             Err(e)=>{ status(e); INIT.store(3,Ordering::Release); },
         }
@@ -220,8 +239,7 @@ pub(crate) fn request_init() {
     }
 }
 
-fn install()->Result<(),&'static str> {
-    let image=find_image()?;
+fn install(image:Image)->Result<(),&'static str> {
     status("Reading title code and exception directory.");
     let text=read_vec(image.base+image.text as usize,image.text_size as usize).ok_or("Title .text unreadable.")?;
     let pdata=read_vec(image.base+image.pdata as usize,image.pdata_size as usize).ok_or("PE exception directory unreadable.")?;
@@ -557,5 +575,19 @@ mod mailbox_tests{
         let mut pending=None;
         discard_queued_assist(&mut pending);
         assert!(pending.is_none());
+    }
+}
+
+#[cfg(test)]
+mod init_state_tests{
+    use super::*;
+    #[test] fn only_missing_image_before_install_is_retryable(){
+        for state in 0..=u8::MAX{
+            assert_eq!(may_initialize(state),state==0||state==INIT_WAITING_TITLE);
+        }
+        assert_eq!(scan_failure_state(TITLE_NOT_MAPPED),INIT_WAITING_TITLE);
+        for reason in ["Multiple supported title images found.","Mapped image scan exceeded its limit.","Memory scan did not advance.","Native resolution failed core validation.","Could not create script-update hook."]{
+            assert_eq!(scan_failure_state(reason),3);
+        }
     }
 }

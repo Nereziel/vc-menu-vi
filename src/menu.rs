@@ -1668,7 +1668,10 @@ mod config_menu_tests{
         assert!(!PLAYER.iter().any(|i|matches!(i,Item::Action(Action::InspectFocus))));
         assert!(HEALTH_EDITOR.iter().any(|i|matches!(i,Item::Action(Action::Vitals))));
         let rows:Vec<_>=PLAYER.iter().copied().filter(|&i|visible(i,off)).collect();
-        assert_eq!(return_selection(&rows,Page::HealthEditor),3);
+        // Armor/vitals is now a normal page even without inventory experiments.
+        assert_eq!(return_selection(&rows,Page::BodyArmor),3);
+        assert_eq!(return_selection(&rows,Page::HealthEditor),4);
+        assert!(matches!(rows[return_selection(&rows,Page::HealthEditor)],Item::Page(Page::HealthEditor)));
         assert!(matches!(rows.last(),Some(Item::Back)));
         let fitness=config::Settings{fitness_saved:true,..off};
         assert!(!page_allowed(Page::Experiments,fitness));

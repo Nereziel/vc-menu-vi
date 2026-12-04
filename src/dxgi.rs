@@ -1,4 +1,7 @@
-//! Process-lifetime System32 DXGI forwarding. No work is started in DllMain.
+//! Process-lifetime System32 DXGI forwarding. The default proxy starts
+//! only after a successful factory call. The opt-in hosted build queues
+//! one bootstrap thread at attach; all initialization remains outside
+//! DllMain and game discovery still requires explicit menu opening.
 //! Based on joeplenty/menyoo-dx12 (MIT), via Nereziel/menyoo-dx12.
 //! See LICENSE and THIRD_PARTY.md.
 use std::ffi::c_void;
@@ -12,6 +15,15 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 static MODULE: AtomicUsize=AtomicUsize::new(0);
 static EXPORTS: Once=Once::new();
 static START: Once=Once::new();
+
+#[cfg(feature="hosted-mod")]
+unsafe extern "system" fn hosted_bootstrap(_context:*mut c_void)->u32{
+    // Windows serializes thread entry with DLL process attach. The host
+    // must keep its LoadLibrary reference until process exit, as Darner does.
+    // No native calls or hook installation on this bootstrap thread.
+    start_menu();
+    0
+}
 
 macro_rules! exports {
     ($($name:ident => $slot:ident),* $(,)?) => {
@@ -99,6 +111,16 @@ pub extern "system" fn DllMain(module:*mut c_void,reason:u32,_reserved:*mut c_vo
     if reason==1 {
         MODULE.store(module as usize,Ordering::Release);
         unsafe { DisableThreadLibraryCalls(module); }
+        #[cfg(feature="hosted-mod")]
+        {
+            // LoadLibrary-only hosts have no DXGI factory callback into this
+            // DLL. Queue the worker without waiting for it under loader lock.
+            // No Rust allocation, config I/O, loading or hook setup here.
+            let thread=unsafe{windows_sys::Win32::System::Threading::CreateThread(
+                std::ptr::null(),0,Some(hosted_bootstrap),std::ptr::null_mut(),0,std::ptr::null_mut())};
+            if thread.is_null(){return 0;}
+            unsafe{windows_sys::Win32::Foundation::CloseHandle(thread);}
+        }
     }
     1
 }
