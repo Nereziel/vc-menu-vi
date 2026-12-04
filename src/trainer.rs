@@ -171,7 +171,7 @@ pub(crate) enum Action {
     Waypoint,WaypointAt(teleport::WaypointKey),InspectWaypoint,ClearWaypoint(teleport::WaypointKey),ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
     InspectWeather,SetWeather(Weather),TestWeather(ExtraWeather),ClearWeather,
-    RefillAllVitals,TestAllBuffs(bool),BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,ApplyAssistProfile(u16),StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
+    RefillAllVitals,TestAllBuffs(bool),BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,ApplyAssistProfile(u16),PauseAssists,StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
 }
 impl Action {
     pub(crate) fn allowed(self,cfg:config::Settings)->bool{
@@ -216,7 +216,8 @@ impl Action {
             Self::ToggleAssist(mode)=>mode.label(),
             Self::EnableSurvivalAssists=>"Enable all survival assists",
             Self::ApplyAssistProfile(_)=>"Apply selected assist preferences",
-            Self::StopAssists=>"Disable all auto assists",
+            Self::PauseAssists=>"Pause all (keep preferences)",
+            Self::StopAssists=>"Disable all / clear preferences",
             Self::UprightVehicle=>"Upright stopped vehicle",
             Self::ServiceVehicle=>"Service vehicle (repair, clean, fuel)",
             Self::TestInfiniteClip(true)=>"No reload ON (test)",
@@ -317,7 +318,7 @@ impl Action {
             Self::ToggleAssist(mode)=>mode.required(),
             Self::EnableSurvivalAssists=>Self::RefillAllVitals.required(),
             Self::ApplyAssistProfile(_)=>&[HEALTH_GET],
-            Self::StopAssists=>&[],
+            Self::PauseAssists|Self::StopAssists=>&[],
             Self::UprightVehicle=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,ROTATION_GET,ROTATION_SET,UPRIGHT,SPEED,IN_AIR,MODEL_GET,MODEL_BOAT,MODEL_TRAIN],
             Self::ServiceVehicle=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_REPAIR,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,
                 ENGINE_HEALTH_SET,BODY_HEALTH_SET,TANK_HEALTH_SET,VEHICLE_DIRT,VEHICLE_FUEL],
@@ -1887,7 +1888,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::ToggleAssist(mode)=>assist::toggle(s,p,mode),
         Action::EnableSurvivalAssists=>assist::enable_survival(s,p),
         Action::ApplyAssistProfile(mask)=>assist::apply_profile(s,p,mask),
-        Action::StopAssists=>assist::stop_all(),
+        Action::PauseAssists=>assist::stop_all(),
+        Action::StopAssists=>assist::stop_requested(),
         Action::UprightVehicle=>upright(s,p),
         Action::ServiceVehicle=>{
             // Pin one vehicle for the complete service, even if a script changes the active vehicle.

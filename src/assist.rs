@@ -184,7 +184,8 @@ pub(crate) fn stop_armor_stock(player:Player){
 pub(crate) fn any()->bool{
     STATE.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|a|a.mask!=0)
 }
-// Explicit stop changes the preferences; automatic safety stops do not.
+// Explicit disable clears selected toggles. A session pause or safety stop
+// only cancels runtime work and launch restoration, never the INI profile.
 pub(crate) fn stop_requested()->Result<&'static str,&'static str>{
     config::select_assists(config::ASSIST_MASK,false);
     stop_all()
@@ -383,6 +384,12 @@ impl Restore{
     const fn new()->Self{
         Self{initialized:false,remaining:0,candidate:None,bound:None,last_tick:None,next:None}
     }
+    fn waiting_mask(&self,launch:u16,selected:u16)->u16{
+        (if self.initialized{self.remaining}else{launch})&selected&PROFILE_MASK
+    }
+    fn waiting_for(&self,launch:u16,selected:u16,p:Option<Player>)->u16{
+        if self.bound.is_some()&&self.bound!=p{0}else{self.waiting_mask(launch,selected)}
+    }
     fn initialize(&mut self,mask:u16){
         if !self.initialized{self.initialized=true;self.remaining=mask&PROFILE_MASK;}
     }
@@ -423,6 +430,27 @@ impl Restore{
     fn completed(&mut self,now:Instant){self.defer_until(now+MIN_SPACING);}
 }
 static RESTORE:Mutex<Restore>=Mutex::new(Restore::new());
+pub(crate) fn restore_pending()->bool{
+    let launch=config::get().assists.mask;
+    let selected=config::selected_assists();
+    RESTORE.lock().unwrap_or_else(|e|e.into_inner()).waiting_mask(launch,selected)!=0
+}
+fn queued_mask(player:Option<Player>)->u16{
+    let launch=config::get().assists.mask;
+    let selected=config::selected_assists();
+    RESTORE.lock().unwrap_or_else(|e|e.into_inner()).waiting_for(launch,selected,player)
+}
+pub(crate) fn queued(player:Option<Player>,mode:Mode)->bool{
+    !crate::native::assist_stop_pending()&&queued_mask(player)&mode.bit()!=0
+}
+pub(crate) fn session_label(player:Option<Player>)->String{
+    if crate::native::assist_stop_pending(){return "Assists: stopping".into();}
+    let active=STATE.lock().unwrap_or_else(|e|e.into_inner()).as_ref()
+        .filter(|a|Some(a.player)==player&&!a.stale(Instant::now(),player)).map_or(0,|a|a.mask);
+    let queued=queued_mask(player)&!active;
+    let selected=config::selected_assists();
+    format!("Live: {} | queued: {} | pref: {}",active.count_ones(),queued.count_ones(),selected.count_ones())
+}
 fn cancel_restore(mask:u16){
     RESTORE.lock().unwrap_or_else(|e|e.into_inner()).suppress(config::get().assists.mask,mask);
 }
@@ -600,6 +628,26 @@ mod tests{
         restore.completed(now+ms(1600));
         restore.suppress(mask,Mode::Ammo.bit());
         assert_eq!(restore.plan(mask,Some(other),now+ms(1900),false),None);
+    }
+    #[test] fn pause_consumes_launch_restore_without_changing_selected_mask(){
+        let now=Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:1};
+        let other=Player{character:2,..p};
+        let selected=Mode::Health.bit()|Mode::VehicleUnlock.bit();
+        let session_only=Mode::ArmorStock.bit();
+        let mut restore=Restore::new();
+        assert_eq!(restore.waiting_mask(selected,selected),selected);
+        restore.suppress(selected,PROFILE_MASK);
+        assert_eq!(restore.waiting_mask(selected,selected),0);
+        assert_eq!(restore.plan(selected,Some(p),now+ms(1000),false),None);
+        // Explicit Apply after a pause uses the original preferences, but
+        // does not restore session-only modes or another player's plan.
+        restore.arm(p,selected|session_only,now);
+        assert_eq!(restore.waiting_for(selected,selected,Some(p)),selected);
+        assert_eq!(restore.waiting_for(selected,selected,Some(other)),0);
+        assert_eq!(restore.waiting_for(selected,Mode::Health.bit(),Some(p)),Mode::Health.bit());
+        assert_eq!(restore.plan(selected,Some(p),now+ms(600),false),Some((p,Mode::Health)));
+        assert_eq!(restore.waiting_for(selected,selected,Some(p)),Mode::VehicleUnlock.bit());
     }
     #[test] fn launch_restore_waits_and_consumes_each_mode_once(){
         let now=Instant::now();

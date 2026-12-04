@@ -153,7 +153,12 @@ static LAST_PROBE:Mutex<Option<Instant>>=Mutex::new(None);
 static EXECUTING:AtomicBool=AtomicBool::new(false);
 static PENDING:Mutex<Option<Request>>=Mutex::new(None);
 // A local stop does not need a player, native handler or the game-action mailbox.
-static STOP_ASSISTS:AtomicBool=AtomicBool::new(false);
+// Clearing preferences is stronger than pausing; a later pause must not
+// downgrade an already queued explicit clear.
+const STOP_NONE:u8=0;
+const STOP_PAUSE:u8=1;
+const STOP_CLEAR:u8=2;
+static STOP_ASSISTS:AtomicU8=AtomicU8::new(STOP_NONE);
 struct Request { action:Action,target:Option<Player>,queued:Instant }
 fn is_assist_change(action:Action)->bool{
     matches!(action,Action::ToggleAssist(_)|Action::EnableSurvivalAssists|Action::ApplyAssistProfile(_))
@@ -161,24 +166,44 @@ fn is_assist_change(action:Action)->bool{
 fn discard_queued_assist(pending:&mut Option<Request>){
     if pending.as_ref().is_some_and(|r|is_assist_change(r.action)){*pending=None;}
 }
-pub(crate) fn assist_stop_pending()->bool{STOP_ASSISTS.load(Ordering::Acquire)}
-pub(crate) fn can_stop_assists()->bool{
-    assist_stop_pending()||crate::assist::any()||crate::config::selected_assists()!=0||
+pub(crate) fn assist_stop_pending()->bool{STOP_ASSISTS.load(Ordering::Acquire)!=STOP_NONE}
+pub(crate) fn can_pause_assists()->bool{
+    assist_stop_pending()||crate::assist::any()||crate::assist::restore_pending()||
         PENDING.try_lock().is_ok_and(|p|p.as_ref().is_some_and(|r|is_assist_change(r.action)))
 }
-fn request_stop_assists(){
+pub(crate) fn can_stop_assists()->bool{
+    can_pause_assists()||crate::config::selected_assists()!=0
+}
+fn queue_stop(slot:&AtomicU8,clear:bool){
+    slot.fetch_max(if clear{STOP_CLEAR}else{STOP_PAUSE},Ordering::AcqRel);
+}
+fn request_stop_assists(clear:bool){
     // Only the mailbox is locked; the dispatcher never holds it during a native call.
     let mut pending=PENDING.lock().unwrap_or_else(|e|e.into_inner());
-    STOP_ASSISTS.store(true,Ordering::Release);
+    queue_stop(&STOP_ASSISTS,clear);
     discard_queued_assist(&mut pending);
-    status("Stop automatic assists requested.");
+    status(if STOP_ASSISTS.load(Ordering::Acquire)==STOP_CLEAR{
+        "Disable assists and clear preferences requested."
+    }else{"Pause assists requested; preferences retained."});
 }
 fn process_stop_assists(){
-    if STOP_ASSISTS.swap(false,Ordering::AcqRel){
-        let _=crate::assist::stop_requested();
-        status(if crate::config::auto_sync()&&crate::config::profile_writable(){
-            "Automatic assists disabled. Auto sync saves OFF preferences."
-        }else{"Automatic assists disabled. Save toggles to keep OFF."});
+    let request=STOP_ASSISTS.swap(STOP_NONE,Ordering::AcqRel);
+    match request{
+        STOP_CLEAR=>{
+            let _=crate::assist::stop_requested();
+            let message=if crate::config::auto_sync()&&crate::config::profile_writable(){
+                "Automatic assists disabled. Auto sync saves OFF preferences."
+            }else{"Automatic assists disabled. Save preferences to keep OFF."};
+            crate::experiments::note(message);
+            status(message);
+        },
+        STOP_PAUSE=>{
+            let _=crate::assist::stop_all();
+            let message="Assists paused; preferences retained. Apply preferences to resume supported modes.";
+            crate::experiments::note(message);
+            status(message);
+        },
+        _=>{},
     }
 }
 thread_local! {
@@ -416,7 +441,10 @@ pub(crate) fn submit(action:Action){submit_inner(action,None);}
 pub(crate) fn submit_for_player(action:Action,player:Player){submit_inner(action,Some(player));}
 fn submit_inner(action:Action,expected_player:Option<Player>) {
     if !action.allowed(crate::config::get()){status("Feature disabled in vc-menu-vi.ini.");return;}
-    if action==Action::StopAssists{request_stop_assists();return;}
+    if matches!(action,Action::StopAssists|Action::PauseAssists){
+        request_stop_assists(action==Action::StopAssists);
+        return;
+    }
     if is_assist_change(action)&&assist_stop_pending(){status("Stopping automatic assists; confirm again after completion.");return;}
     if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
     if crate::cash::busy() || crate::acquisition::busy() { return; } // preserve in-flight status
@@ -562,6 +590,17 @@ mod mailbox_tests{
     use super::*;
     fn request(action:Action)->Option<Request>{
         Some(Request{action,target:None,queued:Instant::now()})
+    }
+    #[test] fn pause_and_clear_coalesce_without_downgrading_clear(){
+        let slot=AtomicU8::new(STOP_NONE);
+        queue_stop(&slot,false);
+        assert_eq!(slot.load(Ordering::Acquire),STOP_PAUSE);
+        queue_stop(&slot,true);
+        queue_stop(&slot,false);
+        assert_eq!(slot.swap(STOP_NONE,Ordering::AcqRel),STOP_CLEAR);
+        assert_eq!(slot.load(Ordering::Acquire),STOP_NONE);
+        queue_stop(&slot,false);
+        assert_eq!(slot.swap(STOP_NONE,Ordering::AcqRel),STOP_PAUSE);
     }
     #[test] fn stop_discards_queued_assist_changes_only(){
         for action in [Action::ToggleAssist(crate::assist::Mode::Ammo),Action::EnableSurvivalAssists,Action::ApplyAssistProfile(5)]{
