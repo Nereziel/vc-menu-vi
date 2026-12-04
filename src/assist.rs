@@ -9,20 +9,24 @@ const HEALTH_GET:u64=0x158C3F087DC97878;
 const MIN_SPACING:Duration=Duration::from_millis(250);
 const ALIVE_INTERVAL:Duration=Duration::from_secs(1);
 const STALL_LIMIT:Duration=Duration::from_secs(5);
+const PROFILE_MASK:u16=config::ASSIST_MASK as u16;
+fn profile_bits(mask:u16)->u8{(mask&PROFILE_MASK) as u8}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Mode { Health,Stamina,Wanted,Ammo,Vitals,VehicleRepair,VehicleUnlock }
-const MODES:[Mode;7]=[Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals,Mode::VehicleRepair,Mode::VehicleUnlock];
+pub(crate) enum Mode { Health,Stamina,Wanted,Ammo,Vitals,VehicleRepair,VehicleUnlock,VehicleAlarm,VehicleStart }
+const MODES:[Mode;9]=[Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals,Mode::VehicleRepair,Mode::VehicleUnlock,Mode::VehicleAlarm,Mode::VehicleStart];
 impl Mode {
     fn index(self)->usize{self as usize}
-    fn bit(self)->u8 {1u8<<self.index()}
+    fn bit(self)->u16 {1u16<<self.index()}
+    fn entry_mode(self)->bool{matches!(self,Self::VehicleUnlock|Self::VehicleAlarm|Self::VehicleStart)}
     fn interval(self)->Duration{
         Duration::from_millis(match self{
             Self::Health=>500,
             Self::Stamina|Self::Ammo=>750,
             Self::Wanted=>1500,
             Self::VehicleRepair=>2000,
-            Self::VehicleUnlock=>250,
+            Self::VehicleUnlock|Self::VehicleAlarm=>250,
+            Self::VehicleStart=>500,
             Self::Vitals=>4000,
         })
     }
@@ -30,7 +34,8 @@ impl Mode {
         match self {Self::Health=>"Auto refill health",Self::Stamina=>"Auto refill stamina",
             Self::Wanted=>"Auto clear wanted",Self::Ammo=>"Auto refill reserve ammo",
             Self::Vitals=>"Auto refill body vitals",Self::VehicleRepair=>"Auto repair current vehicle",
-            Self::VehicleUnlock=>"Auto unlock on entry (test)"}
+            Self::VehicleUnlock=>"Auto unlock on entry (test)",
+            Self::VehicleAlarm=>"Auto unalarm (test)",Self::VehicleStart=>"Auto start engine (test)"}
     }
     pub(crate) fn required(self)->&'static [u64] {
         match self {
@@ -41,6 +46,8 @@ impl Mode {
             Self::Vitals=>Action::Vitals.required(),
             Self::VehicleRepair=>Action::RepairVehicle.required(),
             Self::VehicleUnlock=>trainer::AUTO_UNLOCK_REQUIRED,
+            Self::VehicleAlarm=>trainer::AUTO_ALARM_REQUIRED,
+            Self::VehicleStart=>trainer::AUTO_START_REQUIRED,
         }
     }
 }
@@ -57,7 +64,7 @@ impl Schedule{
     fn new(now:Instant)->Self{
         Self{due:[now;MODES.len()],cursor:0,not_before:now,next_alive:now}
     }
-    fn plan(&mut self,mask:u8,now:Instant,paused:bool)->Option<Work>{
+    fn plan(&mut self,mask:u16,now:Instant,paused:bool)->Option<Work>{
         if paused{
             self.not_before=self.not_before.max(now+MIN_SPACING);
             return None;
@@ -80,7 +87,7 @@ impl Schedule{
             self.due[mode.index()]=now+mode.interval();
         }
     }
-    fn enabled(&mut self,mask:u8,now:Instant){
+    fn enabled(&mut self,mask:u16,now:Instant){
         // Explicit enable already maintained these modes once. Preserve
         // deadlines and round-robin position for all other enabled modes.
         for mode in MODES{
@@ -90,19 +97,25 @@ impl Schedule{
         self.next_alive=now+ALIVE_INTERVAL;
     }
 }
+#[derive(Clone,Copy,Default)]
+struct EntryState{
+    unlock:trainer::UnlockAttempt,alarm:Option<Guid>,driver:Option<Guid>,
+}
 #[derive(Clone,Copy)]
 struct Active {
-    player:Player,mask:u8,schedule:Schedule,last_tick:Instant,vehicle:Option<Guid>,
-    unlock_attempt:trainer::UnlockAttempt,
+    player:Player,mask:u16,schedule:Schedule,last_tick:Instant,vehicle:Option<Guid>,
+    entry:EntryState,
 }
 impl Active{
     fn new(player:Player,now:Instant)->Self{
-        Self{player,mask:0,schedule:Schedule::new(now),last_tick:now,vehicle:None,unlock_attempt:trainer::UnlockAttempt::Idle}
+        Self{player,mask:0,schedule:Schedule::new(now),last_tick:now,vehicle:None,entry:EntryState::default()}
     }
     fn disable(&mut self,mode:Mode){
         self.mask&=!mode.bit();
         if mode==Mode::VehicleRepair{self.vehicle=None;}
-        if mode==Mode::VehicleUnlock{self.unlock_attempt=trainer::UnlockAttempt::Idle;}
+        if mode==Mode::VehicleUnlock{self.entry.unlock=trainer::UnlockAttempt::Idle;}
+        if mode==Mode::VehicleAlarm{self.entry.alarm=None;}
+        if mode==Mode::VehicleStart{self.entry.driver=None;}
     }
     fn stale(&self,now:Instant,p:Option<Player>)->bool{
         now.saturating_duration_since(self.last_tick)>STALL_LIMIT||p!=Some(self.player)
@@ -121,7 +134,7 @@ pub(crate) fn stop_requested()->Result<&'static str,&'static str>{
     stop_all()
 }
 pub(crate) fn stop_all()->Result<&'static str,&'static str>{
-    cancel_restore(config::ASSIST_MASK);
+    cancel_restore(PROFILE_MASK);
     *STATE.lock().unwrap_or_else(|e|e.into_inner())=None;
     Ok("Automatic assists disabled. No persistent mode flags were changed.")
 }
@@ -135,7 +148,7 @@ pub(crate) fn refill_ammo(s:&Session<'_>,p:Player)->Result<&'static str,&'static
     if equipment::refill_current(s,p)?{Ok("Current owned firearm reserve verified at capacity.")}
     else{Err("Equip an owned firearm with readable ammo capacity first.")}
 }
-fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>,unlock_attempt:&mut trainer::UnlockAttempt)->Result<(),&'static str>{
+fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>,entry:&mut EntryState)->Result<(),&'static str>{
     match mode {
         Mode::Health=>trainer::execute(s,p,Action::Health).map(|_|()),
         Mode::Stamina=>trainer::execute(s,p,Action::Stamina).map(|_|()),
@@ -144,39 +157,48 @@ fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>,unlock_attemp
         Mode::Vitals=>trainer::execute(s,p,Action::Vitals).map(|_|()),
         Mode::VehicleRepair=>trainer::repair_vehicle(s,p,vehicle.ok_or("No pinned vehicle.")?,false),
         Mode::VehicleUnlock=>{
-            *unlock_attempt=trainer::auto_unlock_attempt(s,p,*unlock_attempt)?;
+            entry.unlock=trainer::auto_unlock_attempt(s,p,entry.unlock)?;
+            Ok(())
+        },
+        Mode::VehicleAlarm=>{
+            entry.alarm=trainer::auto_unalarm_attempt(s,p,entry.alarm)?;
+            Ok(())
+        },
+        Mode::VehicleStart=>{
+            entry.driver=trainer::auto_start_attempt(s,p,entry.driver)?;
             Ok(())
         },
     }
 }
 pub(crate) fn preferred(mode:Mode)->bool{
-    config::selected_assists()&mode.bit()!=0
+    u16::from(config::selected_assists())&mode.bit()!=0
 }
 pub(crate) fn edit_preference(mode:Mode)->&'static str{
-    if mode.bit()&config::ASSIST_MASK==0{return "Vehicle-bound assists cannot be saved.";}
+    if mode.bit()&PROFILE_MASK==0{return "Vehicle assists are session-only.";}
     // Only the preference changes. Suppress any pending restore of this
     // mode; never start/stop game maintenance from the UI thread.
     cancel_restore(mode.bit());
-    match config::toggle_assist_preference(mode.bit()){
+    match config::toggle_assist_preference(profile_bits(mode.bit())){
         Some(true)=>"Preference ON. Apply preferences to affect this session.",
         Some(false)=>"Preference OFF. Apply preferences to affect this session.",
         None=>"Invalid assist preference.",
     }
 }
-fn reconcile_profile(active:u8,desired:u8)->(u8,u8){
-    let desired=desired&config::ASSIST_MASK;
-    let retained=active&(!config::ASSIST_MASK|desired);
+fn reconcile_profile(active:u16,desired:u16)->(u16,u16){
+    let desired=desired&PROFILE_MASK;
+    let retained=active&(!PROFILE_MASK|desired);
     (retained,desired&!retained)
 }
 pub(crate) fn apply_profile(s:&Session<'_>,p:Player,expected:u8)->Result<&'static str,&'static str>{
-    if expected&!config::ASSIST_MASK!=0||config::selected_assists()!=expected{
+    let expected=u16::from(expected);
+    if expected&!PROFILE_MASK!=0||u16::from(config::selected_assists())!=expected{
         return Err("Assist preferences changed; select Apply again.");
     }
     alive(s,p)?;
     check_stop()?;
     let now=Instant::now();
     clear_stale(now,Some(p));
-    // Keep active matching modes and the unrelated pinned vehicle repair.
+    // Keep active matching resource modes and all unrelated vehicle assists.
     // Turning off resource modes changes local state only. Starting missing
     // modes is staged through the existing checked restore scheduler.
     let missing={
@@ -201,12 +223,12 @@ pub(crate) fn toggle(s:&Session<'_>,p:Player,mode:Mode)->Result<&'static str,&'s
             a.disable(mode);
             if a.mask==0||a.stale(Instant::now(),Some(p)){*state=None;}
             drop(state);
-            config::select_assists(mode.bit(),false);
+            config::select_assists(profile_bits(mode.bit()),false);
             return Ok("Automatic assist disabled.");
         }
     }
     enable_mode(s,p,mode)?;
-    config::select_assists(mode.bit(),true);
+    config::select_assists(profile_bits(mode.bit()),true);
     Ok("Automatic assist enabled for this player.")
 }
 fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
@@ -215,10 +237,11 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     alive(s,p)?;
     let vehicle=if mode==Mode::VehicleRepair{Some(trainer::vehicle(s,p)?)}else{None};
     check_stop()?;
-    // Enabling the entry assist changes local state only. The first
-    // actual locked-door observation runs on a later scheduled tick.
-    if mode!=Mode::VehicleUnlock{
-        maintain(s,p,mode,vehicle,&mut trainer::UnlockAttempt::Idle)?;
+    // Entry modes never write on enable. Seed the current driver seat so
+    // enabling Auto start does not restart an engine deliberately stopped.
+    let driver=if mode==Mode::VehicleStart{trainer::current_driver_vehicle(s,p)?}else{None};
+    if !mode.entry_mode(){
+        maintain(s,p,mode,vehicle,&mut EntryState::default())?;
     }
     s.check_player(p)?;
     check_stop()?;
@@ -227,7 +250,9 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     let a=state.get_or_insert_with(||Active::new(p,now));
     a.mask|=mode.bit();
     if mode==Mode::VehicleRepair{a.vehicle=vehicle;}
-    if mode==Mode::VehicleUnlock{a.unlock_attempt=trainer::UnlockAttempt::Idle;}
+    if mode==Mode::VehicleUnlock{a.entry.unlock=trainer::UnlockAttempt::Idle;}
+    if mode==Mode::VehicleAlarm{a.entry.alarm=None;}
+    if mode==Mode::VehicleStart{a.entry.driver=driver;}
     a.last_tick=now;
     a.schedule.enabled(mode.bit(),now);
     Ok(())
@@ -246,11 +271,11 @@ pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'st
     s.preflight(Action::RefillAllVitals.required())?;
     alive(s,p)?;
     check_stop()?;
-    maintain(s,p,Mode::Health,None,&mut trainer::UnlockAttempt::Idle)?;
+    maintain(s,p,Mode::Health,None,&mut EntryState::default())?;
     check_stop()?;
-    maintain(s,p,Mode::Stamina,None,&mut trainer::UnlockAttempt::Idle).map_err(|_|"Health restored; survival assists not enabled.")?;
+    maintain(s,p,Mode::Stamina,None,&mut EntryState::default()).map_err(|_|"Health restored; survival assists not enabled.")?;
     check_stop()?;
-    maintain(s,p,Mode::Vitals,None,&mut trainer::UnlockAttempt::Idle).map_err(|_|"Health/stamina restored; body vitals unavailable; no new assists enabled.")?;
+    maintain(s,p,Mode::Vitals,None,&mut EntryState::default()).map_err(|_|"Health/stamina restored; body vitals unavailable; no new assists enabled.")?;
     s.check_player(p)?;
     check_stop()?;
     let now=Instant::now();
@@ -260,7 +285,7 @@ pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'st
     active.last_tick=now;
     active.schedule.enabled(mask,now);
     drop(state);
-    config::select_assists(mask,true);
+    config::select_assists(profile_bits(mask),true);
     Ok("Health, stamina and body vital assists enabled.")
 }
 
@@ -272,25 +297,25 @@ pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'st
 const RESTORE_STABLE:Duration=Duration::from_millis(600);
 #[derive(Default)]
 struct Restore{
-    initialized:bool,remaining:u8,candidate:Option<(Player,Instant)>,
+    initialized:bool,remaining:u16,candidate:Option<(Player,Instant)>,
     bound:Option<Player>,last_tick:Option<Instant>,next:Option<Instant>,
 }
 impl Restore{
     const fn new()->Self{
         Self{initialized:false,remaining:0,candidate:None,bound:None,last_tick:None,next:None}
     }
-    fn initialize(&mut self,mask:u8){
-        if !self.initialized{self.initialized=true;self.remaining=mask&config::ASSIST_MASK;}
+    fn initialize(&mut self,mask:u16){
+        if !self.initialized{self.initialized=true;self.remaining=mask&PROFILE_MASK;}
     }
-    fn arm(&mut self,p:Player,mask:u8,now:Instant){
-        *self=Self{initialized:true,remaining:mask&config::ASSIST_MASK,
+    fn arm(&mut self,p:Player,mask:u16,now:Instant){
+        *self=Self{initialized:true,remaining:mask&PROFILE_MASK,
             candidate:Some((p,now)),bound:Some(p),last_tick:Some(now),next:Some(now+MIN_SPACING)};
     }
-    fn suppress(&mut self,launch:u8,mask:u8){
+    fn suppress(&mut self,launch:u16,mask:u16){
         self.initialize(launch);
         self.remaining&=!mask;
     }
-    fn plan(&mut self,launch:u8,p:Option<Player>,now:Instant,paused:bool)->Option<(Player,Mode)>{
+    fn plan(&mut self,launch:u16,p:Option<Player>,now:Instant,paused:bool)->Option<(Player,Mode)>{
         self.initialize(launch);
         if self.remaining==0{return None;}
         let stalled=self.last_tick.is_some_and(|at|now.saturating_duration_since(at)>STALL_LIMIT);
@@ -319,8 +344,8 @@ impl Restore{
     fn completed(&mut self,now:Instant){self.defer_until(now+MIN_SPACING);}
 }
 static RESTORE:Mutex<Restore>=Mutex::new(Restore::new());
-fn cancel_restore(mask:u8){
-    RESTORE.lock().unwrap_or_else(|e|e.into_inner()).suppress(config::get().assists.mask,mask);
+fn cancel_restore(mask:u16){
+    RESTORE.lock().unwrap_or_else(|e|e.into_inner()).suppress(u16::from(config::get().assists.mask),mask);
 }
 fn restore_step(s:&Session<'_>,p:Option<Player>,now:Instant,paused:bool)->Option<String>{
     // Restoration and ordinary maintenance share the same native-work
@@ -330,9 +355,9 @@ fn restore_step(s:&Session<'_>,p:Option<Player>,now:Instant,paused:bool)->Option
         let mut restore=RESTORE.lock().unwrap_or_else(|e|e.into_inner());
         // A preference cleared after Apply was queued must not start a
         // new mode. Edits never add modes to an in-progress restore plan.
-        restore.suppress(config::get().assists.mask,!config::selected_assists());
+        restore.suppress(u16::from(config::get().assists.mask),!u16::from(config::selected_assists()));
         if let Some(at)=earliest{restore.defer_until(at);}
-        restore.plan(config::get().assists.mask,p,now,paused)
+        restore.plan(u16::from(config::get().assists.mask),p,now,paused)
     };
     let (p,mode)=job?;
     // Validate life/identity before each restoration, even if an earlier
@@ -372,27 +397,42 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
         return (false,Some("Automatic assists stopped: player changed or script updates paused.".into()));
     }
     if let Some(message)=restore_step(s,player,now,foreground_job){return (true,Some(message));}
-    let (p,work,vehicle,mut unlock_attempt)={
+    let (p,work,vehicle,mask,mut entry)={
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
         let Some(a)=state.as_mut()else{return (false,None);};
         a.last_tick=now;
         let Some(work)=a.schedule.plan(a.mask,now,foreground_job)else{return (false,None);};
-        (a.player,work,a.vehicle,a.unlock_attempt)
+        (a.player,work,a.vehicle,a.mask,a.entry)
     };
     if let Err(e)=alive(s,p){
         let _=stop_all();
         return (true,Some(format!("Automatic assists stopped: {e}")));
     }
     if crate::native::assist_stop_pending(){return (true,None);}
+    // When both entry options are enabled, give alarm suppression a
+    // chance before the unlock write. The ordinary alarm-only path remains
+    // independent. One combined bounded job, not a second polling loop.
+    let paired_alarm=work==Work::Maintain(Mode::VehicleUnlock)&&mask&Mode::VehicleAlarm.bit()!=0;
+    let alarm_error=if paired_alarm{
+        maintain(s,p,Mode::VehicleAlarm,vehicle,&mut entry).err()
+    }else{None};
     let result=match work{
-        Work::Maintain(mode)=>maintain(s,p,mode,vehicle,&mut unlock_attempt),
+        Work::Maintain(mode)=>maintain(s,p,mode,vehicle,&mut entry),
         Work::Watchdog=>Ok(()),
     };
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let mut message=None;
     if let Some(a)=state.as_mut(){
-        a.schedule.completed(work,Instant::now());
-        if work==Work::Maintain(Mode::VehicleUnlock){a.unlock_attempt=unlock_attempt;}
+        let completed=Instant::now();
+        a.schedule.completed(work,completed);
+        a.entry=entry;
+        if paired_alarm{
+            a.schedule.due[Mode::VehicleAlarm.index()]=completed+Mode::VehicleAlarm.interval();
+            if let Some(e)=alarm_error{
+                a.disable(Mode::VehicleAlarm);
+                message=Some(format!("{} stopped: {e}",Mode::VehicleAlarm.label()));
+            }
+        }
         if let (Work::Maintain(mode),Err(e))=(work,result){
             a.disable(mode);
             message=Some(format!("{} stopped: {e}",mode.label()));
@@ -408,24 +448,28 @@ mod tests{
     fn ms(n:u64)->Duration{Duration::from_millis(n)}
     #[test] fn persisted_mode_mapping_excludes_vehicle_repair(){
         for (i,mode) in [Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals].into_iter().enumerate(){
-            assert_eq!(mode.bit(),1u8<<i);
-            assert_ne!(mode.bit()&config::ASSIST_MASK,0);
+            assert_eq!(mode.bit(),1u16<<i);
+            assert_ne!(mode.bit()&PROFILE_MASK,0);
         }
-        assert_eq!(Mode::VehicleRepair.bit()&config::ASSIST_MASK,0);
-        assert_eq!(Mode::VehicleUnlock.bit()&config::ASSIST_MASK,0);
+        assert_eq!(Mode::VehicleRepair.bit()&PROFILE_MASK,0);
+        assert_eq!(Mode::VehicleUnlock.bit()&PROFILE_MASK,0);
+        assert_eq!(Mode::VehicleAlarm.bit()&PROFILE_MASK,0);
+        assert_eq!(Mode::VehicleStart.bit()&PROFILE_MASK,0);
+        assert_ne!(Mode::VehicleStart.bit(),0);
+        assert_eq!(profile_bits(Mode::VehicleAlarm.bit()|Mode::VehicleStart.bit()|Mode::Health.bit()),1);
         assert_eq!(Mode::VehicleUnlock.interval(),MIN_SPACING);
         assert_eq!(Mode::VehicleUnlock.required(),trainer::AUTO_UNLOCK_REQUIRED);
     }
     #[test] fn applying_profile_preserves_vehicle_and_skips_active_modes(){
-        let vehicle=Mode::VehicleRepair.bit();
-        for active in 0u8..=63{
-            for desired in 0u8..=config::ASSIST_MASK{
+        let vehicle=Mode::VehicleRepair.bit()|Mode::VehicleUnlock.bit()|Mode::VehicleAlarm.bit()|Mode::VehicleStart.bit();
+        for active in 0u16..=511{
+            for desired in 0u16..=PROFILE_MASK{
                 let (retained,missing)=reconcile_profile(active,desired);
                 assert_eq!(retained&vehicle,active&vehicle);
-                assert_eq!(retained&config::ASSIST_MASK,active&desired);
+                assert_eq!(retained&PROFILE_MASK,active&desired);
                 assert_eq!(missing,desired&!active);
                 assert_eq!(retained&missing,0);
-                assert_eq!((retained|missing)&config::ASSIST_MASK,desired);
+                assert_eq!((retained|missing)&PROFILE_MASK,desired);
             }
         }
         assert_eq!(reconcile_profile(0,vehicle),(0,0));
@@ -437,7 +481,7 @@ mod tests{
         let mask=Mode::Health.bit()|Mode::Ammo.bit();
         let mut restore=Restore::new();
         // Cancelled launch profile cannot silently rearm.
-        restore.suppress(mask,config::ASSIST_MASK);
+        restore.suppress(mask,PROFILE_MASK);
         assert_eq!(restore.plan(mask,Some(other),now,false),None);
         // An explicit apply is bound immediately, even before first work.
         restore.arm(p,mask,now);
@@ -495,7 +539,7 @@ mod tests{
         assert_eq!(restore.plan(mask,Some(other),now+ms(900),false),None);
         assert_eq!(restore.plan(mask,Some(p),now+ms(1800),false),None);
         let mut stopped=Restore::new();
-        stopped.suppress(mask,config::ASSIST_MASK);
+        stopped.suppress(mask,PROFILE_MASK);
         assert_eq!(stopped.plan(mask,Some(p),now,false),None);
         assert_eq!(stopped.plan(mask,Some(p),now+ms(900),false),None);
     }
@@ -560,13 +604,22 @@ mod tests{
         let p=Player{ped:Guid([1,2]),index:0,character:1};
         let mut active=Active::new(p,now);
         active.mask=Mode::VehicleUnlock.bit()|Mode::VehicleRepair.bit();
-        active.unlock_attempt=trainer::UnlockAttempt::Handled(Guid([3,4]));
+        active.entry.unlock=trainer::UnlockAttempt::Handled(Guid([3,4]));
+        active.entry.alarm=Some(Guid([7,8]));
+        active.entry.driver=Some(Guid([9,10]));
         active.vehicle=Some(Guid([5,6]));
         active.disable(Mode::VehicleUnlock);
-        assert_eq!(active.unlock_attempt,trainer::UnlockAttempt::Idle);
+        assert_eq!(active.entry.unlock,trainer::UnlockAttempt::Idle);
+        assert_eq!(active.entry.alarm,Some(Guid([7,8])));
+        assert_eq!(active.entry.driver,Some(Guid([9,10])));
         assert_eq!(active.mask,Mode::VehicleRepair.bit());
         assert_eq!(active.vehicle,Some(Guid([5,6])));
         assert_eq!(reconcile_profile(Mode::VehicleUnlock.bit(),0),(Mode::VehicleUnlock.bit(),0));
+        active.disable(Mode::VehicleAlarm);
+        assert_eq!(active.entry.alarm,None);
+        assert_eq!(active.entry.driver,Some(Guid([9,10])));
+        active.disable(Mode::VehicleStart);
+        assert_eq!(active.entry.driver,None);
     }
     #[test] fn active_state_is_player_bound_and_stops_after_script_stall(){
         let now=Instant::now();

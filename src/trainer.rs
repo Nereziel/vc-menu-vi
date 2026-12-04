@@ -85,6 +85,12 @@ const TYRES_BURST_SET:u64=0xCAEF901A142F5B16;
 const REPAIR_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_REPAIR,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,ENGINE_HEALTH_SET,BODY_HEALTH_SET,TANK_HEALTH_SET];
 const VEHICLE_DIRT:u64=0x116EA2F58A73CB9F;
 const VEHICLE_ENGINE:u64=0x3465D18749B305EB;
+const ENGINE_RUNNING:u64=0xD33613CFE552CF8A;
+const GETTING_INTO_VEHICLE:u64=0xA8DDB87144F9D4D4;
+pub(crate) const AUTO_ALARM_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,crate::native::EXISTS,
+    IS_ENTITY_VEHICLE,ENTITY_COORDS,TRY_LOCKED_VEHICLE,GETTING_INTO_VEHICLE,ENTERING_VEHICLE,ALARM_GET,ALARM_SET];
+pub(crate) const AUTO_START_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,crate::native::EXISTS,
+    IS_ENTITY_VEHICLE,SEAT_PED,ENGINE_RUNNING,VEHICLE_ENGINE];
 const VEHICLE_DOORS_SHUT:u64=0xA4EE0DA55B00329B;
 const VEHICLE_STOPPED:u64=0x8CECADBE873CCEE5;
 const VEHICLE_FUEL:u64=0x27AF2B2CB362AC7B;
@@ -671,6 +677,74 @@ pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)
     invalidate_protection();
     invalidate_vehicle_status();
     Ok(UnlockAttempt::Handled(v))
+}
+// Alarm suppression is independent of locking. Accept a real entry task
+// (including a normal unlocked entry), or the confirmed occupied vehicle.
+// Never substitute a nearest car for a missing task GUID.
+fn alarm_entry_target(s:&Session<'_>,p:Player)->Result<Option<Guid>,&'static str>{
+    if let Some(target)=occupied_target(s,p)?{
+        return Ok(s.flag(IS_ENTITY_VEHICLE,&target.vehicle.0)?.then_some(target.vehicle));
+    }
+    if !s.flag(TRY_LOCKED_VEHICLE,&p.ped.0)?&&!s.flag(GETTING_INTO_VEHICLE,&p.ped.0)?{return Ok(None);}
+    let Some(v)=vehicle_candidate(s,ENTERING_VEHICLE,&entry_vehicle_args(p))?else{return Ok(None);};
+    Ok(entry_vehicle_in_range(s,p,v,config::get().nearby_vehicle_radius_m)?.then_some(v))
+}
+pub(crate) fn auto_unalarm_attempt(s:&Session<'_>,p:Player,previous:Option<Guid>)->Result<Option<Guid>,&'static str>{
+    s.preflight(AUTO_ALARM_REQUIRED)?;
+    s.check_player(p)?;
+    let Some(v)=alarm_entry_target(s,p)?else{return Ok(None);};
+    if previous==Some(v){return Ok(previous);}
+    let before=s.flag(ALARM_GET,&v.0)?;
+    if alarm_entry_target(s,p)?!=Some(v){return Ok(previous);}
+    s.check_player(p)?;
+    if crate::native::assist_stop_pending(){return Ok(previous);}
+    // Disarm even when inactive: activation is not the armed flag.
+    s.call(ALARM_SET,&alarm_disarm_args(v),0)?;
+    s.check_player(p)?;
+    // The entry task can end between the request and its readback.
+    // Revalidate the actual GUID without substituting a new target.
+    if !s.flag(crate::native::EXISTS,&v.0)?||!s.flag(IS_ENTITY_VEHICLE,&v.0)?{
+        return Err("Auto unalarm issued; vehicle no longer confirmed.");
+    }
+    let after=s.flag(ALARM_GET,&v.0)?;
+    crate::experiments::note(format!("Auto unalarm: {} target {:?} active {before} -> {after}",p.name(),v));
+    if after{return Err("Automatic alarm disable not confirmed.");}
+    Ok(Some(v))
+}
+pub(crate) fn current_driver_vehicle(s:&Session<'_>,p:Player)->Result<Option<Guid>,&'static str>{
+    let Some(target)=occupied_target(s,p)?else{return Ok(None);};
+    let v=target.vehicle;
+    if !s.flag(IS_ENTITY_VEHICLE,&v.0)?{return Ok(None);}
+    let [a,b]=v.0;
+    if s.optional_guid(SEAT_PED,&[a,b,u64::MAX])?!=Some(p.ped){return Ok(None);}
+    s.check_player(p)?;
+    Ok(Some(v))
+}
+fn new_driver_vehicle(previous:Option<Guid>,current:Option<Guid>)->Option<Guid>{
+    current.filter(|v|previous!=Some(*v))
+}
+fn engine_start_args(v:Guid)->[u64;5]{
+    let [a,b]=v.0;
+    [a,b,1,1,0]
+}
+pub(crate) fn auto_start_attempt(s:&Session<'_>,p:Player,previous:Option<Guid>)->Result<Option<Guid>,&'static str>{
+    s.preflight(AUTO_START_REQUIRED)?;
+    let current=current_driver_vehicle(s,p)?;
+    let Some(v)=new_driver_vehicle(previous,current)else{return Ok(current);};
+    if s.flag(ENGINE_RUNNING,&v.0)?{return Ok(current);}
+    if current_driver_vehicle(s,p)?!=Some(v){return Ok(previous);}
+    s.check_player(p)?;
+    if crate::native::assist_stop_pending(){return Ok(previous);}
+    s.call(VEHICLE_ENGINE,&engine_start_args(v),0)?;
+    if current_driver_vehicle(s,p)?!=Some(v){
+        return Err("Engine start requested; driver vehicle changed.");
+    }
+    // A real engine start may settle later. Record the observed immediate
+    // state, but do not continuously force it on or retry a stalled engine.
+    let running=s.flag(ENGINE_RUNNING,&v.0)?;
+    crate::experiments::note(format!("Auto start engine: {} target {:?} running immediately={running}",p.name(),v));
+    invalidate_vehicle_status();
+    Ok(current)
 }
 fn alarm_disarm_args(v:Guid)->[u64;3]{
     let [a,b]=v.0;
@@ -1764,6 +1838,26 @@ mod tests{
         assert!(!AUTO_UNLOCK_REQUIRED.contains(&ALARM_SET));
         let cfg=config::Settings{nearby_vehicle_lock:false,..config::Settings::default()};
         assert!(!Action::ToggleAssist(assist::Mode::VehicleUnlock).allowed(cfg));
+    }
+    #[test] fn independent_entry_assists_use_confirmed_targets_and_driver_transitions(){
+        let a=Guid([1,2]);let b=Guid([3,4]);
+        assert_eq!(new_driver_vehicle(None,None),None);
+        assert_eq!(new_driver_vehicle(None,Some(a)),Some(a));
+        assert_eq!(new_driver_vehicle(Some(a),Some(a)),None);
+        assert_eq!(new_driver_vehicle(Some(a),None),None);
+        assert_eq!(new_driver_vehicle(Some(a),Some(b)),Some(b));
+        assert_eq!(engine_start_args(a),[1,2,1,1,0]);
+        for mode in [assist::Mode::VehicleAlarm,assist::Mode::VehicleStart]{
+            assert!(Action::ToggleAssist(mode).allowed(config::Settings::experiments_off()));
+            assert!(!mode.required().contains(&CLOSEST_VEHICLE));
+            assert!(!mode.required().contains(&VEHICLE_RAY_START));
+            assert!(!mode.required().contains(&LOCK_SET));
+        }
+        assert!(AUTO_ALARM_REQUIRED.contains(&ALARM_SET)&&AUTO_ALARM_REQUIRED.contains(&ALARM_GET));
+        assert!(AUTO_ALARM_REQUIRED.contains(&ENTERING_VEHICLE)&&AUTO_ALARM_REQUIRED.contains(&GETTING_INTO_VEHICLE));
+        assert!(AUTO_START_REQUIRED.contains(&ENGINE_RUNNING)&&AUTO_START_REQUIRED.contains(&VEHICLE_ENGINE));
+        assert!(AUTO_START_REQUIRED.contains(&SEAT_PED));
+        assert!(!AUTO_START_REQUIRED.contains(&ALARM_SET));
     }
     #[test] fn alarm_disarm_is_one_shot_with_pinned_guid_and_readback(){
         assert_eq!(alarm_disarm_args(Guid([12,34])),[12,34,0]);
