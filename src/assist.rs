@@ -444,6 +444,9 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
             paired_results[i]=Some((mode,maintain(s,p,mode,vehicle,&mut entry)));
         }
     }
+    // A Stop all request may have arrived while a paired native was
+    // running. Do not start the primary step after that request.
+    if crate::native::assist_stop_pending(){return (true,None);}
     let result=match work{
         Work::Maintain(mode)=>maintain(s,p,mode,vehicle,&mut entry),
         Work::Watchdog=>Ok(()),
@@ -465,9 +468,11 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
         }
         if let (Work::Maintain(mode),Err(e))=(work,result){
             a.disable(mode);
-            message=Some(format!("{} stopped: {e}",mode.label()));
-            if a.mask==0{*state=None;}
+            let error=format!("{} stopped: {e}",mode.label());
+            crate::experiments::note(error.clone());
+            message=Some(error);
         }
+        if a.mask==0{*state=None;}
     }
     (true,message)
 }

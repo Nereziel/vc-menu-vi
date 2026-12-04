@@ -654,7 +654,7 @@ pub(crate) enum UnlockAttempt{
 impl UnlockAttempt{
     fn unresolved(self,p:Player)->Self{
         if self==Self::Idle{
-            crate::experiments::note(format!("Auto unlock: {} tried a locked vehicle but no valid entry target was available.",p.name()));
+            crate::experiments::note(format!("Auto unlock: {} attempted vehicle entry but no valid entry target was available.",p.name()));
             Self::Unresolved
         }else{self}
     }
@@ -669,11 +669,28 @@ fn entry_vehicle_in_range(s:&Session<'_>,p:Player,v:Guid,radius:u8)->Result<bool
     Ok(nearby_position_ok(teleport::coords_with_alive(s,p.ped,false)?,
         teleport::coords_with_alive(s,v,false)?,radius))
 }
+// The ordinary entry flag is an optional additional signal: it must
+// never authorize unlocking an ambiguous lock state or a different car.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum UnlockSignal{LockedAttempt,Entering}
+impl UnlockSignal{
+    fn needs_unlock(self,state:u32)->bool{
+        state==2||(self==Self::LockedAttempt&&state!=1)
+    }
+}
+fn unlock_signal(s:&Session<'_>,p:Player)->Result<Option<UnlockSignal>,&'static str>{
+    if s.flag(TRY_LOCKED_VEHICLE,&p.ped.0)?{return Ok(Some(UnlockSignal::LockedAttempt));}
+    if s.preflight(&[GETTING_INTO_VEHICLE]).is_ok()
+        &&s.flag(GETTING_INTO_VEHICLE,&p.ped.0)?{
+        return Ok(Some(UnlockSignal::Entering));
+    }
+    Ok(None)
+}
 pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)->Result<UnlockAttempt,&'static str>{
     s.preflight(AUTO_UNLOCK_REQUIRED)?;
     s.check_player(p)?;
     if !config::get().nearby_vehicle_lock{return Err("Nearby vehicle locking disabled in INI.");}
-    if !s.flag(TRY_LOCKED_VEHICLE,&p.ped.0)?{return Ok(UnlockAttempt::Idle);}
+    let Some(signal)=unlock_signal(s,p)?else{return Ok(UnlockAttempt::Idle);};
     // Unlike the manual lock action, an actual entry transition is expected.
     // Still refuse an already occupied vehicle or a dead/changed protagonist.
     if occupied_target(s,p)?.is_some(){return Ok(UnlockAttempt::Idle);}
@@ -682,16 +699,19 @@ pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)
     if attempt.handled(v){return Ok(attempt);}
     let radius=config::get().nearby_vehicle_radius_m;
     if !entry_vehicle_in_range(s,p,v,radius)?{return Ok(attempt.unresolved(p));}
-    let before=s.scalar(LOCK_GET,&v.0)?;
-    if before==1{return Ok(UnlockAttempt::Handled(v));}
+    let observed=s.scalar(LOCK_GET,&v.0)?;
+    if !signal.needs_unlock(observed){return Ok(UnlockAttempt::Idle);}
     s.check_player(p)?;
-    if !s.flag(TRY_LOCKED_VEHICLE,&p.ped.0)?||occupied_target(s,p)?.is_some(){
-        return Ok(UnlockAttempt::Idle);
-    }
+    let Some(signal)=unlock_signal(s,p)?else{return Ok(UnlockAttempt::Idle);};
+    if occupied_target(s,p)?.is_some(){return Ok(UnlockAttempt::Idle);}
     if vehicle_candidate(s,ENTERING_VEHICLE,&entry_vehicle_args(p))?!=Some(v)
         ||!entry_vehicle_in_range(s,p,v,radius)?{
         return Ok(attempt.unresolved(p));
     }
+    // A previous paired alarm/key step or the game can change the lock
+    // state. Check it again with the fresh entry signal before any write.
+    let before=s.scalar(LOCK_GET,&v.0)?;
+    if !signal.needs_unlock(before){return Ok(UnlockAttempt::Idle);}
     s.check_player(p)?;
     if crate::native::assist_stop_pending(){return Ok(attempt);}
     let [a,b]=v.0;
@@ -703,7 +723,7 @@ pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)
         return Err("Auto unlock issued; entry vehicle no longer confirmed.");
     }
     let after=s.scalar(LOCK_GET,&v.0)?;
-    crate::experiments::note(format!("Auto unlock: {} entry target {:?} lock {before} -> {after}",p.name(),v));
+    crate::experiments::note(format!("Auto unlock: {} {signal:?} target {:?} lock {before} -> {after}",p.name(),v));
     if after!=1{return Err("Automatic door unlock readback differs.");}
     invalidate_protection();
     invalidate_vehicle_status();
@@ -1914,6 +1934,15 @@ mod tests{
         assert!(!nearby_position_ok(p,teleport::Vec3::new(f32::NAN,0.0,0.0),6));
         assert!(!Action::VehicleLock(false,None).required().contains(&CLOSEST_VEHICLE));
         assert!(NEARBY_VEHICLE_REQUIRED.contains(&CLOSEST_VEHICLE));
+    }
+    #[test] fn ordinary_entry_only_unlocks_explicit_state_two(){
+        for state in [0,1,2,3,4,7,10,u32::MAX]{
+            assert_eq!(UnlockSignal::Entering.needs_unlock(state),state==2);
+            assert_eq!(UnlockSignal::LockedAttempt.needs_unlock(state),state!=1);
+        }
+        // The extra entry signal is optional; the original locked-attempt
+        // path must remain available when this handler is missing.
+        assert!(!AUTO_UNLOCK_REQUIRED.contains(&GETTING_INTO_VEHICLE));
     }
     #[test] fn auto_unlock_is_bound_to_attempt_and_entry_guid(){
         let p=Player{ped:Guid([12,34]),index:0,character:0x2FE5AF54};
