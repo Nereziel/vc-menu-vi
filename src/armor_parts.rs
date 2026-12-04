@@ -15,6 +15,8 @@ const LIMIT:f32=100_000.0;
 const READ:&[u64]=&[HEALTH,GET,MAX];
 const WRITE:&[u64]=&[HEALTH,GET,MAX,SET];
 const SAMPLE_AGE:Duration=Duration::from_secs(10);
+const COMPARISON_AGE:Duration=Duration::from_secs(30*60);
+const CHANGE_TOLERANCE:f32=0.01;
 const BINDINGS:[(u64,u32);3]=[(GET,0x04BC_B960),(MAX,0x04BC_D1B0),(SET,0x04BD_79E0)];
 const EVIDENCE:[(u32,usize,&str);5]=[
     (0x0596_A020,77,"917ce3f977adf9414462590d76696b8a62bf2d68880c093613797f66b5dc29c3"),
@@ -124,7 +126,131 @@ pub(crate) fn inspect(s:&Session<'_>,p:Player)->Result<&'static str,&'static str
     Ok(if profile.is_ok(){"Armor part evidence matched; raw values sampled."}
         else{"Raw vital values sampled; armor mapping not verified for this image."})
 }
+// A separate explicit before/after workflow. Never infer a vest index from
+// the raw data or make a setter eligible on the basis of these observations.
+#[derive(Clone,Copy)]
+struct Comparison{before:Sample,after:Option<Sample>,invalid:Option<&'static str>}
+impl Comparison{
+    fn pending(self,p:Player,now:Instant)->Result<Sample,&'static str>{
+        if self.before.player!=p{return Err("Baseline belongs to a different player.");}
+        if self.after.is_some(){return Err("Comparison completed; capture a new baseline.");}
+        if let Some(reason)=self.invalid{return Err(reason);}
+        if now.saturating_duration_since(self.before.at)>=COMPARISON_AGE{
+            return Err("Armor baseline expired; capture again.");
+        }
+        Ok(self.before)
+    }
+    fn cancel(&mut self,reason:&'static str){
+        if self.after.is_none()&&self.invalid.is_none(){self.invalid=Some(reason);}
+    }
+}
+static COMPARISON:Mutex<Option<Comparison>>=Mutex::new(None);
+fn cancel_pending(reason:&'static str){
+    if let Some(c)=COMPARISON.lock().unwrap_or_else(|e|e.into_inner()).as_mut(){c.cancel(reason);}
+}
+// Reuse the dispatcher's existing player probe, without an additional native.
+pub(crate) fn observe_player(p:Option<Player>){
+    let mut state=COMPARISON.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(c)=state.as_mut().filter(|c|Some(c.before.player)!=p){
+        c.cancel("Player changed or unavailable; capture again.");
+    }
+}
+pub(crate) fn can_capture(p:Option<Player>)->bool{
+    p.is_some()&&!crate::assist::enabled(p,crate::assist::Mode::Vitals)
+}
+pub(crate) fn can_compare(p:Option<Player>)->bool{
+    if !can_capture(p){return false;}
+    let Some(p)=p else{return false;};
+    COMPARISON.lock().unwrap_or_else(|e|e.into_inner())
+        .is_some_and(|c|c.pending(p,Instant::now()).is_ok())
+}
+pub(crate) fn comparison_status(p:Option<Player>)->&'static str{
+    if p.is_none(){return "no player";}
+    if !can_capture(p){return "regen ON";}
+    let state=*COMPARISON.lock().unwrap_or_else(|e|e.into_inner());
+    match state.filter(|c|Some(c.before.player)==p){
+        Some(c) if c.after.is_some()=>"completed",
+        Some(c) if c.invalid.is_some()=>"recapture",
+        Some(c) if c.before.at.elapsed()>=COMPARISON_AGE=>"expired",
+        Some(_)=>"ready",
+        None=>"capture first",
+    }
+}
+pub(crate) fn capture_baseline(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    if !can_capture(Some(p)){return Err("Disable Auto refill armor / vitals before capturing.");}
+    // An explicit recapture replaces the old result even if the new read
+    // fails; it must not appear that a fresh baseline was obtained.
+    *COMPARISON.lock().unwrap_or_else(|e|e.into_inner())=None;
+    s.preflight(READ)?;
+    let parts=read_all(s,p)?;
+    let profile=PROFILE.get_or_init(||qualify(s));
+    s.check_player(p)?;
+    let before=Sample{player:p,parts,at:Instant::now()};
+    *COMPARISON.lock().unwrap_or_else(|e|e.into_inner())=Some(Comparison{before,after:None,invalid:None});
+    publish(p,parts);
+    crate::experiments::note(format!("{} armor baseline: profile={profile:?} parts={parts:?}",p.name()));
+    Ok("Armor baseline captured. Change vest normally, then compare.")
+}
+fn changed(before:Option<Part>,after:Option<Part>)->bool{
+    match (before,after){
+        (Some(a),Some(b))=>(b.current-a.current).abs()>CHANGE_TOLERANCE||(b.max-a.max).abs()>CHANGE_TOLERANCE,
+        (None,None)=>false,
+        _=>true,
+    }
+}
+pub(crate) fn compare_baseline(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    if !can_capture(Some(p)){return Err("Disable Auto refill armor / vitals before comparison.");}
+    let snapshot=(*COMPARISON.lock().unwrap_or_else(|e|e.into_inner())).ok_or("Capture an armor baseline first.")?;
+    let before=snapshot.pending(p,Instant::now())?;
+    let parts=match s.preflight(READ).and_then(|_|read_all(s,p)){
+        Ok(parts)=>parts,
+        Err(e)=>{cancel_pending("Comparison read failed; capture again.");return Err(e);},
+    };
+    let after=Sample{player:p,parts,at:Instant::now()};
+    // Dispatcher serializes baseline/compare/refill; recheck expiry after the
+    // final read before committing the one-shot comparison.
+    {
+        let mut state=COMPARISON.lock().unwrap_or_else(|e|e.into_inner());
+        let c=state.as_mut().ok_or("Armor baseline unavailable.")?;
+        c.pending(p,after.at)?;
+        c.after=Some(after);
+    }
+    publish(p,parts);
+    let indices:Vec<_>=(0..parts.len()).filter(|&i|changed(before.parts[i],parts[i])).collect();
+    crate::experiments::note(format!("{} armor comparison: elapsed_ms={} profile={} changed_indices={indices:?} before={:?} after={parts:?}",
+        p.name(),after.at.saturating_duration_since(before.at).as_millis(),profile_label(),before.parts));
+    Ok(if indices.is_empty(){"No armor/vital change observed above tolerance."}
+        else{"Armor/vital changes observed; inspect rows and export log. Not a confirmed vest mapping."})
+}
+fn comparison_part(view:Option<Comparison>,p:Option<Player>,index:usize,now:Instant)->String{
+    let Some(c)=view.filter(|c|Some(c.before.player)==p)else{return format!("Part {index}: capture first");};
+    let Some(&before)=c.before.parts.get(index)else{return "Invalid part index".into();};
+    if let Some(after)=c.after{
+        let after=after.parts[index];
+        return match (before,after){
+            (Some(a),Some(b)) if changed(before,after)=>format!("Part {index}: cur {:+.2} max {:+.2}",b.current-a.current,b.max-a.max),
+            (None,Some(b))=>format!("Part {index}: new {:.2}/{:.2}",b.current,b.max),
+            (Some(_),None)=>format!("Part {index}: removed"),
+            (Some(_),Some(_))=>format!("Part {index}: unchanged"),
+            (None,None)=>format!("Part {index}: absent both"),
+        };
+    }
+    if c.invalid.is_some()||now.saturating_duration_since(c.before.at)>=COMPARISON_AGE{
+        return format!("Part {index}: recapture");
+    }
+    match before{
+        Some(b)=>format!("Part {index}: base {:.2}/{:.2}",b.current,b.max),
+        None=>format!("Part {index}: base absent"),
+    }
+}
+pub(crate) fn comparison_part_label(p:Option<Player>,index:usize)->String{
+    comparison_part(*COMPARISON.lock().unwrap_or_else(|e|e.into_inner()),p,index,Instant::now())
+}
+
 pub(crate) fn refill(s:&Session<'_>,p:Player,automatic:bool)->Result<bool,&'static str>{
+    // Even an attempted refill with no effective write is a conservative
+    // contamination boundary for the pending comparison.
+    cancel_pending("Trainer refill attempted; capture again.");
     invalidate();
     s.preflight(WRITE)?;
     let mut parts=read_all(s,p)?;
@@ -156,6 +282,42 @@ pub(crate) fn refill(s:&Session<'_>,p:Player,automatic:bool)->Result<bool,&'stat
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn armor_comparison_is_one_shot_player_bound_and_expires(){
+        let now=Instant::now();
+        let p=Player{ped:native::Guid([1,2]),index:0,character:1};
+        let other=Player{character:2,..p};
+        let before=Sample{player:p,parts:[None;6],at:now};
+        let mut c=Comparison{before,after:None,invalid:None};
+        assert!(c.pending(p,now).is_ok());
+        assert!(c.pending(other,now).is_err());
+        assert!(c.pending(p,now+COMPARISON_AGE).is_err());
+        c.cancel("refill");
+        assert_eq!(c.pending(p,now).err(),Some("refill"));
+        assert_eq!(comparison_part(Some(c),Some(p),0,now),"Part 0: recapture");
+        c.invalid=None;
+        c.after=Some(before);
+        c.cancel("later refill");
+        assert!(c.invalid.is_none());
+        assert!(c.pending(p,now).is_err());
+        assert_eq!(comparison_part(Some(c),Some(p),0,now),"Part 0: absent both");
+        assert_eq!(comparison_part(Some(c),Some(other),0,now),"Part 0: capture first");
+    }
+    #[test] fn armor_comparison_distinguishes_capacity_appearance_and_changes(){
+        let now=Instant::now();
+        let p=Player{ped:native::Guid([1,2]),index:0,character:1};
+        let part=|current,max|Some(Part{current,max});
+        let before=Sample{player:p,parts:[part(5.,10.),None,part(1.,2.),part(5.,10.),None,part(1.,2.)],at:now};
+        let after=Sample{player:p,parts:[part(10.,20.),part(20.,20.),None,part(5.001,10.),None,part(1.,2.)],at:now};
+        let mut c=Comparison{before,after:None,invalid:None};
+        assert_eq!(comparison_part(Some(c),Some(p),0,now),"Part 0: base 5.00/10.00");
+        c.after=Some(after);
+        assert_eq!((0..6).filter(|&i|changed(before.parts[i],after.parts[i])).collect::<Vec<_>>(),vec![0,1,2]);
+        assert_eq!(comparison_part(Some(c),Some(p),0,now),"Part 0: cur +5.00 max +10.00");
+        assert_eq!(comparison_part(Some(c),Some(p),1,now),"Part 1: new 20.00/20.00");
+        assert_eq!(comparison_part(Some(c),Some(p),2,now),"Part 2: removed");
+        assert_eq!(comparison_part(Some(c),Some(p),3,now),"Part 3: unchanged");
+        assert_eq!(comparison_part(Some(c),Some(p),4,now),"Part 4: absent both");
+    }
     #[test] fn sha256_matches_known_vector(){
         let mut bytes=*b"abc";
         assert_eq!(sha256_hex(&mut bytes).as_deref(),Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));

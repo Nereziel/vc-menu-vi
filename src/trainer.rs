@@ -161,7 +161,7 @@ impl ExtraWeather{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
-    Health,Stamina,Vitals,InspectVitalParts,GrantBodyArmor,InspectBodyArmor,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
+    Health,Stamina,Vitals,InspectVitalParts,CaptureArmorBaseline,CompareArmorBaseline,GrantBodyArmor,InspectBodyArmor,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
@@ -205,6 +205,8 @@ impl Action {
             Self::Stamina=>"Refill stamina",
             Self::Vitals=>"Refill armor / vitals",
             Self::InspectVitalParts=>"Refresh armor / vital parts",
+            Self::CaptureArmorBaseline=>"Capture armor baseline",
+            Self::CompareArmorBaseline=>"Compare armor baseline",
             Self::RefillAllVitals=>"Refill health, stamina & vitals",
             Self::TestAllBuffs(true)=>"Apply all buffs (test)",
             Self::TestAllBuffs(false)=>"Remove all buffs (test)",
@@ -296,7 +298,7 @@ impl Action {
             Self::CloseVehicleDoors=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_DOORS_SHUT,VEHICLE_STOPPED,IN_AIR,SPEED],
             Self::Stamina=>&[HEALTH_GET,STAMINA_GET,STAMINA_MAX,STAMINA_SET],
             Self::Vitals=>&[HEALTH_GET,VITAL_GET,VITAL_MAX,VITAL_SET],
-            Self::InspectVitalParts=>&[HEALTH_GET,VITAL_GET,VITAL_MAX],
+            Self::InspectVitalParts|Self::CaptureArmorBaseline|Self::CompareArmorBaseline=>&[HEALTH_GET,VITAL_GET,VITAL_MAX],
             Self::TestAllBuffs(_)=>BUFF_REQUIRED,
             Self::InspectFocus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET],
             Self::InspectWeapons|Self::InspectAmmoPools=>equipment::INSPECT_REQUIRED,
@@ -1740,6 +1742,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             Ok("Stamina verified.")
         },
         Action::InspectVitalParts=>crate::armor_parts::inspect(s,p),
+        Action::CaptureArmorBaseline=>crate::armor_parts::capture_baseline(s,p),
+        Action::CompareArmorBaseline=>crate::armor_parts::compare_baseline(s,p),
         Action::Vitals=>{
             if refill_vitals(s,p)?{Ok("Defined armor/vital parts checked and refilled.")}
             else{Ok("No defined armor/vital capacity; no write issued.")}

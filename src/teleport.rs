@@ -673,7 +673,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path=dir.join("new.txt");
         let legacy=dir.join("legacy.txt");
-        let original=format!("{FILE_HEADER}\nlucia 1 1 2 3 90\n");
+        let original=format!("{FILE_HEADER}\nlucia 1 1 2 3 1.5\n");
         let empty=format!("{FILE_HEADER}\n");
         fs::write(&legacy,&original).unwrap();
         let source=load_source(&path,Some(&legacy)).unwrap();

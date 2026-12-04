@@ -499,6 +499,7 @@ extern "system" fn update_detour(collection:*mut c_void) {
         if last.is_none_or(|t|t.elapsed()>=Duration::from_millis(300)) {
             let current=session.player().ok().map(|p|(p,now));
             *PLAYER.lock().unwrap_or_else(|e|e.into_inner())=current;
+            crate::armor_parts::observe_player(current.map(|(p,_)|p));
             *last=Some(now);
         }
     }
