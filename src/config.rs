@@ -93,6 +93,7 @@ pub(crate) struct Settings {
     pub nearby_vehicle_entry:bool,
     pub nearby_vehicle_radius_m:u8,
     pub buffs:bool,
+    pub armor_items:bool,
     pub weather_extra:bool,
     pub diagnostics:bool,
 }
@@ -102,17 +103,17 @@ impl Default for Settings {
             capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
             repeat_interval_ms:75,double_confirm_weapon:true,double_confirm_spawn:true,confirmation_timeout_ms:5000,keys:DEFAULT_KEYS,fitness_saved:true,
             focus:false,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
-            vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,nearby_vehicle_radius_m:6,buffs:true,weather_extra:false,diagnostics:true}
+            vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,nearby_vehicle_radius_m:6,buffs:true,armor_items:false,weather_extra:false,diagnostics:true}
     }
 }
 impl Settings {
-    pub(crate) fn experiments_off()->Self{Self{fitness_saved:false,focus:false,infinite_clip:false,buffs:false,weather_extra:false,diagnostics:false,..Self::default()}}
+    pub(crate) fn experiments_off()->Self{Self{fitness_saved:false,focus:false,infinite_clip:false,buffs:false,armor_items:false,weather_extra:false,diagnostics:false,..Self::default()}}
     pub(crate) fn confirmation_timeout(self)->std::time::Duration{
         std::time::Duration::from_millis(u64::from(self.confirmation_timeout_ms))
     }
     pub(crate) fn any(self)->bool{
         self.focus||
-        self.infinite_clip||self.buffs||self.weather_extra||self.diagnostics
+        self.infinite_clip||self.buffs||self.armor_items||self.weather_extra||self.diagnostics
     }
 }
 struct Loaded {settings:Settings,warning:Option<String>}
@@ -157,6 +158,7 @@ fn parse(data:&str)->Result<Settings,String>{
             (2,"double_confirm_weapon")=>24,(2,"double_confirm_spawn")=>25,(2,"confirmation_timeout_ms")=>26,(1,"weather_extra")=>27,
             (2,"theme")=>28,(2,"scale_percent")=>29,(2,"anchor")=>30,
             (16,"auto_sync")=>31,
+            (1,"armor_items")=>51,
             (16,name)=>ASSIST_KEYS.iter().position(|&k|k==name).map(|i|32+i)
                 .or_else(||INTERVAL_KEYS.iter().position(|&k|k==name).map(|i|40+i))
                 .ok_or_else(||err("unknown saved assist or interval"))?,
@@ -207,6 +209,7 @@ fn parse(data:&str)->Result<Settings,String>{
             32..=39=>settings.assists.set(ASSIST_BITS[slot-32],boolean()?),
             40..=50=>settings.assists.intervals[slot-40]=value.parse::<u16>().ok().filter(|&v|valid_interval(v))
                 .ok_or_else(||err("assist interval must be 250..30000 ms"))?,
+            51=>settings.armor_items=boolean()?,
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -488,6 +491,13 @@ impl ProfileFile{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn armor_items_are_an_explicit_opt_in(){
+        assert!(!Settings::default().armor_items);
+        assert!(!Settings::experiments_off().armor_items);
+        assert!(parse("[experiments]\narmor_items=true").unwrap().armor_items);
+        assert!(parse("[experiments]\narmor_items=true\narmor_items=false").is_err());
+        assert!(!fail("bad").settings.armor_items);
+    }
     #[test] fn default_config_enables_all_experiments(){
         assert_eq!(parse(DEFAULT_FILE).unwrap(),Settings::default());
         assert_eq!(parse("").unwrap(),Settings::default());

@@ -161,7 +161,7 @@ impl ExtraWeather{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
-    Health,Stamina,Vitals,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
+    Health,Stamina,Vitals,GrantBodyArmor,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
@@ -179,6 +179,7 @@ impl Action {
             Self::SetFitness(..)|Self::MaxFitness(..)=>cfg.fitness_saved,
             Self::InspectFocus=>cfg.focus,
             Self::TestAllBuffs(_)=>cfg.buffs,
+            Self::GrantBodyArmor=>cfg.armor_items,
             Self::TestWeather(_)=>cfg.weather_extra,
             Self::Forward=>cfg.forward_teleport,
             Self::TestInfiniteClip(_)=>cfg.infinite_clip,
@@ -194,6 +195,7 @@ impl Action {
     pub(crate) fn label(self)->&'static str {
         match self {
             Self::Health=>"Refill health",
+            Self::GrantBodyArmor=>"Add 1 body armor (item test)",
             Self::InspectHealth=>"Refresh runtime health",
             Self::SetMaxHealth(..)=>"Apply maximum health and refill",
             Self::CleanPlayer=>"Clean and dry current player",
@@ -284,6 +286,7 @@ impl Action {
     pub(crate) fn required(self)->&'static [u64] {
         match self {
             Self::Health=>&[HEALTH_GET,ENTITY_HEALTH_MAX,HEALTH_SET],
+            Self::GrantBodyArmor=>&[HEALTH_GET],
             Self::InspectHealth=>&[HEALTH_GET,ENTITY_HEALTH_MAX],
             Self::SetMaxHealth(..)=>&[HEALTH_GET,ENTITY_HEALTH_MAX,PED_HEALTH_MAX_SET,HEALTH_SET],
             Self::CleanPlayer=>&[HEALTH_GET,PED_CLEAR_BLOOD,PED_CLEAR_DIRT,PED_CLEAR_WETNESS],
@@ -1819,6 +1822,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::InspectAmmoPools=>equipment::inspect(s,p),
         Action::RaiseAmmoPool(ammo,amount,max)=>equipment::raise_pool(s,p,ammo,amount,max),
         Action::AcquireWeapon(i)=>acquisition::acquire(s,p,i),
+        Action::GrantBodyArmor=>acquisition::armor::grant(s,p),
         Action::EquipWeapon(i)=>equipment::equip(s,p,i),
         Action::SpawnVehicle(i,distance)=>spawn::begin(s,p,i,distance),
         Action::CancelSpawn=>spawn::cancel(s),

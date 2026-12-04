@@ -5,6 +5,8 @@
 use crate::{equipment,experiments,native::{InternalCode,Player,Session,read}};
 use std::{sync::{Mutex,OnceLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 
+pub(crate) mod armor;
+
 const RESOLVE_PED:u32=0x0526_E340;
 const GET_INVENTORY:u32=0x004D_D470;
 const SUBMIT:u32=0x02EE_4C60;
@@ -165,6 +167,7 @@ static RECOVERY:Mutex<Recovery>=Mutex::new(Recovery::new());
 struct Job {player:Player,index:u8,weapon:u32,transaction:u32,submitted:Instant,last_poll:Instant}
 static JOB:Mutex<Option<Job>>=Mutex::new(None);
 pub(crate) fn prepare(s:&Session<'_>){
+    armor::prepare(s);
     let _=WORKERS.set((||{
         if !crate::config::get().weapon_acquisition{
             return Err("Weapon acquisition disabled in vc-menu-vi.ini.");
@@ -262,15 +265,20 @@ fn validate(s:&Session<'_>,w:&Workers)->Result<(),&'static str>{
 }
 fn owner(s:&Session<'_>,p:Player,w:&Workers)->Result<Owner,&'static str>{
     validate(s,w)?;
+    checked_owner(s,p,w.resolve,w.inventory)
+}
+// Reuse the same protagonist/owner resolution for the independently
+// gated nonweapon item transaction; do not share the firearm request ABI.
+fn checked_owner(s:&Session<'_>,p:Player,resolve_code:InternalCode,inventory_code:InternalCode)->Result<Owner,&'static str>{
     alive(s,p)?;
-    if p.ped.0[0]==0{return Err("Player GUID low cell unavailable.");}
+    if p.ped.0[0]==0||!s.internal_current(resolve_code){return Err("Player resolver or GUID unavailable.");}
     let arg=PedArg(p.ped.0);
-    let resolve:extern "system" fn(*const PedArg)->usize=unsafe{std::mem::transmute(w.resolve.address)};
+    let resolve:extern "system" fn(*const PedArg)->usize=unsafe{std::mem::transmute(resolve_code.address)};
     let entity=resolve(&arg);
     let id=entity.checked_add(ENTITY_ID).filter(|_|entity>=0x10000)
         .and_then(read::<u32>).filter(|v|*v!=u32::MAX).ok_or("Player entity ID unavailable.")?;
-    if !s.internal_current(w.inventory){return Err("Inventory getter changed.");}
-    let get:extern "system" fn(u32)->usize=unsafe{std::mem::transmute(w.inventory.address)};
+    if !s.internal_current(inventory_code){return Err("Inventory getter changed.");}
+    let get:extern "system" fn(u32)->usize=unsafe{std::mem::transmute(inventory_code.address)};
     let inventory=get(id);
     let request_owner=inventory.checked_add(INVENTORY_REQUEST_OWNER).filter(|_|inventory>=0x10000)
         .ok_or("Inventory owner unavailable.")?;
@@ -362,6 +370,7 @@ fn step(s:&Session<'_>,j:&mut Job)->Result<bool,&'static str>{
 }
 pub(crate) fn tick(s:&Session<'_>)->Option<String>{
     if !busy(){return None;}
+    if armor::pending(){return armor::tick(s);}
     let mut slot=JOB.lock().unwrap_or_else(|e|e.into_inner());
     let Some(j)=slot.as_mut() else{
         RECOVERY.lock().unwrap_or_else(|e|e.into_inner()).broken=true;

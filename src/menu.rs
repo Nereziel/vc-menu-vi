@@ -129,7 +129,7 @@ const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item:
 const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),
     Item::Action(Action::TestAllBuffs(true)),Item::Action(Action::TestAllBuffs(false)),
     Item::Action(Action::TogglePlayerDamageProtection),Item::Action(Action::ClearWanted),
-    Item::Page(Page::HealthEditor),Item::Page(Page::Assists),Item::Back];
+    Item::Action(Action::GrantBodyArmor),Item::Page(Page::HealthEditor),Item::Page(Page::Assists),Item::Back];
 const HEALTH_EDITOR:&[Item]=&[Item::Action(Action::Health),Item::Action(Action::Stamina),
     Item::Action(Action::InspectHealth),Item::HealthInfo,Item::HealthTarget,
     Item::ApplyHealth,Item::Action(Action::Vitals),Item::Action(Action::CleanPlayer),Item::Back];
@@ -476,6 +476,11 @@ impl Nav {
                 if p==Page::World {self.clock_draft=None;}
             },
             Item::Back=>self.back(),
+            Item::Action(Action::GrantBodyArmor)=>{
+                if self.row(Item::Action(Action::GrantBodyArmor)).1{
+                    if let Some(p)=self.player{native::submit_for_player(Action::GrantBodyArmor,p);}
+                }
+            },
             Item::Action(a @ (Action::SelectVehicleAhead|Action::ClearVehicleSelection))=>{
                 if self.row(Item::Action(a)).1{
                     if let Some(p)=self.player{self.lock_shown=None;self.seats=SeatSelection::new();native::submit_for_player(a,p);}
@@ -677,6 +682,7 @@ impl Nav {
                         && match a {Action::SelectVehicleAhead|Action::ClearVehicleSelection if self.page==Page::VehicleSeats=>config::get().nearby_vehicle_entry,
                             Action::InspectCash=>cash::available(),Action::GrantCash(amount)=>cash::valid_amount(amount)&&cash::can_grant(),
                             Action::AcquireWeapon(index)=>acquisition::can_acquire(self.player,index),
+                            Action::GrantBodyArmor=>acquisition::armor::available(),
                             Action::SpawnVehicle(..)=>spawn::available(),
                             Action::RecheckSpawn=>spawn::can_recheck(self.player),
                             Action::CompareFitnessProgress=>stats::progress_ready(self.player),
@@ -1671,12 +1677,19 @@ mod config_menu_tests{
             PLAYER.iter().filter(|&&i|visible(i,defaults)).count()+2);
         assert_eq!(PLAYER.iter().filter(|i|matches!(i,Item::Action(Action::TestAllBuffs(_)))).count(),2);
         assert!(!HEALTH_EDITOR.iter().any(|i|matches!(i,Item::Action(Action::TestAllBuffs(_)))));
-        assert_eq!(PLAYER.len(),MAX_ROWS-1);
+        assert_eq!(PLAYER.len(),MAX_ROWS);
         assert_eq!(HEALTH_EDITOR.len(),MAX_ROWS);
         for action in [Action::Health,Action::Stamina]{
             assert_eq!(HEALTH_EDITOR.iter().filter(|i|matches!(i,Item::Action(a) if *a==action)).count(),1);
             assert!(!PLAYER.iter().any(|i|matches!(i,Item::Action(a) if *a==action)));
         }
+    }
+    #[test] fn armor_item_is_only_visible_with_explicit_opt_in(){
+        let off=config::Settings::experiments_off();
+        let row=Item::Action(Action::GrantBodyArmor);
+        assert!(!visible(row,off));
+        assert!(visible(row,config::Settings{armor_items:true,..off}));
+        assert_eq!(PLAYER.iter().filter(|i|matches!(i,Item::Action(Action::GrantBodyArmor))).count(),1);
     }
     #[test] fn user_tested_features_are_normal_and_independently_configurable(){
         let defaults=config::Settings::experiments_off();
