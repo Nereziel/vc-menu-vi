@@ -13,19 +13,19 @@ const PROFILE_MASK:u16=config::ASSIST_MASK as u16;
 fn profile_bits(mask:u16)->u8{(mask&PROFILE_MASK) as u8}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Mode { Health,Stamina,Wanted,Ammo,Vitals,VehicleRepair,VehicleUnlock,VehicleAlarm,VehicleStart }
-const MODES:[Mode;9]=[Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals,Mode::VehicleRepair,Mode::VehicleUnlock,Mode::VehicleAlarm,Mode::VehicleStart];
+pub(crate) enum Mode { Health,Stamina,Wanted,Ammo,Vitals,VehicleRepair,VehicleUnlock,VehicleAlarm,VehicleStart,VehicleKeys,VehicleHotwire }
+const MODES:[Mode;11]=[Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals,Mode::VehicleRepair,Mode::VehicleUnlock,Mode::VehicleAlarm,Mode::VehicleStart,Mode::VehicleKeys,Mode::VehicleHotwire];
 impl Mode {
     fn index(self)->usize{self as usize}
     fn bit(self)->u16 {1u16<<self.index()}
-    fn entry_mode(self)->bool{matches!(self,Self::VehicleUnlock|Self::VehicleAlarm|Self::VehicleStart)}
+    fn entry_mode(self)->bool{matches!(self,Self::VehicleUnlock|Self::VehicleAlarm|Self::VehicleStart|Self::VehicleKeys|Self::VehicleHotwire)}
     fn interval(self)->Duration{
         Duration::from_millis(match self{
             Self::Health=>500,
             Self::Stamina|Self::Ammo=>750,
             Self::Wanted=>1500,
             Self::VehicleRepair=>2000,
-            Self::VehicleUnlock|Self::VehicleAlarm=>250,
+            Self::VehicleUnlock|Self::VehicleAlarm|Self::VehicleKeys|Self::VehicleHotwire=>250,
             Self::VehicleStart=>500,
             Self::Vitals=>4000,
         })
@@ -35,7 +35,8 @@ impl Mode {
             Self::Wanted=>"Auto clear wanted",Self::Ammo=>"Auto refill reserve ammo",
             Self::Vitals=>"Auto refill body vitals",Self::VehicleRepair=>"Auto repair current vehicle",
             Self::VehicleUnlock=>"Auto unlock on entry (test)",
-            Self::VehicleAlarm=>"Auto unalarm (test)",Self::VehicleStart=>"Auto start engine (test)"}
+            Self::VehicleAlarm=>"Auto unalarm (test)",Self::VehicleStart=>"Auto start engine (test)",
+            Self::VehicleKeys=>"Auto clone key (test)",Self::VehicleHotwire=>"Auto hotwire (test)"}
     }
     pub(crate) fn required(self)->&'static [u64] {
         match self {
@@ -48,12 +49,24 @@ impl Mode {
             Self::VehicleUnlock=>trainer::AUTO_UNLOCK_REQUIRED,
             Self::VehicleAlarm=>trainer::AUTO_ALARM_REQUIRED,
             Self::VehicleStart=>trainer::AUTO_START_REQUIRED,
+            Self::VehicleKeys=>trainer::AUTO_KEYS_REQUIRED,
+            Self::VehicleHotwire=>trainer::AUTO_HOTWIRE_REQUIRED,
         }
     }
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Work{Maintain(Mode),Watchdog}
+// Related enabled modes share a bounded work slot. Preserve independent
+// failures/toggles; no prerequisite is called unless its switch is on.
+fn entry_prerequisites(work:Work,mask:u16)->[Option<Mode>;2]{
+    let modes=match work{
+        Work::Maintain(Mode::VehicleUnlock)=>[Some(Mode::VehicleAlarm),Some(Mode::VehicleKeys)],
+        Work::Maintain(Mode::VehicleStart)=>[Some(Mode::VehicleKeys),Some(Mode::VehicleHotwire)],
+        _=>[None,None],
+    };
+    modes.map(|m|m.filter(|mode|mask&mode.bit()!=0))
+}
 // One bounded native-work slot, with independent per-mode deadlines. The
 // rotating cursor skips modes not due, and never catches up missed periods.
 #[derive(Clone,Copy)]
@@ -99,7 +112,7 @@ impl Schedule{
 }
 #[derive(Clone,Copy,Default)]
 struct EntryState{
-    unlock:trainer::UnlockAttempt,alarm:Option<Guid>,driver:Option<Guid>,
+    unlock:trainer::UnlockAttempt,alarm:Option<Guid>,driver:Option<Guid>,keys:Option<Guid>,hotwire:Option<Guid>,
 }
 #[derive(Clone,Copy)]
 struct Active {
@@ -116,6 +129,8 @@ impl Active{
         if mode==Mode::VehicleUnlock{self.entry.unlock=trainer::UnlockAttempt::Idle;}
         if mode==Mode::VehicleAlarm{self.entry.alarm=None;}
         if mode==Mode::VehicleStart{self.entry.driver=None;}
+        if mode==Mode::VehicleKeys{self.entry.keys=None;}
+        if mode==Mode::VehicleHotwire{self.entry.hotwire=None;}
     }
     fn stale(&self,now:Instant,p:Option<Player>)->bool{
         now.saturating_duration_since(self.last_tick)>STALL_LIMIT||p!=Some(self.player)
@@ -166,6 +181,14 @@ fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>,entry:&mut En
         },
         Mode::VehicleStart=>{
             entry.driver=trainer::auto_start_attempt(s,p,entry.driver)?;
+            Ok(())
+        },
+        Mode::VehicleKeys=>{
+            entry.keys=trainer::auto_keys_attempt(s,p,entry.keys)?;
+            Ok(())
+        },
+        Mode::VehicleHotwire=>{
+            entry.hotwire=trainer::auto_hotwire_attempt(s,p,entry.hotwire)?;
             Ok(())
         },
     }
@@ -253,6 +276,8 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     if mode==Mode::VehicleUnlock{a.entry.unlock=trainer::UnlockAttempt::Idle;}
     if mode==Mode::VehicleAlarm{a.entry.alarm=None;}
     if mode==Mode::VehicleStart{a.entry.driver=driver;}
+    if mode==Mode::VehicleKeys{a.entry.keys=None;}
+    if mode==Mode::VehicleHotwire{a.entry.hotwire=None;}
     a.last_tick=now;
     a.schedule.enabled(mode.bit(),now);
     Ok(())
@@ -409,13 +434,16 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
         return (true,Some(format!("Automatic assists stopped: {e}")));
     }
     if crate::native::assist_stop_pending(){return (true,None);}
-    // When both entry options are enabled, give alarm suppression a
-    // chance before the unlock write. The ordinary alarm-only path remains
-    // independent. One combined bounded job, not a second polling loop.
-    let paired_alarm=work==Work::Maintain(Mode::VehicleUnlock)&&mask&Mode::VehicleAlarm.bit()!=0;
-    let alarm_error=if paired_alarm{
-        maintain(s,p,Mode::VehicleAlarm,vehicle,&mut entry).err()
-    }else{None};
+    // Try enabled alarm/key steps before unlocking and key/hotwire steps
+    // before starting. The same validated entry/driver path is used by
+    // standalone steps, and one observed GUID is handled at most once.
+    let mut paired_results=[None;2];
+    for (i,mode) in entry_prerequisites(work,mask).into_iter().enumerate(){
+        if crate::native::assist_stop_pending(){break;}
+        if let Some(mode)=mode{
+            paired_results[i]=Some((mode,maintain(s,p,mode,vehicle,&mut entry)));
+        }
+    }
     let result=match work{
         Work::Maintain(mode)=>maintain(s,p,mode,vehicle,&mut entry),
         Work::Watchdog=>Ok(()),
@@ -426,11 +454,13 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
         let completed=Instant::now();
         a.schedule.completed(work,completed);
         a.entry=entry;
-        if paired_alarm{
-            a.schedule.due[Mode::VehicleAlarm.index()]=completed+Mode::VehicleAlarm.interval();
-            if let Some(e)=alarm_error{
-                a.disable(Mode::VehicleAlarm);
-                message=Some(format!("{} stopped: {e}",Mode::VehicleAlarm.label()));
+        for (mode,result) in paired_results.into_iter().flatten(){
+            a.schedule.due[mode.index()]=completed+mode.interval();
+            if let Err(e)=result{
+                a.disable(mode);
+                let error=format!("{} stopped: {e}",mode.label());
+                crate::experiments::note(error.clone());
+                message=Some(error);
             }
         }
         if let (Work::Maintain(mode),Err(e))=(work,result){
@@ -456,13 +486,19 @@ mod tests{
         assert_eq!(Mode::VehicleAlarm.bit()&PROFILE_MASK,0);
         assert_eq!(Mode::VehicleStart.bit()&PROFILE_MASK,0);
         assert_ne!(Mode::VehicleStart.bit(),0);
+        assert_eq!(Mode::VehicleKeys.bit()&PROFILE_MASK,0);
+        assert_eq!(Mode::VehicleHotwire.bit()&PROFILE_MASK,0);
+        assert_eq!(Mode::VehicleKeys.required(),trainer::AUTO_KEYS_REQUIRED);
+        assert_eq!(Mode::VehicleHotwire.required(),trainer::AUTO_HOTWIRE_REQUIRED);
+        let all=MODES.into_iter().fold(0,|mask,m|mask|m.bit());
+        assert_eq!(all.count_ones() as usize,MODES.len());
         assert_eq!(profile_bits(Mode::VehicleAlarm.bit()|Mode::VehicleStart.bit()|Mode::Health.bit()),1);
         assert_eq!(Mode::VehicleUnlock.interval(),MIN_SPACING);
         assert_eq!(Mode::VehicleUnlock.required(),trainer::AUTO_UNLOCK_REQUIRED);
     }
     #[test] fn applying_profile_preserves_vehicle_and_skips_active_modes(){
-        let vehicle=Mode::VehicleRepair.bit()|Mode::VehicleUnlock.bit()|Mode::VehicleAlarm.bit()|Mode::VehicleStart.bit();
-        for active in 0u16..=511{
+        let vehicle=MODES.into_iter().fold(0,|mask,m|mask|m.bit())&!PROFILE_MASK;
+        for active in 0u16..=2047{
             for desired in 0u16..=PROFILE_MASK{
                 let (retained,missing)=reconcile_profile(active,desired);
                 assert_eq!(retained&vehicle,active&vehicle);
@@ -620,6 +656,35 @@ mod tests{
         assert_eq!(active.entry.driver,Some(Guid([9,10])));
         active.disable(Mode::VehicleStart);
         assert_eq!(active.entry.driver,None);
+    }
+    #[test] fn access_assists_are_independent_and_ordered_before_unlock_or_start(){
+        let keys=Mode::VehicleKeys.bit();let hotwire=Mode::VehicleHotwire.bit();
+        let alarm=Mode::VehicleAlarm.bit();let start=Mode::VehicleStart.bit();
+        let unlock=Mode::VehicleUnlock.bit();
+        assert_eq!(entry_prerequisites(Work::Maintain(Mode::VehicleUnlock),unlock|alarm|keys),
+            [Some(Mode::VehicleAlarm),Some(Mode::VehicleKeys)]);
+        assert_eq!(entry_prerequisites(Work::Maintain(Mode::VehicleStart),start|keys|hotwire),
+            [Some(Mode::VehicleKeys),Some(Mode::VehicleHotwire)]);
+        assert_eq!(entry_prerequisites(Work::Maintain(Mode::VehicleStart),start|hotwire),
+            [None,Some(Mode::VehicleHotwire)]);
+        assert_eq!(entry_prerequisites(Work::Maintain(Mode::VehicleStart),start),[None,None]);
+        assert_eq!(entry_prerequisites(Work::Maintain(Mode::VehicleKeys),keys|hotwire),[None,None]);
+        assert_eq!(entry_prerequisites(Work::Watchdog,keys|hotwire),[None,None]);
+        assert_eq!(profile_bits(keys|hotwire|start),0);
+        let p=Player{ped:Guid([1,2]),index:0,character:1};
+        let mut active=Active::new(p,Instant::now());
+        active.mask=keys|hotwire|start;
+        active.entry.keys=Some(Guid([3,4]));
+        active.entry.hotwire=Some(Guid([3,4]));
+        active.entry.driver=Some(Guid([3,4]));
+        active.disable(Mode::VehicleKeys);
+        assert_eq!(active.mask,hotwire|start);
+        assert_eq!(active.entry.keys,None);
+        assert_eq!(active.entry.hotwire,Some(Guid([3,4])));
+        active.disable(Mode::VehicleHotwire);
+        assert_eq!(active.mask,start);
+        assert_eq!(active.entry.hotwire,None);
+        assert_eq!(active.entry.driver,Some(Guid([3,4])));
     }
     #[test] fn active_state_is_player_bound_and_stops_after_script_stall(){
         let now=Instant::now();

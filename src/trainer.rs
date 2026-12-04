@@ -91,6 +91,18 @@ pub(crate) const AUTO_ALARM_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,
     IS_ENTITY_VEHICLE,ENTITY_COORDS,TRY_LOCKED_VEHICLE,GETTING_INTO_VEHICLE,ENTERING_VEHICLE,ALARM_GET,ALARM_SET];
 pub(crate) const AUTO_START_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,crate::native::EXISTS,
     IS_ENTITY_VEHICLE,SEAT_PED,ENGINE_RUNNING,VEHICLE_ENGINE];
+// RAGE.Tools Scarlett research: needs-key setter (one access bit),
+// combined key-lock predicate, and inferred hotwire requirement setter.
+// PS5 native table corroborates the hashes, not the proposed semantics.
+const VEHICLE_NEEDS_KEYS:u64=0xE0EF4FFB6A7C23C7;
+const VEHICLE_KEY_LOCKED:u64=0x4ED3FB8C7EAA94AF;
+const VEHICLE_NEEDS_HOTWIRE:u64=0xE645C63385285F13;
+pub(crate) const AUTO_KEYS_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,crate::native::EXISTS,
+    IS_ENTITY_VEHICLE,ENTITY_COORDS,TRY_LOCKED_VEHICLE,GETTING_INTO_VEHICLE,ENTERING_VEHICLE,SEAT_PED,
+    VEHICLE_KEY_LOCKED,VEHICLE_NEEDS_KEYS];
+pub(crate) const AUTO_HOTWIRE_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,crate::native::EXISTS,
+    IS_ENTITY_VEHICLE,ENTITY_COORDS,TRY_LOCKED_VEHICLE,GETTING_INTO_VEHICLE,ENTERING_VEHICLE,SEAT_PED,
+    VEHICLE_NEEDS_HOTWIRE];
 const VEHICLE_DOORS_SHUT:u64=0xA4EE0DA55B00329B;
 const VEHICLE_STOPPED:u64=0x8CECADBE873CCEE5;
 const VEHICLE_FUEL:u64=0x27AF2B2CB362AC7B;
@@ -678,12 +690,16 @@ pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)
     invalidate_vehicle_status();
     Ok(UnlockAttempt::Handled(v))
 }
-// Alarm suppression is independent of locking. Accept a real entry task
-// (including a normal unlocked entry), or the confirmed occupied vehicle.
+// Entry assists accept a real entry task or a confirmed occupied vehicle.
+// Access-requirement edits only accept the driver when already seated.
 // Never substitute a nearest car for a missing task GUID.
-fn alarm_entry_target(s:&Session<'_>,p:Player)->Result<Option<Guid>,&'static str>{
+fn entry_assist_target(s:&Session<'_>,p:Player,driver_only:bool)->Result<Option<Guid>,&'static str>{
     if let Some(target)=occupied_target(s,p)?{
-        return Ok(s.flag(IS_ENTITY_VEHICLE,&target.vehicle.0)?.then_some(target.vehicle));
+        let v=target.vehicle;
+        if !s.flag(IS_ENTITY_VEHICLE,&v.0)?{return Ok(None);}
+        let [a,b]=v.0;
+        if driver_only&&s.optional_guid(SEAT_PED,&[a,b,u64::MAX])?!=Some(p.ped){return Ok(None);}
+        return Ok(Some(v));
     }
     if !s.flag(TRY_LOCKED_VEHICLE,&p.ped.0)?&&!s.flag(GETTING_INTO_VEHICLE,&p.ped.0)?{return Ok(None);}
     let Some(v)=vehicle_candidate(s,ENTERING_VEHICLE,&entry_vehicle_args(p))?else{return Ok(None);};
@@ -692,14 +708,14 @@ fn alarm_entry_target(s:&Session<'_>,p:Player)->Result<Option<Guid>,&'static str
 pub(crate) fn auto_unalarm_attempt(s:&Session<'_>,p:Player,previous:Option<Guid>)->Result<Option<Guid>,&'static str>{
     s.preflight(AUTO_ALARM_REQUIRED)?;
     s.check_player(p)?;
-    let Some(v)=alarm_entry_target(s,p)?else{return Ok(None);};
+    let Some(v)=entry_assist_target(s,p,false)?else{return Ok(None);};
     if previous==Some(v){return Ok(previous);}
     let before=s.flag(ALARM_GET,&v.0)?;
-    if alarm_entry_target(s,p)?!=Some(v){return Ok(previous);}
+    if entry_assist_target(s,p,false)?!=Some(v){return Ok(previous);}
     s.check_player(p)?;
     if crate::native::assist_stop_pending(){return Ok(previous);}
     // Disarm even when inactive: activation is not the armed flag.
-    s.call(ALARM_SET,&alarm_disarm_args(v),0)?;
+    s.call(ALARM_SET,&vehicle_false_args(v),0)?;
     s.check_player(p)?;
     // The entry task can end between the request and its readback.
     // Revalidate the actual GUID without substituting a new target.
@@ -709,6 +725,47 @@ pub(crate) fn auto_unalarm_attempt(s:&Session<'_>,p:Player,previous:Option<Guid>
     let after=s.flag(ALARM_GET,&v.0)?;
     crate::experiments::note(format!("Auto unalarm: {} target {:?} active {before} -> {after}",p.name(),v));
     if after{return Err("Automatic alarm disable not confirmed.");}
+    Ok(Some(v))
+}
+// The proposed key-lock getter tests two access bits, but this setter
+// changes only one. Report the observed predicate, not an actual key item
+// grant. Do not try another unverified setter if the predicate stays true.
+pub(crate) fn auto_keys_attempt(s:&Session<'_>,p:Player,previous:Option<Guid>)->Result<Option<Guid>,&'static str>{
+    s.preflight(AUTO_KEYS_REQUIRED)?;
+    s.check_player(p)?;
+    let Some(v)=entry_assist_target(s,p,true)?else{return Ok(None);};
+    if previous==Some(v){return Ok(previous);}
+    let before=s.flag(VEHICLE_KEY_LOCKED,&v.0)?;
+    if !before{return Ok(Some(v));}
+    if entry_assist_target(s,p,true)?!=Some(v){return Ok(previous);}
+    s.check_player(p)?;
+    if crate::native::assist_stop_pending(){return Ok(previous);}
+    s.call(VEHICLE_NEEDS_KEYS,&vehicle_false_args(v),0)?;
+    s.check_player(p)?;
+    if !s.flag(crate::native::EXISTS,&v.0)?||!s.flag(IS_ENTITY_VEHICLE,&v.0)?{
+        return Err("Key requirement clear issued; vehicle no longer confirmed.");
+    }
+    let after=s.flag(VEHICLE_KEY_LOCKED,&v.0)?;
+    crate::experiments::note(format!("Auto clone key (requirement test): {} target {:?} key-lock {before} -> {after}",p.name(),v));
+    if after{return Err("Key-lock predicate remains set; key bypass unconfirmed.");}
+    Ok(Some(v))
+}
+// No verified getter for the hotwire requirement. Send one false request
+// for the observed entry/driver vehicle, never maintain it continuously.
+pub(crate) fn auto_hotwire_attempt(s:&Session<'_>,p:Player,previous:Option<Guid>)->Result<Option<Guid>,&'static str>{
+    s.preflight(AUTO_HOTWIRE_REQUIRED)?;
+    s.check_player(p)?;
+    let Some(v)=entry_assist_target(s,p,true)?else{return Ok(None);};
+    if previous==Some(v){return Ok(previous);}
+    if entry_assist_target(s,p,true)?!=Some(v){return Ok(previous);}
+    s.check_player(p)?;
+    if crate::native::assist_stop_pending(){return Ok(previous);}
+    s.call(VEHICLE_NEEDS_HOTWIRE,&vehicle_false_args(v),0)?;
+    s.check_player(p)?;
+    if !s.flag(crate::native::EXISTS,&v.0)?||!s.flag(IS_ENTITY_VEHICLE,&v.0)?{
+        return Err("Hotwire clear issued; vehicle no longer confirmed.");
+    }
+    crate::experiments::note(format!("Auto hotwire: {} target {:?} requirement clear requested; effect unverified",p.name(),v));
     Ok(Some(v))
 }
 pub(crate) fn current_driver_vehicle(s:&Session<'_>,p:Player)->Result<Option<Guid>,&'static str>{
@@ -746,7 +803,7 @@ pub(crate) fn auto_start_attempt(s:&Session<'_>,p:Player,previous:Option<Guid>)-
     invalidate_vehicle_status();
     Ok(current)
 }
-fn alarm_disarm_args(v:Guid)->[u64;3]{
+fn vehicle_false_args(v:Guid)->[u64;3]{
     let [a,b]=v.0;
     [a,b,0]
 }
@@ -761,7 +818,7 @@ fn suppress_vehicle_alarm(s:&Session<'_>,p:Player,expected:Option<VehicleTarget>
     if lock_target(s,p,cfg)?!=target{return Err("Alarm target changed; select again.");}
     // Disarm even if the alarm is not currently sounding. The getter only
     // reports activation, not whether an inactive alarm is armed.
-    s.call(ALARM_SET,&alarm_disarm_args(v),0)?;
+    s.call(ALARM_SET,&vehicle_false_args(v),0)?;
     if target.nearby{
         check_nearby_target(s,p,v,cfg.nearby_vehicle_radius_m)
             .map_err(|_|"Alarm disable requested; nearby target no longer valid.")?;
@@ -1859,8 +1916,29 @@ mod tests{
         assert!(AUTO_START_REQUIRED.contains(&SEAT_PED));
         assert!(!AUTO_START_REQUIRED.contains(&ALARM_SET));
     }
+    #[test] fn access_requirement_assists_use_independent_natives(){
+        for mode in [assist::Mode::VehicleKeys,assist::Mode::VehicleHotwire]{
+            assert!(Action::ToggleAssist(mode).allowed(config::Settings::experiments_off()));
+            assert!(mode.required().contains(&SEAT_PED));
+            assert!(mode.required().contains(&ENTERING_VEHICLE));
+            assert!(!mode.required().contains(&CLOSEST_VEHICLE));
+            assert!(!mode.required().contains(&VEHICLE_RAY_START));
+            assert!(!mode.required().contains(&LOCK_SET));
+            assert!(!mode.required().contains(&ALARM_SET));
+            assert!(!mode.required().contains(&VEHICLE_ENGINE));
+        }
+        assert!(AUTO_KEYS_REQUIRED.contains(&VEHICLE_KEY_LOCKED));
+        assert!(AUTO_KEYS_REQUIRED.contains(&VEHICLE_NEEDS_KEYS));
+        assert!(!AUTO_KEYS_REQUIRED.contains(&VEHICLE_NEEDS_HOTWIRE));
+        assert!(AUTO_HOTWIRE_REQUIRED.contains(&VEHICLE_NEEDS_HOTWIRE));
+        assert!(!AUTO_HOTWIRE_REQUIRED.contains(&VEHICLE_NEEDS_KEYS));
+        assert!(!AUTO_HOTWIRE_REQUIRED.contains(&VEHICLE_KEY_LOCKED));
+        assert!(!AUTO_START_REQUIRED.contains(&VEHICLE_NEEDS_KEYS));
+        assert!(!AUTO_UNLOCK_REQUIRED.contains(&VEHICLE_NEEDS_HOTWIRE));
+        assert_eq!(vehicle_false_args(Guid([12,34])),[12,34,0]);
+    }
     #[test] fn alarm_disarm_is_one_shot_with_pinned_guid_and_readback(){
-        assert_eq!(alarm_disarm_args(Guid([12,34])),[12,34,0]);
+        assert_eq!(vehicle_false_args(Guid([12,34])),[12,34,0]);
         let action=Action::SuppressVehicleAlarm(None);
         assert!(action.allowed(config::Settings::experiments_off()));
         assert_eq!(action.required(),ALARM_REQUIRED);

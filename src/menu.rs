@@ -163,6 +163,8 @@ const VEHICLE_MAINTENANCE:&[Item]=&[Item::Action(Action::RepairVehicle),Item::Ac
 const VEHICLE_ASSISTS:&[Item]=&[
     Item::Action(Action::ToggleAssist(assist::Mode::VehicleUnlock)),
     Item::Action(Action::ToggleAssist(assist::Mode::VehicleAlarm)),
+    Item::Action(Action::ToggleAssist(assist::Mode::VehicleKeys)),
+    Item::Action(Action::ToggleAssist(assist::Mode::VehicleHotwire)),
     Item::Action(Action::ToggleAssist(assist::Mode::VehicleStart)),
     Item::Action(Action::ToggleAssist(assist::Mode::VehicleRepair)),Item::Back];
 const VEHICLE_PROTECTION:&[Item]=&[Item::Action(Action::ToggleVehicleDamageProtection),Item::Action(Action::ToggleTyreProtection),
@@ -1386,7 +1388,7 @@ mod config_menu_tests{
         assert!(matches!(VEHICLE_PROTECTION[6],Item::Action(Action::SuppressVehicleAlarm(None))));
         assert_eq!(VEHICLE.len(),MAX_ROWS);
         assert_eq!(return_selection(VEHICLE,Page::VehicleAssists),4);
-        for mode in [assist::Mode::VehicleUnlock,assist::Mode::VehicleAlarm,assist::Mode::VehicleStart,assist::Mode::VehicleRepair]{
+        for mode in [assist::Mode::VehicleUnlock,assist::Mode::VehicleAlarm,assist::Mode::VehicleKeys,assist::Mode::VehicleHotwire,assist::Mode::VehicleStart,assist::Mode::VehicleRepair]{
             assert_eq!(VEHICLE_ASSISTS.iter().filter(|i|matches!(i,Item::Action(Action::ToggleAssist(m)) if *m==mode)).count(),1);
             assert!(!VEHICLE.iter().chain(VEHICLE_MAINTENANCE).any(|i|matches!(i,Item::Action(Action::ToggleAssist(m)) if *m==mode)));
         }
