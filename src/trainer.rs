@@ -179,7 +179,7 @@ impl Action {
             Self::SetFitness(..)|Self::MaxFitness(..)=>cfg.fitness_saved,
             Self::InspectFocus=>cfg.focus,
             Self::TestAllBuffs(_)=>cfg.buffs,
-            Self::GrantBodyArmor=>cfg.armor_items,
+            Self::GrantBodyArmor|Self::ToggleAssist(assist::Mode::ArmorStock)=>cfg.armor_items,
             Self::TestWeather(_)=>cfg.weather_extra,
             Self::Forward=>cfg.forward_teleport,
             Self::TestInfiniteClip(_)=>cfg.infinite_clip,

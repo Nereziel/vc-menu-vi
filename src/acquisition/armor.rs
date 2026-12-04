@@ -7,6 +7,7 @@ use std::{sync::{Mutex,OnceLock,atomic::{AtomicBool,Ordering}},time::Instant};
 
 const BODY_ARMOR:u32=0xA4D3_299C;
 const MAX_STOCK:i32=5;
+const AUTO_STOCK_TARGET:i32=1;
 const MAX_READ_COUNT:i32=10_000;
 const QUERY_OFFSET:usize=0x190;
 const DEF_TYPE_OFFSET:usize=0x10;
@@ -25,8 +26,18 @@ struct Workers{resolve:InternalCode,inventory:InternalCode,find:InternalCode,cou
     add:InternalCode,registry:usize,sentinel:usize,registry_site:usize}
 static WORKERS:OnceLock<Result<Workers,&'static str>>=OnceLock::new();
 static UNCERTAIN:AtomicBool=AtomicBool::new(false);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Origin{Manual,Stock}
+impl Origin{
+    fn needs_item(self,count:i32)->bool{
+        count>=0&&count<match self{Self::Manual=>MAX_STOCK,Self::Stock=>AUTO_STOCK_TARGET}
+    }
+}
 #[derive(Clone,Copy)]
-struct Job{player:Player,owner:Owner,before:i32,transaction:u32,issued:Instant,last_poll:Instant}
+struct Job{player:Player,owner:Owner,before:i32,transaction:u32,issued:Instant,last_poll:Instant,origin:Origin}
+// Proof is local to the last manually confirmed player/inventory in this
+// process. A successful CI build is not permission to automate a new owner.
+static MANUAL_PROOF:Mutex<Option<(Player,Owner)>>=Mutex::new(None);
 static JOB:Mutex<Option<Job>>=Mutex::new(None);
 
 fn checked_entry(s:&Session<'_>,rva:u32,bytes:[u8;16],allow_leaf:bool)->Result<InternalCode,&'static str>{
@@ -104,15 +115,54 @@ impl Workers{
 pub(crate) fn available()->bool{
     config::get().armor_items&&workers().is_ok()&&!super::busy()&&!UNCERTAIN.load(Ordering::Acquire)
 }
-pub(crate) fn grant(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+pub(crate) fn stock_available(player:Option<Player>)->bool{
+    available()&&MANUAL_PROOF.lock().unwrap_or_else(|e|e.into_inner())
+        .is_some_and(|(p,_)|Some(p)==player)
+}
+pub(crate) fn stock_status(player:Option<Player>)->&'static str{
+    if UNCERTAIN.load(Ordering::Acquire){"Armor request uncertain; restart required"}
+    else if pending(){"Armor transaction pending"}
+    else if workers().is_err(){"Armor item workers unavailable"}
+    else if stock_available(player){"Manual grant verified; stock target: 1"}
+    else{"Confirm one manual armor grant first"}
+}
+fn check_ready()->Result<&'static Workers,&'static str>{
     if !config::get().armor_items{return Err("Armor item test disabled in INI.");}
     if super::busy(){return Err("Inventory request pending.");}
     if UNCERTAIN.load(Ordering::Acquire){return Err("Previous armor request unconfirmed; restart before another.");}
-    let w=workers()?;
+    workers()
+}
+fn require_manual_proof(p:Player,owner:Owner)->Result<(),&'static str>{
+    if *MANUAL_PROOF.lock().unwrap_or_else(|e|e.into_inner())!=Some((p,owner)){
+        return Err("Confirm a manual Body Armor grant for this inventory first.");
+    }
+    Ok(())
+}
+pub(crate) fn check_stock_ready(s:&Session<'_>,p:Player)->Result<(),&'static str>{
+    let w=check_ready()?;
     let owner=w.owner(s,p)?;
+    require_manual_proof(p,owner)?;
     w.check_definition(s)?;
+    w.count(s,owner)?;
+    s.check_player(p)?;
+    Ok(())
+}
+pub(crate) fn grant(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    request(s,p,Origin::Manual)
+}
+pub(crate) fn maintain_stock(s:&Session<'_>,p:Player)->Result<(),&'static str>{
+    request(s,p,Origin::Stock).map(|_|())
+}
+fn request(s:&Session<'_>,p:Player,origin:Origin)->Result<&'static str,&'static str>{
+    let w=check_ready()?;
+    let owner=w.owner(s,p)?;
+    if origin==Origin::Stock{require_manual_proof(p,owner)?;}
     let before=w.count(s,owner)?;
-    if before>=MAX_STOCK{return Ok("Already carrying at least five Body Armor items.");}
+    if !origin.needs_item(before){
+        return Ok(if origin==Origin::Stock{"Body Armor spare already available."}
+            else{"Already carrying at least five Body Armor items."});
+    }
+    w.check_definition(s)?;
     let (_,container)=w.query(owner)?;
     if w.owner(s,p)?!=owner||w.query(owner)?.1!=container||w.count(s,owner)?!=before{
         return Err("Armor inventory changed; confirm again.");
@@ -120,11 +170,14 @@ pub(crate) fn grant(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
     let invalid=read::<u32>(w.sentinel).ok_or("Armor transaction sentinel unreadable.")?;
     w.validate(s)?;
     s.check_player(p)?;
+    if origin==Origin::Stock&&crate::native::assist_stop_pending(){
+        return Err("Automatic armor stock cancelled.");
+    }
     let mut transaction=invalid;
     let flag=0u8;
     let add:extern "system" fn(usize,*mut u32,u32,i64,u32,*const u8)=unsafe{std::mem::transmute(w.add.address)};
     BUSY.store(true,Ordering::Release);
-    experiments::note(format!("Armor item test: {} count={before}; requesting one item",p.name()));
+    experiments::note(format!("Armor item {origin:?}: {} count={before}; requesting one item",p.name()));
     add(container,&mut transaction,BODY_ARMOR,1,ITEM_REASON,&flag);
     if transaction==invalid{
         BUSY.store(false,Ordering::Release);
@@ -132,7 +185,7 @@ pub(crate) fn grant(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
         return Err("Body Armor refused; consumable bag may be unavailable.");
     }
     let now=Instant::now();
-    *JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(Job{player:p,owner,before,transaction,issued:now,last_poll:now});
+    *JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(Job{player:p,owner,before,transaction,issued:now,last_poll:now,origin});
     Ok("Body Armor item request accepted; waiting for inventory count.")
 }
 pub(super) fn pending()->bool{JOB.lock().unwrap_or_else(|e|e.into_inner()).is_some()}
@@ -157,10 +210,17 @@ pub(super) fn tick(s:&Session<'_>)->Option<String>{
     })();
     let message=match result{
         Ok(None)=>return None,
-        Ok(Some(after))=>format!("Body Armor inventory count {} -> {after}; equip manually. Transaction {:08X}.",job.before,job.transaction),
+        Ok(Some(after))=>{
+            if job.origin==Origin::Manual{
+                *MANUAL_PROOF.lock().unwrap_or_else(|e|e.into_inner())=Some((job.player,job.owner));
+            }
+            format!("Body Armor {:?} count {} -> {after}; equip manually. Transaction {:08X}.",job.origin,job.before,job.transaction)
+        },
         Err(e)=>{
             UNCERTAIN.store(true,Ordering::Release);
-            format!("{e} Request may still settle; no retry this session.")
+            *MANUAL_PROOF.lock().unwrap_or_else(|e|e.into_inner())=None;
+            crate::assist::stop_armor_stock(job.player);
+            format!("{e} Armor stock stopped; request may still settle. No retry this session.")
         }
     };
     experiments::note(&message);
@@ -171,6 +231,13 @@ pub(super) fn tick(s:&Session<'_>)->Option<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn automatic_stock_only_fills_a_missing_spare(){
+        assert!(Origin::Stock.needs_item(0));
+        for count in [-1,1,2,5,10_000]{assert!(!Origin::Stock.needs_item(count));}
+        for count in 0..MAX_STOCK{assert!(Origin::Manual.needs_item(count));}
+        assert!(!Origin::Manual.needs_item(MAX_STOCK));
+        assert!(!Origin::Manual.needs_item(-1));
+    }
     #[test] fn inventory_count_confirmation_requires_an_increase(){
         assert!(!confirmed(0,0));
         assert!(confirmed(0,1));

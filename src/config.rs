@@ -47,10 +47,14 @@ pub(crate) const ASSIST_BITS:[u16;ASSIST_KEYS.len()]=[1,2,4,8,16,64,128,256];
 pub(crate) const ASSIST_MASK:u16=0x01DF;
 // Match assist::Mode discriminants, including session-only modes. Saving a
 // timing preference does not opt a session-only mode into startup restore.
-pub(crate) const INTERVAL_KEYS:[&str;11]=["health_interval_ms","stamina_interval_ms","wanted_interval_ms","ammo_interval_ms","vitals_interval_ms","vehicle_repair_interval_ms","vehicle_unlock_interval_ms","vehicle_alarm_interval_ms","vehicle_start_interval_ms","vehicle_keys_interval_ms","vehicle_hotwire_interval_ms"];
-pub(crate) const DEFAULT_INTERVALS:[u16;INTERVAL_KEYS.len()]=[500,750,1500,750,4000,2000,250,250,500,250,250];
+pub(crate) const INTERVAL_KEYS:[&str;12]=["health_interval_ms","stamina_interval_ms","wanted_interval_ms","ammo_interval_ms","vitals_interval_ms","vehicle_repair_interval_ms","vehicle_unlock_interval_ms","vehicle_alarm_interval_ms","vehicle_start_interval_ms","vehicle_keys_interval_ms","vehicle_hotwire_interval_ms","armor_stock_interval_ms"];
+pub(crate) const DEFAULT_INTERVALS:[u16;INTERVAL_KEYS.len()]=[500,750,1500,750,4000,2000,250,250,500,250,250,5000];
 const INTERVAL_PRESETS:[u16;13]=[250,500,750,1000,1500,2000,3000,4000,5000,7500,10000,15000,30000];
-fn valid_interval(ms:u16)->bool{(250..=30000).contains(&ms)}
+pub(crate) const ARMOR_INTERVAL_INDEX:usize=11;
+fn minimum_interval(index:usize)->u16{if index==ARMOR_INTERVAL_INDEX{2000}else{250}}
+fn valid_interval(index:usize,ms:u16)->bool{
+    index<INTERVAL_KEYS.len()&&(minimum_interval(index)..=30000).contains(&ms)
+}
 fn next_interval(ms:u16,direction:i32)->u16{
     if direction>0{INTERVAL_PRESETS.into_iter().find(|&v|v>ms).unwrap_or(30000)}
     else if direction<0{INTERVAL_PRESETS.into_iter().rev().find(|&v|v<ms).unwrap_or(250)}
@@ -158,7 +162,7 @@ fn parse(data:&str)->Result<Settings,String>{
             (2,"double_confirm_weapon")=>24,(2,"double_confirm_spawn")=>25,(2,"confirmation_timeout_ms")=>26,(1,"weather_extra")=>27,
             (2,"theme")=>28,(2,"scale_percent")=>29,(2,"anchor")=>30,
             (16,"auto_sync")=>31,
-            (1,"armor_items")=>51,
+            (1,"armor_items")=>52,
             (16,name)=>ASSIST_KEYS.iter().position(|&k|k==name).map(|i|32+i)
                 .or_else(||INTERVAL_KEYS.iter().position(|&k|k==name).map(|i|40+i))
                 .ok_or_else(||err("unknown saved assist or interval"))?,
@@ -207,9 +211,9 @@ fn parse(data:&str)->Result<Settings,String>{
             },
             31=>settings.assists.auto_sync=boolean()?,
             32..=39=>settings.assists.set(ASSIST_BITS[slot-32],boolean()?),
-            40..=50=>settings.assists.intervals[slot-40]=value.parse::<u16>().ok().filter(|&v|valid_interval(v))
-                .ok_or_else(||err("assist interval must be 250..30000 ms"))?,
-            51=>settings.armor_items=boolean()?,
+            40..=51=>settings.assists.intervals[slot-40]=value.parse::<u16>().ok().filter(|&v|valid_interval(slot-40,v))
+                .ok_or_else(||err("assist interval outside supported range (armor stock: 2000..30000 ms; others: 250..30000 ms)"))?,
+            52=>settings.armor_items=boolean()?,
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -287,7 +291,7 @@ impl ProfileState{
         if self.selected!=old&&self.selected.auto_sync{self.queue();}
     }
     fn interval(&mut self,index:usize,value:u16){
-        if !valid_interval(value){return;}
+        if !valid_interval(index,value){return;}
         let Some(current)=self.selected.intervals.get_mut(index)else{return;};
         if *current==value{return;}
         *current=value;
@@ -318,7 +322,7 @@ pub(crate) fn assist_intervals()->[u16;INTERVAL_KEYS.len()]{
 }
 pub(crate) fn adjust_assist_interval(index:usize,direction:i32){
     let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
-    if let Some(&value)=state.selected.intervals.get(index){state.interval(index,next_interval(value,direction));}
+    if let Some(&value)=state.selected.intervals.get(index){state.interval(index,next_interval(value,direction).max(minimum_interval(index)));}
 }
 pub(crate) fn reset_assist_interval(index:usize){
     let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
@@ -547,7 +551,7 @@ mod tests{
         let legacy="[assists]\nhealth=true\n";
         assert_eq!(parse(legacy).unwrap().assists.intervals,DEFAULT_INTERVALS);
         let mut profile=parse(legacy).unwrap().assists;
-        for (i,value) in profile.intervals.iter_mut().enumerate(){*value=250+(i as u16)*125;}
+        for (i,value) in profile.intervals.iter_mut().enumerate(){*value=(250+(i as u16)*125).max(minimum_interval(i));}
         let data=rewrite_profile(legacy,profile).unwrap();
         assert_eq!(parse(&data).unwrap().assists,profile);
         assert_eq!(rewrite_profile(&data,profile).unwrap(),data);
@@ -571,6 +575,18 @@ mod tests{
         state.interval(0,100);
         assert_eq!(state.selected.intervals[0],1500);
         assert_eq!(state.selected.mask,1);
+    }
+    #[test] fn armor_stock_has_a_slower_persisted_interval_but_no_launch_toggle(){
+        assert_eq!(parse("").unwrap().assists.intervals[ARMOR_INTERVAL_INDEX],5000);
+        let s=parse("[experiments]\narmor_items=true\n[assists]\narmor_stock_interval_ms=2000").unwrap();
+        assert!(s.armor_items);
+        assert_eq!(s.assists.intervals[ARMOR_INTERVAL_INDEX],2000);
+        assert_eq!(s.assists.mask,0);
+        assert!(parse("[assists]\narmor_stock_interval_ms=1999").is_err());
+        assert!(parse("[assists]\narmor_stock=true").is_err());
+        let mut state=ProfileState::new(s.assists);
+        state.interval(ARMOR_INTERVAL_INDEX,250);
+        assert_eq!(state.selected.intervals[ARMOR_INTERVAL_INDEX],2000);
     }
     #[test] fn profile_sync_tracks_explicit_choices_only(){
         let mut state=ProfileState::new(AssistProfile::default());

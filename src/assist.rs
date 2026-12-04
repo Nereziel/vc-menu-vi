@@ -13,8 +13,8 @@ const PROFILE_MASK:u16=config::ASSIST_MASK;
 fn profile_bits(mask:u16)->u16{mask&PROFILE_MASK}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Mode { Health,Stamina,Wanted,Ammo,Vitals,VehicleRepair,VehicleUnlock,VehicleAlarm,VehicleStart,VehicleKeys,VehicleHotwire }
-const MODES:[Mode;11]=[Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals,Mode::VehicleRepair,Mode::VehicleUnlock,Mode::VehicleAlarm,Mode::VehicleStart,Mode::VehicleKeys,Mode::VehicleHotwire];
+pub(crate) enum Mode { Health,Stamina,Wanted,Ammo,Vitals,VehicleRepair,VehicleUnlock,VehicleAlarm,VehicleStart,VehicleKeys,VehicleHotwire,ArmorStock }
+const MODES:[Mode;12]=[Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals,Mode::VehicleRepair,Mode::VehicleUnlock,Mode::VehicleAlarm,Mode::VehicleStart,Mode::VehicleKeys,Mode::VehicleHotwire,Mode::ArmorStock];
 impl Mode {
     pub(crate) fn index(self)->usize{self as usize}
     fn bit(self)->u16 {1u16<<self.index()}
@@ -25,7 +25,7 @@ impl Mode {
             Self::Ammo=>"Reserve ammo",Self::Vitals=>"Body vitals",Self::VehicleRepair=>"Auto repair",
             Self::VehicleUnlock=>"Auto unlock",Self::VehicleAlarm=>"Auto unalarm",
             Self::VehicleStart=>"Auto start engine",Self::VehicleKeys=>"Auto clone key",
-            Self::VehicleHotwire=>"Auto hotwire",
+            Self::VehicleHotwire=>"Auto hotwire",Self::ArmorStock=>"Body armor stock",
         }
     }
     pub(crate) fn label(self)->&'static str {
@@ -34,7 +34,7 @@ impl Mode {
             Self::Vitals=>"Auto refill body vitals",Self::VehicleRepair=>"Auto repair current vehicle",
             Self::VehicleUnlock=>"Auto unlock on entry (test)",
             Self::VehicleAlarm=>"Auto unalarm (test)",Self::VehicleStart=>"Auto start engine (test)",
-            Self::VehicleKeys=>"Auto clone key (test)",Self::VehicleHotwire=>"Auto hotwire (test)"}
+            Self::VehicleKeys=>"Auto clone key (test)",Self::VehicleHotwire=>"Auto hotwire (test)",Self::ArmorStock=>"Auto armor stock (test)"}
     }
     pub(crate) fn required(self)->&'static [u64] {
         match self {
@@ -49,6 +49,7 @@ impl Mode {
             Self::VehicleStart=>trainer::AUTO_START_REQUIRED,
             Self::VehicleKeys=>trainer::AUTO_KEYS_REQUIRED,
             Self::VehicleHotwire=>trainer::AUTO_HOTWIRE_REQUIRED,
+            Self::ArmorStock=>Action::GrantBodyArmor.required(),
         }
     }
 }
@@ -171,6 +172,15 @@ static STATE:Mutex<Option<Active>>=Mutex::new(None);
 pub(crate) fn enabled(p:Option<Player>,mode:Mode)->bool{
     STATE.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|a|Some(a.player)==p && a.mask&mode.bit()!=0)
 }
+// The serialized acquisition poll can disable just this mode on an
+// uncertain receipt without touching resource/vehicle modes or preferences.
+pub(crate) fn stop_armor_stock(player:Player){
+    let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(active)=state.as_mut().filter(|a|a.player==player){
+        active.disable(Mode::ArmorStock);
+        if active.mask==0{*state=None;}
+    }
+}
 pub(crate) fn any()->bool{
     STATE.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|a|a.mask!=0)
 }
@@ -201,6 +211,7 @@ fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>,entry:&mut En
         Mode::Wanted=>trainer::execute(s,p,Action::ClearWanted).map(|_|()),
         Mode::Ammo=>equipment::refill_current(s,p).map(|_|()),
         Mode::Vitals=>trainer::execute(s,p,Action::Vitals).map(|_|()),
+        Mode::ArmorStock=>crate::acquisition::armor::maintain_stock(s,p),
         Mode::VehicleRepair=>trainer::repair_vehicle(s,p,vehicle.ok_or("No pinned vehicle.")?,false),
         Mode::VehicleUnlock=>{
             entry.unlock=trainer::auto_unlock_attempt(s,p,entry.unlock)?;
@@ -251,7 +262,7 @@ pub(crate) fn apply_profile(s:&Session<'_>,p:Player,expected:u16)->Result<&'stat
     check_stop()?;
     let now=Instant::now();
     clear_stale(now,Some(p));
-    // Keep active matching preferences and all session-only vehicle assists.
+    // Keep active matching preferences and all session-only assists.
     // Turning off deselected modes changes local state only. Starting missing
     // modes is staged through the existing checked restore scheduler.
     let missing={
@@ -300,7 +311,11 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     // Entry modes never write on enable. Seed the current driver seat so
     // enabling Auto start does not restart an engine deliberately stopped.
     let driver=if mode==Mode::VehicleStart{trainer::current_driver_vehicle(s,p)?}else{None};
-    if !mode.entry_mode(){
+    if mode==Mode::ArmorStock{
+        // A manually confirmed grant must precede automatic stock requests.
+        // Enabling the loop is read-only; the first check is scheduled later.
+        crate::acquisition::armor::check_stock_ready(s,p)?;
+    }else if !mode.entry_mode(){
         maintain(s,p,mode,vehicle,&mut EntryState::default())?;
     }
     s.check_player(p)?;
@@ -535,6 +550,10 @@ mod tests{
         assert_ne!(Mode::VehicleStart.bit(),0);
         assert_eq!(Mode::VehicleKeys.bit()&PROFILE_MASK,0);
         assert_eq!(Mode::VehicleHotwire.bit()&PROFILE_MASK,0);
+        assert_eq!(Mode::ArmorStock.bit()&PROFILE_MASK,0);
+        assert_eq!(Mode::ArmorStock.index(),config::ARMOR_INTERVAL_INDEX);
+        assert!(!Action::ToggleAssist(Mode::ArmorStock).allowed(config::Settings::experiments_off()));
+        assert!(Action::ToggleAssist(Mode::ArmorStock).allowed(config::Settings{armor_items:true,..config::Settings::default()}));
         assert_eq!(Mode::VehicleKeys.required(),trainer::AUTO_KEYS_REQUIRED);
         assert_eq!(Mode::VehicleHotwire.required(),trainer::AUTO_HOTWIRE_REQUIRED);
         let all=MODES.into_iter().fold(0,|mask,m|mask|m.bit());
@@ -548,7 +567,7 @@ mod tests{
     }
     #[test] fn applying_profile_preserves_session_modes_and_skips_active_modes(){
         let vehicle=MODES.into_iter().fold(0,|mask,m|mask|m.bit())&!PROFILE_MASK;
-        for active in 0u16..=2047{
+        for active in 0u16..=(1u16<<MODES.len())-1{
             for raw in 0u16..=PROFILE_MASK{
                 let desired=raw&PROFILE_MASK;
                 let (retained,missing)=reconcile_profile(active,raw);
@@ -755,7 +774,8 @@ mod tests{
         let mut s=Schedule::new(now);
         let all=MODES.into_iter().fold(0,|mask,m|mask|m.bit());
         let mut seen=0;
-        for i in 0..(MODES.len() as u64+1){
+        let resource_slots=MODES.into_iter().filter(|m|!m.entry_mode()).count() as u64;
+        for i in 0..(resource_slots*2){
             let at=now+ms(i*250);
             let work=s.plan(all,at,false).unwrap();
             let Work::Maintain(mode)=work else{panic!("Expected due mode");};
@@ -765,6 +785,17 @@ mod tests{
             assert_eq!(s.plan(all,at+ms(249),false),None);
         }
         assert_eq!(seen,all);
+    }
+    #[test] fn armor_stock_is_ordinary_session_only_work(){
+        let now=Instant::now();
+        let mode=Mode::ArmorStock;
+        let mut s=Schedule::new(now);
+        s.enabled(mode.bit(),now);
+        assert_eq!(s.due[mode.index()],now+ms(5000));
+        assert_eq!(s.plan(mode.bit(),now+ms(1000),false),Some(Work::Watchdog));
+        assert!(!mode.entry_mode());
+        assert_eq!(entry_prerequisites(Work::Maintain(mode),u16::MAX),[None,None]);
+        assert_eq!(reconcile_profile(mode.bit(),0),(mode.bit(),0));
     }
     #[test] fn disabling_auto_unlock_clears_attempt_without_touching_other_modes(){
         let now=Instant::now();
