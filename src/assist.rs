@@ -286,6 +286,10 @@ fn paired_budget_exhausted(started:Instant,now:Instant,completed_pairs:usize)->b
 pub(crate) fn enabled(p:Option<Player>,mode:Mode)->bool{
     STATE.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|a|Some(a.player)==p && a.mask&mode.bit()!=0)
 }
+pub(crate) fn unlock_pending(p:Option<Player>)->bool{
+    STATE.lock().unwrap_or_else(|e|e.into_inner()).is_some_and(|a|
+        Some(a.player)==p&&a.mask&Mode::VehicleUnlock.bit()!=0&&a.entry.unlock.verification_pending())
+}
 // The serialized acquisition poll can disable just this mode on an
 // uncertain receipt without touching resource/vehicle modes or preferences.
 pub(crate) fn stop_armor_stock(player:Player){

@@ -782,6 +782,7 @@ fn set_vehicle_lock(s:&Session<'_>,p:Player,lock:bool,expected:Option<VehicleTar
 // forgetting an attempt. A single missing signal or delayed scheduler
 // turn is not proof of a new entry. Cached targets NEVER authorize writes.
 const ENTRY_QUIET:Duration=Duration::from_secs(1);
+const UNLOCK_VERIFY_WINDOW:Duration=Duration::from_secs(3);
 fn quiet_expired(since:&mut Option<Instant>,now:Instant)->bool{
     let first=*since.get_or_insert(now);
     now.saturating_duration_since(first)>=ENTRY_QUIET
@@ -800,9 +801,24 @@ impl UnlockIssue{
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub(crate) struct UnlockAttempt{
     handled:Option<Guid>,issue:Option<UnlockIssue>,quiet_since:Option<Instant>,
+    verify_until:Option<Instant>,
 }
 impl UnlockAttempt{
     pub(crate) fn confirmed(v:Guid)->Self{Self{handled:Some(v),..Self::default()}}
+    fn pending(v:Guid,issued:Instant)->Self{
+        Self{verify_until:Some(issued+UNLOCK_VERIFY_WINDOW),..Self::confirmed(v)}
+    }
+    pub(crate) fn verification_pending(self)->bool{self.verify_until.is_some()}
+    fn verify(self,observed:Option<u32>,now:Instant)->Result<Self,&'static str>{
+        let deadline=self.verify_until.ok_or("No pending unlock verification.")?;
+        let v=self.handled.ok_or("Missing unlock verification target.")?;
+        if observed==Some(1){return Ok(Self::confirmed(v));}
+        if now>=deadline{
+            return Err(if observed.is_some(){"Automatic door unlock not confirmed within verification window."}
+                else{"Automatic door unlock unconfirmed: target unavailable or out of range."});
+        }
+        Ok(self)
+    }
     fn unresolved(mut self,p:Player,issue:UnlockIssue,signal:UnlockSignal)->Self{
         if self.issue!=Some(issue){
             crate::experiments::note(format!("Auto unlock: {} {signal:?}: {}.",p.name(),issue.label()));
@@ -820,6 +836,9 @@ impl UnlockAttempt{
         self.signal_seen()
     }
     fn quiet(mut self,now:Instant)->Self{
+        // A pending write must never become eligible again merely because
+        // the entry task disappeared while the game applied the request.
+        if self.verification_pending(){return self;}
         if self.handled.is_none()&&self.issue.is_none(){return Self::default();}
         if quiet_expired(&mut self.quiet_since,now){Self::default()}else{self}
     }
@@ -851,10 +870,37 @@ fn unlock_signal(s:&Session<'_>,p:Player)->Result<Option<UnlockSignal>,&'static 
     }
     Ok(None)
 }
+// A pending receipt is checked on the existing scheduler, never via
+// a new thread, task search or another setter. No read of an unvalidated
+// entity; no substitute car. The original task need not still exist.
+fn verify_unlock(s:&Session<'_>,p:Player,attempt:UnlockAttempt,radius:u8)->Result<UnlockAttempt,&'static str>{
+    let v=attempt.handled.ok_or("Missing unlock verification target.")?;
+    s.check_player(p)?;
+    let observed=if entry_vehicle_in_range(s,p,v,radius)?{
+        Some(s.scalar(LOCK_GET,&v.0)?)
+    }else{None};
+    s.check_player(p)?;
+    let result=attempt.verify(observed,Instant::now());
+    match result{
+        Ok(next) if !next.verification_pending()=>{
+            experiments::note(format!("Auto unlock: {} target {:?} lock confirmed (1)",p.name(),v));
+            invalidate_protection();
+            invalidate_vehicle_status();
+        },
+        Err(e)=>experiments::note(format!("Auto unlock: {} target {:?} final lock={observed:?}; {e}",p.name(),v)),
+        _=>{},
+    }
+    result
+}
 pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)->Result<UnlockAttempt,&'static str>{
     s.preflight(AUTO_UNLOCK_REQUIRED)?;
     s.check_player(p)?;
-    if !config::get().nearby_vehicle_lock{return Err("Nearby vehicle locking disabled in INI.");}
+    let cfg=config::get();
+    if !cfg.nearby_vehicle_lock{return Err("Nearby vehicle locking disabled in INI.");}
+    let radius=cfg.nearby_vehicle_radius_m;
+    // Exclusively verify this single outstanding request. A newly
+    // observed target cannot bypass the pending-write boundary.
+    if attempt.verification_pending(){return verify_unlock(s,p,attempt,radius);}
     let Some(signal)=unlock_signal(s,p)?else{return Ok(attempt.quiet(Instant::now()));};
     // Unlike the manual lock action, an actual entry transition is expected.
     // Still refuse an already occupied vehicle or a dead/changed protagonist.
@@ -865,7 +911,6 @@ pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)
     let Some(v)=vehicle_candidate(s,ENTERING_VEHICLE,&entry_vehicle_args(p))?
         else{return Ok(attempt.unresolved(p,UnlockIssue::MissingTarget,signal));};
     if attempt.handled(v){return Ok(attempt.observed());}
-    let radius=config::get().nearby_vehicle_radius_m;
     if !entry_vehicle_in_range(s,p,v,radius)?{
         return Ok(attempt.unresolved(p,UnlockIssue::InvalidOrDistantTarget,signal));
     }
@@ -888,18 +933,13 @@ pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)
     if crate::native::assist_stop_pending(){return Ok(attempt);}
     let [a,b]=v.0;
     s.call(LOCK_SET,&[a,b,1],0)?;
-    // The entry task may disappear as soon as the door is unlocked; do not
-    // require it to remain active during readback.
-    s.check_player(p)?;
-    if !entry_vehicle_in_range(s,p,v,radius)?{
-        return Err("Auto unlock issued; entry vehicle no longer confirmed.");
-    }
-    let after=s.scalar(LOCK_GET,&v.0)?;
-    crate::experiments::note(format!("Auto unlock: {} {signal:?} target {:?} lock {before} -> {after}",p.name(),v));
-    if after!=1{return Err("Automatic door unlock readback differs.");}
+    let issued=Instant::now();
+    // Invalidate cached status at issue time, regardless of immediate
+    // readback. Later scheduled reads can confirm delayed state changes.
     invalidate_protection();
     invalidate_vehicle_status();
-    Ok(UnlockAttempt::confirmed(v))
+    experiments::note(format!("Auto unlock: {} {signal:?} target {:?} lock {before}; state-1 request issued, awaiting readback",p.name(),v));
+    verify_unlock(s,p,UnlockAttempt::pending(v,issued),radius)
 }
 // Entry assists accept a real entry task or a confirmed occupied vehicle.
 // Access-requirement edits only accept the driver when already seated.
@@ -2206,6 +2246,26 @@ mod tests{
         assert!(!AUTO_UNLOCK_REQUIRED.contains(&ALARM_SET));
         let cfg=config::Settings{nearby_vehicle_lock:false,..config::Settings::default()};
         assert!(!Action::ToggleAssist(assist::Mode::VehicleUnlock).allowed(cfg));
+    }
+    #[test] fn delayed_unlock_confirmation_never_rearms_the_pending_request(){
+        let now=Instant::now();
+        let v=Guid([1,2]);
+        let pending=UnlockAttempt::pending(v,now);
+        assert!(pending.verification_pending());
+        assert!(pending.handled(v));
+        assert_eq!(pending.quiet(now+ENTRY_QUIET),pending);
+        assert_eq!(pending.quiet(now+UNLOCK_VERIFY_WINDOW),pending);
+        assert_eq!(pending.verify(Some(2),now),Ok(pending));
+        assert_eq!(pending.verify(None,now+Duration::from_millis(2999)),Ok(pending));
+        let confirmed=UnlockAttempt::confirmed(v);
+        assert_eq!(pending.verify(Some(1),now+Duration::from_millis(1500)),Ok(confirmed));
+        assert!(!confirmed.verification_pending());
+        // Accept an actual state-1 readback on the first scheduled
+        // observation after the deadline, but never issue another write.
+        assert_eq!(pending.verify(Some(1),now+UNLOCK_VERIFY_WINDOW),Ok(confirmed));
+        assert!(pending.verify(Some(2),now+UNLOCK_VERIFY_WINDOW).is_err());
+        assert!(pending.verify(None,now+UNLOCK_VERIFY_WINDOW).is_err());
+        assert!(!UnlockAttempt::default().verification_pending());
     }
     #[test] fn short_entry_signal_gaps_do_not_rearm_unlock_or_alarm(){
         let now=Instant::now();

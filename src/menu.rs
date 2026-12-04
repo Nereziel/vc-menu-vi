@@ -734,7 +734,9 @@ impl Nav {
                     Action::CaptureArmorBaseline if self.player.is_some()&&!crate::armor_parts::can_capture(self.player)=>"Capture baseline [regen ON]".into(),
                     Action::CompareArmorBaseline=>format!("Compare baseline [{}]",crate::armor_parts::comparison_status(self.player)),
                     Action::CompareFocusBaseline=>format!("Compare Focus baseline [{}]",trainer::focus_compare_status(self.player)),
-                    Action::ToggleAssist(mode)=>format!("{}: {}",mode.label(),if assist::enabled(self.player,mode){"ON"}
+                    Action::ToggleAssist(mode)=>format!("{}: {}",mode.label(),
+                        if mode==assist::Mode::VehicleUnlock&&assist::unlock_pending(self.player){"VERIFY"}
+                        else if assist::enabled(self.player,mode){"ON"}
                         else if assist::queued(self.player,mode){"QUEUED"}
                         else if assist::preferred(mode){"OFF / pref ON"}else{"OFF"}),
                     Action::TogglePlayerDamageProtection=>format!("Player damage protection: {}",trainer::protection_label(
