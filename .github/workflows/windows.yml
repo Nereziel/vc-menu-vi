@@ -37,6 +37,9 @@ jobs:
       - name: Build opt-in hosted DLL
         shell: cmd
         run: call build-mod.cmd
+      - name: Verify LoadLibrary-only hosted startup
+        shell: pwsh
+        run: ./scripts/smoke-hosted.ps1 -Dll ./vc-menu-vi.dll
       - uses: actions/upload-artifact@v4
         with:
           name: vc-menu-vi-hosted-experimental-windows-x64

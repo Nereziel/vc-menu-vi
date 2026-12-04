@@ -16,6 +16,28 @@ static MODULE: AtomicUsize=AtomicUsize::new(0);
 static EXPORTS: Once=Once::new();
 static START: Once=Once::new();
 
+// Hosted-only, read-only startup diagnostics. These values report UI
+// initialization, not native readiness or in-game compatibility.
+#[cfg(feature="hosted-mod")]
+const HOSTED_PENDING:u32=0;
+#[cfg(feature="hosted-mod")]
+const HOSTED_DISABLED:u32=1;
+#[cfg(feature="hosted-mod")]
+const HOSTED_READY:u32=2;
+#[cfg(feature="hosted-mod")]
+const HOSTED_FAILED:u32=3;
+#[cfg(feature="hosted-mod")]
+static HOSTED_STATE:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(HOSTED_PENDING);
+#[cfg(feature="hosted-mod")]
+#[unsafe(no_mangle)]
+pub extern "system" fn VCMenuHostedState()->u32{
+    HOSTED_STATE.load(Ordering::Acquire)
+}
+#[cfg(feature="hosted-mod")]
+pub(crate) fn hosted_ui_ready(){
+    HOSTED_STATE.store(HOSTED_READY,Ordering::Release);
+}
+
 #[cfg(feature="hosted-mod")]
 unsafe extern "system" fn hosted_bootstrap(_context:*mut c_void)->u32{
     // Windows serializes thread entry with DLL process attach. The host
@@ -127,14 +149,28 @@ pub extern "system" fn DllMain(module:*mut c_void,reason:u32,_reserved:*mut c_vo
 
 fn start_menu() {
     START.call_once(|| {
-        if !crate::config::init(MODULE.load(Ordering::Acquire)).enabled { return; }
+        if !crate::config::init(MODULE.load(Ordering::Acquire)).enabled {
+            #[cfg(feature="hosted-mod")]
+            HOSTED_STATE.store(HOSTED_DISABLED,Ordering::Release);
+            return;
+        }
         let mut module=std::ptr::null_mut();
         // Pin before spawning a long-lived UI thread or installing detours.
         if unsafe { GetModuleHandleExW(0x4|0x1,start_menu as *const () as *const u16,&mut module) }==0 {
+            #[cfg(feature="hosted-mod")]
+            HOSTED_STATE.store(HOSTED_FAILED,Ordering::Release);
             return;
         }
         let module=module as usize;
-        let _=std::thread::Builder::new().name("vc-menu-ui".into()).spawn(move || crate::menu::run(module));
+        let worker=std::thread::Builder::new().name("vc-menu-ui".into()).spawn(move || {
+            crate::menu::run(module);
+            #[cfg(feature="hosted-mod")]
+            HOSTED_STATE.store(HOSTED_FAILED,Ordering::Release);
+        });
+        if worker.is_err(){
+            #[cfg(feature="hosted-mod")]
+            HOSTED_STATE.store(HOSTED_FAILED,Ordering::Release);
+        }
     });
 }
 

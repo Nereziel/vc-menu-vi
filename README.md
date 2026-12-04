@@ -49,7 +49,18 @@ Do not load both the ordinary proxy and the hosted DLL, or another trainer
 that detours the same script dispatcher. Do not hot-reload or unload this
 DLL while the host is running. It needs a process-lifetime host reference;
 a temporary LoadLibrary/FreeLibrary probe is not a supported loader. Close
-the host to remove it. This new startup mode is experimental; it has not
+the host to remove it.
+
+The hosted build exports a read-only `VCMenuHostedState()` (Win64, no
+arguments, unsigned 32-bit return): 0 = pending, 1 = disabled by INI,
+2 = UI initialized, 3 = startup failed or UI exited. This does not report
+native readiness. `scripts/smoke-hosted.ps1 -Dll ./vc-menu-vi.dll` checks
+both enabled and disabled startup using independent, bounded PowerShell
+child processes with temporary INIs, keyboard capture disabled, and no
+game or DXGI factory call. It verifies the reported state and existence
+of the menu window belonging to that process. The children retain their
+DLL references until exit, as required by the hosted loader contract.
+CI runs this test before publishing the experimental hosted artifact. This new startup mode is experimental; it has not
 been launched in Darner or VIctory in this environment. It is not a ScriptHook
 VI hosted-start ABI adapter. A renamed ordinary proxy is not equivalent to
 the hosted build.

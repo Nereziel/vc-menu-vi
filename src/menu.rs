@@ -1244,6 +1244,10 @@ pub(crate) fn run(module:usize) {
     let mut shown=false;
     let mut location=None;
     let mut refresh=std::time::Instant::now();
+    // Only report hosted startup complete once the window and its UI
+    // state exist. No native discovery has been requested here.
+    #[cfg(feature="hosted-mod")]
+    crate::dxgi::hosted_ui_ready();
     loop {
         let mut msg=MSG::default();
         while unsafe { PeekMessageW(&mut msg,std::ptr::null_mut(),0,0,PM_REMOVE) }!=0 {
