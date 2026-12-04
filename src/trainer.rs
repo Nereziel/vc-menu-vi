@@ -35,9 +35,11 @@ const ENTITY_COORDS:u64=0x6C660BB25792A0F9;
 // Scarlett NativeDB: Vector3 (two cells), float radius, model key, int flags;
 // returns a two-cell Vehicle GUID. Filter flags are a cross-title hypothesis.
 const CLOSEST_VEHICLE:u64=0xC9BAE7E4AD0BA2FC;
-// Candidate flags from the GTA V native reference; VI semantics are still
-// unverified. Only the closest independently validated return is eligible.
-const CLOSEST_FLAGS:[u64;3]=[70,127,0];
+// Flag 70 is corroborated by the Scarlett trainer examples. 127 is
+// still a cross-title hypothesis; never try flag 0. ViceX PORTING.md
+// reports a native fault and game freeze with flag 0 on build 1.0.2.1.
+// Only independently validated returns are eligible.
+const CLOSEST_FLAGS:[u64;2]=[70,127];
 // ViceHook 0.3.0 uses GET_ENTITY_COORDS(ped,false), radius 50, model 0,
 // flags 70. This is only a query radius; every action keeps the INI limit.
 const CLOSEST_SEARCH_RADIUS_M:u8=50;
@@ -2255,7 +2257,8 @@ mod tests{
     #[test] fn closest_vehicle_abi_and_nearby_distance_guard(){
         let p=teleport::Vec3::new(1.0,2.0,3.0);
         let [a,b]=p.slots();
-        assert_eq!(CLOSEST_FLAGS,[70,127,0]);
+        assert_eq!(CLOSEST_FLAGS,[70,127]);
+        assert!(!CLOSEST_FLAGS.contains(&0));
         assert_eq!(CLOSEST_SEARCH_RADIUS_M,50);
         assert_eq!(closest_vehicle_args(p,CLOSEST_SEARCH_RADIUS_M,70),[a,b,u64::from(50.0f32.to_bits()),0,70]);
         // The larger query radius must never become the allowed write radius.
