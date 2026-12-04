@@ -9,6 +9,8 @@ mod native;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod trainer;
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod extras;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod assist;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod equipment;

@@ -614,7 +614,7 @@ mod mailbox_tests{
         assert_eq!(slot.swap(STOP_NONE,Ordering::AcqRel),STOP_PAUSE);
     }
     #[test] fn stop_discards_queued_assist_changes_only(){
-        for action in [Action::ToggleAssist(crate::assist::Mode::Ammo),Action::EnableSurvivalAssists,Action::ApplyAssistProfile(5)]{
+        for action in [Action::ToggleAssist(crate::assist::Mode::Ammo),Action::EnableSurvivalAssists,Action::ApplyAssistProfile(5),Action::SaveCurrentAssistPreset]{
             let mut pending=request(action);
             discard_queued_assist(&mut pending);
             assert!(pending.is_none());

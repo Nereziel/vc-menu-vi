@@ -170,10 +170,10 @@ impl ExtraWeather{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
-    Health,Stamina,Vitals,InspectVitalParts,CaptureArmorBaseline,CompareArmorBaseline,GrantBodyArmor,InspectBodyArmor,InspectFocus,CaptureFocusBaseline,CompareFocusBaseline,ClearWanted,RefillAmmo,MaxOwnedAmmo,
+    Health,Stamina,Vitals,InspectVitalParts,CaptureArmorBaseline,CompareArmorBaseline,GrantBodyArmor,InspectBodyArmor,InspectFocus,CaptureFocusBaseline,CompareFocusBaseline,ClearWanted,WipeCriminalId,RefillFocus,RefillAmmo,MaxOwnedAmmo,
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
-    RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
+    RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,InspectTracker,RemoveTracker(Option<crate::extras::TrackerBinding>),
     VehicleLock(bool,Option<VehicleTarget>),SuppressVehicleAlarm(Option<VehicleTarget>),BypassVehicleAccess(bool,Option<VehicleTarget>),SelectVehicleAhead,ClearVehicleSelection,ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,CaptureFitnessProgress,CompareFitnessProgress,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,WaypointAt(teleport::WaypointKey),InspectWaypoint,ClearWaypoint(teleport::WaypointKey),ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
@@ -186,7 +186,9 @@ impl Action {
         match self {
             Self::InspectFitness|Self::CaptureFitnessProgress|Self::CompareFitnessProgress=>cfg.fitness_saved,
             Self::SetFitness(..)|Self::MaxFitness(..)=>cfg.fitness_saved,
-            Self::InspectFocus|Self::CaptureFocusBaseline|Self::CompareFocusBaseline=>cfg.focus,
+            Self::InspectFocus|Self::CaptureFocusBaseline|Self::CompareFocusBaseline|Self::RefillFocus=>cfg.focus,
+            Self::WipeCriminalId=>cfg.crime_wipe,
+            Self::InspectTracker|Self::RemoveTracker(_)=>cfg.vehicle_tracker,
             Self::TestAllBuffs(_)=>cfg.buffs,
             Self::GrantBodyArmor|Self::InspectBodyArmor|Self::ToggleAssist(assist::Mode::ArmorStock)=>cfg.armor_items,
             Self::TestWeather(_)=>cfg.weather_extra,
@@ -243,6 +245,10 @@ impl Action {
             Self::CancelSpawn=>"Stop spawn / observation",
             Self::RecheckSpawn=>"Check last spawn",
             Self::ClearWanted=>"Clear wanted level",
+            Self::WipeCriminalId=>"Wipe Criminal ID (test)",
+            Self::RefillFocus=>"Refill Focus (test)",
+            Self::InspectTracker=>"Refresh fitted tracker",
+            Self::RemoveTracker(_)=>"Remove tracker mod (test)",
             Self::RefillAmmo=>"Refill current ammo type",
             Self::MaxOwnedAmmo=>"Max all owned ammo types",
             Self::SelectVehicleAhead=>"Select vehicle in front (test)",
@@ -324,6 +330,10 @@ impl Action {
             Self::CancelSpawn=>&[],
             Self::RecheckSpawn=>spawn::RECHECK_REQUIRED,
             Self::ClearWanted=>&[WANTED_GET,WANTED_CLEAR],
+            Self::WipeCriminalId=>crate::extras::CRIME_REQUIRED,
+            Self::RefillFocus=>crate::extras::FOCUS_REQUIRED,
+            Self::InspectTracker=>crate::extras::TRACKER_READ,
+            Self::RemoveTracker(_)=>crate::extras::TRACKER_WRITE,
             Self::RefillAllVitals=>&[HEALTH_GET,ENTITY_HEALTH_MAX,HEALTH_SET,STAMINA_GET,STAMINA_MAX,STAMINA_SET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::BoostCapacities(_)=>stats::WRITE,
             Self::ToggleAssist(mode)=>mode.required(),
@@ -2118,6 +2128,13 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             else {Ok("No reload OFF requested (unverified). Restart if necessary.")}
         },
         Action::InspectFocus|Action::CaptureFocusBaseline|Action::CompareFocusBaseline=>focus_sample(s,p,action),
+        Action::WipeCriminalId=>crate::extras::wipe_criminal_id(s,p),
+        Action::RefillFocus=>{
+            *FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner())=FocusDiagnostics::default();
+            crate::extras::refill_focus(s,p)
+        },
+        Action::InspectTracker=>crate::extras::inspect_tracker(s,p),
+        Action::RemoveTracker(binding)=>crate::extras::remove_tracker(s,p,binding),
         Action::ClearWanted=>{
             let current=s.scalar(WANTED_GET,&p.ped.0)?;
             if current>6{return Err("Wanted level outside documented range.");}
