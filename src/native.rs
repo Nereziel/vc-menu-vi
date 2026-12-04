@@ -220,6 +220,14 @@ pub(crate) fn ready()->bool { INIT.load(Ordering::Acquire)==2 }
 pub(crate) fn has_all(hashes:&[u64])->bool {
     ready() && RUNTIME.get().is_some_and(|r| hashes.iter().all(|h|r.handlers.contains_key(h)))
 }
+// Publish only an identity already observed by the serialized dispatcher.
+// A fresh failed identity check must invalidate the old cached protagonist,
+// not allow it to cancel a handoff or target another queued action.
+pub(crate) fn publish_player_observation(player:Option<Player>,now:Instant){
+    *PLAYER.lock().unwrap_or_else(|e|e.into_inner())=player.map(|p|(p,now));
+    crate::armor_parts::observe_player(player);
+    trainer::observe_focus_player(player);
+}
 pub(crate) fn player_snapshot()->Option<Player> {
     (*PLAYER.lock().unwrap_or_else(|e|e.into_inner()))
         .filter(|(_,t)|t.elapsed()<Duration::from_secs(2)).map(|(p,_)|p)
@@ -525,10 +533,7 @@ extern "system" fn update_detour(collection:*mut c_void) {
     let now=Instant::now();
     if let Ok(mut last)=LAST_PROBE.try_lock() {
         if last.is_none_or(|t|t.elapsed()>=Duration::from_millis(300)) {
-            let current=session.player().ok().map(|p|(p,now));
-            *PLAYER.lock().unwrap_or_else(|e|e.into_inner())=current;
-            crate::armor_parts::observe_player(current.map(|(p,_)|p));
-            trainer::observe_focus_player(current.map(|(p,_)|p));
+            publish_player_observation(session.player().ok(),now);
             *last=Some(now);
         }
     }

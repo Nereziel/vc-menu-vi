@@ -197,6 +197,9 @@ pub(crate) fn stop_all()->Result<&'static str,&'static str>{
 }
 fn alive(s:&Session<'_>,p:Player)->Result<(),&'static str>{
     s.check_player(p)?;
+    health_alive(s,p)
+}
+fn health_alive(s:&Session<'_>,p:Player)->Result<(),&'static str>{
     let v=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
     if (1..=1_000_000).contains(&v){Ok(())}else{Err("Player dead or health unavailable.")}
 }
@@ -283,6 +286,7 @@ pub(crate) fn apply_profile(s:&Session<'_>,p:Player,expected:u16)->Result<&'stat
     else{Ok("Applying selected assists in sequence for this player.")}
 }
 pub(crate) fn toggle(s:&Session<'_>,p:Player,mode:Mode)->Result<&'static str,&'static str>{
+    cancel_switch_restore();
     cancel_restore(mode.bit());
     {
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
@@ -345,6 +349,7 @@ fn clear_stale(now:Instant,p:Option<Player>){
 }
 pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
     let mask=Mode::Health.bit()|Mode::Stamina.bit()|Mode::Vitals.bit();
+    cancel_switch_restore();
     cancel_restore(mask);
     clear_stale(Instant::now(),Some(p));
     s.preflight(Action::RefillAllVitals.required())?;
@@ -372,17 +377,32 @@ pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'st
 // Consume the launch profile once, after normal native initialization.
 // The first player must remain stable for 600 ms. Manual changes suppress
 // the corresponding pending mode; a stop or a changed bound player cancels
-// the remainder. After death or protagonist changes, only explicit Apply
-// preferences can arm a new plan for the confirmed current player.
+// the remainder. Optional handoff is a separate bounded restore plan, only
+// for previously active, selected modes on an actual protagonist change.
 const RESTORE_STABLE:Duration=Duration::from_millis(600);
+const SWITCH_STABLE:Duration=Duration::from_millis(1500);
+const SWITCH_WINDOW:Duration=Duration::from_secs(15);
+fn story_character(p:Player)->bool{matches!(p.character,0x2FE5AF54|0x257E5BAC)}
+fn different_protagonist(from:Player,to:Player)->bool{
+    story_character(from)&&story_character(to)&&from.character!=to.character
+        &&from.ped!=to.ped
+}
+#[derive(Clone,Copy)]
+struct SwitchWindow{from:Player,deadline:Instant}
+fn handoff_mask(old:Active,p:Option<Player>,now:Instant,selected:u16,opt_in:bool)->u16{
+    if !opt_in||!story_character(old.player)||now.saturating_duration_since(old.last_tick)>STALL_LIMIT
+        ||p.is_some_and(|p|!different_protagonist(old.player,p)){
+        0
+    }else{old.mask&selected&PROFILE_MASK}
+}
 #[derive(Default)]
 struct Restore{
     initialized:bool,remaining:u16,candidate:Option<(Player,Instant)>,
-    bound:Option<Player>,last_tick:Option<Instant>,next:Option<Instant>,
+    bound:Option<Player>,last_tick:Option<Instant>,next:Option<Instant>,switch:Option<SwitchWindow>,
 }
 impl Restore{
     const fn new()->Self{
-        Self{initialized:false,remaining:0,candidate:None,bound:None,last_tick:None,next:None}
+        Self{initialized:false,remaining:0,candidate:None,bound:None,last_tick:None,next:None,switch:None}
     }
     fn waiting_mask(&self,launch:u16,selected:u16)->u16{
         (if self.initialized{self.remaining}else{launch})&selected&PROFILE_MASK
@@ -395,7 +415,16 @@ impl Restore{
     }
     fn arm(&mut self,p:Player,mask:u16,now:Instant){
         *self=Self{initialized:true,remaining:mask&PROFILE_MASK,
-            candidate:Some((p,now)),bound:Some(p),last_tick:Some(now),next:Some(now+MIN_SPACING)};
+            candidate:Some((p,now)),bound:Some(p),last_tick:Some(now),next:Some(now+MIN_SPACING),switch:None};
+    }
+    fn arm_switch(&mut self,from:Player,mask:u16,now:Instant){
+        *self=Self{initialized:true,remaining:mask&PROFILE_MASK,
+            candidate:None,bound:None,last_tick:Some(now),next:Some(now+MIN_SPACING),
+            switch:Some(SwitchWindow{from,deadline:now+SWITCH_WINDOW})};
+    }
+    fn switch_pending(&self)->bool{self.switch.is_some()&&self.remaining!=0}
+    fn cancel_switch(&mut self){
+        if self.switch.is_some(){self.remaining=0;self.switch=None;}
     }
     fn suppress(&mut self,launch:u16,mask:u16){
         self.initialize(launch);
@@ -405,6 +434,12 @@ impl Restore{
         self.initialize(launch);
         if self.remaining==0{return None;}
         let stalled=self.last_tick.is_some_and(|at|now.saturating_duration_since(at)>STALL_LIMIT);
+        if let Some(window)=self.switch{
+            if stalled||now>=window.deadline||p.is_some_and(|p|!different_protagonist(window.from,p)){
+                self.cancel_switch();
+                return None;
+            }
+        }
         if let Some(bound)=self.bound{
             if p!=Some(bound)||stalled{self.remaining=0;return None;}
         }else if stalled{
@@ -416,7 +451,8 @@ impl Restore{
             self.candidate=Some((p,now));
             return None;
         }
-        if self.candidate.is_some_and(|(_,at)|now.saturating_duration_since(at)<RESTORE_STABLE){return None;}
+        let stable=if self.switch.is_some(){SWITCH_STABLE}else{RESTORE_STABLE};
+        if self.candidate.is_some_and(|(_,at)|now.saturating_duration_since(at)<stable){return None;}
         if paused{self.defer_until(now+MIN_SPACING);return None;}
         if self.next.is_some_and(|at|now<at){return None;}
         let mode=MODES.into_iter().find(|mode|self.remaining&mode.bit()!=0)?;
@@ -430,6 +466,40 @@ impl Restore{
     fn completed(&mut self,now:Instant){self.defer_until(now+MIN_SPACING);}
 }
 static RESTORE:Mutex<Restore>=Mutex::new(Restore::new());
+fn cancel_switch_restore(){
+    RESTORE.lock().unwrap_or_else(|e|e.into_inner()).cancel_switch();
+}
+pub(crate) fn toggle_switch_resume()->&'static str{
+    if config::toggle_resume_on_switch(){
+        "Resume on character switch enabled for future transitions."
+    }else{
+        cancel_switch_restore();
+        "Resume on character switch disabled; pending handoff cancelled."
+    }
+}
+// Clear the old entity-bound state before even considering a handoff.
+// The old active mask is the ceiling: a failed or paused mode cannot
+// become eligible just because its saved preference is still ON.
+fn handle_departure(old:Active,p:Option<Player>,now:Instant)->String{
+    let mut restore=RESTORE.lock().unwrap_or_else(|e|e.into_inner());
+    let interrupted=restore.switch_pending();
+    restore.suppress(config::get().assists.mask,PROFILE_MASK);
+    restore.cancel_switch();
+    let mask=if interrupted{0}else{
+        handoff_mask(old,p,now,config::selected_assists(),config::resume_on_switch())
+    };
+    let message=if mask!=0{
+        restore.arm_switch(old.player,mask,now);
+        format!("{} assists stopped; waiting for other protagonist ({} eligible modes).",old.player.name(),mask.count_ones())
+    }else{"Automatic assists stopped: player changed or script updates paused.".into()};
+    drop(restore);
+    crate::experiments::note(message.clone());
+    message
+}
+fn take_stale(now:Instant,p:Option<Player>)->Option<Active>{
+    let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+    if state.as_ref().is_some_and(|a|a.stale(now,p)){state.take()}else{None}
+}
 pub(crate) fn restore_pending()->bool{
     let launch=config::get().assists.mask;
     let selected=config::selected_assists();
@@ -458,14 +528,22 @@ fn restore_step(s:&Session<'_>,p:Option<Player>,now:Instant,paused:bool)->Option
     // Restoration and ordinary maintenance share the same native-work
     // budget, including when a manually enabled mode is already active.
     let earliest=STATE.lock().unwrap_or_else(|e|e.into_inner()).as_ref().map(|a|a.schedule.not_before);
-    let job={
+    let (job,cancelled)={
         let mut restore=RESTORE.lock().unwrap_or_else(|e|e.into_inner());
+        let switch_pending=restore.switch_pending();
+        if switch_pending&&!config::resume_on_switch(){restore.cancel_switch();}
         // A preference cleared after Apply was queued must not start a
         // new mode. Edits never add modes to an in-progress restore plan.
         restore.suppress(config::get().assists.mask,!config::selected_assists());
         if let Some(at)=earliest{restore.defer_until(at);}
-        restore.plan(config::get().assists.mask,p,now,paused)
+        let job=restore.plan(config::get().assists.mask,p,now,paused);
+        (job,switch_pending&&job.is_none()&&!restore.switch_pending())
     };
+    if cancelled{
+        let message="Character handoff cancelled; use Apply preferences to resume.";
+        crate::experiments::note(message);
+        return Some(message.into());
+    }
     let (p,mode)=job?;
     // Validate life/identity before each restoration, even if an earlier
     // mode succeeded. Failure here cancels all remaining restoration.
@@ -497,13 +575,8 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
     let now=Instant::now();
     let player=crate::native::player_snapshot();
     // Invalidate stale active state before attempting another saved mode.
-    let stale={
-        let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
-        state.as_ref().is_some_and(|a|a.stale(now,player))
-    };
-    if stale{
-        let _=stop_all();
-        return (false,Some("Automatic assists stopped: player changed or script updates paused.".into()));
+    if let Some(old)=take_stale(now,player){
+        return (false,Some(handle_departure(old,player,now)));
     }
     if let Some(message)=restore_step(s,player,now,foreground_job){return (true,Some(message));}
     let intervals=config::assist_intervals();
@@ -515,7 +588,21 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
         let Some(work)=a.schedule.plan(a.mask,now,foreground_job)else{return (false,None);};
         (a.player,work,a.vehicle,a.schedule.paired_due(work,a.mask,now),a.entry)
     };
-    if let Err(e)=alive(s,p){
+    // The periodic snapshot can lag a switch by 300 ms. Reuse the
+    // existing identity check (no extra native calls) so a transition
+    // during this interval can enter the same bounded handoff path.
+    let actual=s.player();
+    if actual!=Ok(p){
+        let actual=actual.ok();
+        let observed_at=Instant::now();
+        crate::native::publish_player_observation(actual,observed_at);
+        if let Some(old)=take_stale(observed_at,actual){
+            return (true,Some(handle_departure(old,actual,observed_at)));
+        }
+        let _=stop_all();
+        return (true,Some("Automatic assists stopped: player identity unavailable.".into()));
+    }
+    if let Err(e)=health_alive(s,p){
         let _=stop_all();
         return (true,Some(format!("Automatic assists stopped: {e}")));
     }
@@ -648,6 +735,71 @@ mod tests{
         assert_eq!(restore.waiting_for(selected,Mode::Health.bit(),Some(p)),Mode::Health.bit());
         assert_eq!(restore.plan(selected,Some(p),now+ms(600),false),Some((p,Mode::Health)));
         assert_eq!(restore.waiting_for(selected,selected,Some(p)),Mode::VehicleUnlock.bit());
+    }
+    #[test] fn handoff_only_includes_active_selected_modes_of_the_other_protagonist(){
+        let now=Instant::now();
+        let lucia=Player{ped:Guid([1,2]),index:0,character:0x2FE5AF54};
+        let jason=Player{ped:Guid([3,4]),character:0x257E5BAC,..lucia};
+        let mut old=Active::new(lucia,now);
+        old.mask=Mode::Health.bit()|Mode::Stamina.bit()|Mode::VehicleRepair.bit()|Mode::ArmorStock.bit();
+        let selected=Mode::Health.bit()|Mode::Ammo.bit();
+        assert_eq!(handoff_mask(old,Some(jason),now,selected,true),Mode::Health.bit());
+        assert_eq!(handoff_mask(old,None,now,selected,true),Mode::Health.bit());
+        assert_eq!(handoff_mask(old,Some(jason),now,selected,false),0);
+        let respawn=Player{ped:Guid([5,6]),..lucia};
+        assert_eq!(handoff_mask(old,Some(respawn),now,selected,true),0);
+        assert_eq!(handoff_mask(old,Some(jason),now+STALL_LIMIT+ms(1),selected,true),0);
+        assert_eq!(handoff_mask(old,Some(jason),now,Mode::Ammo.bit(),true),0);
+    }
+    #[test] fn handoff_waits_for_stable_new_player_and_respects_foreground_jobs(){
+        let now=Instant::now();
+        let lucia=Player{ped:Guid([1,2]),index:0,character:0x2FE5AF54};
+        let jason=Player{ped:Guid([3,4]),character:0x257E5BAC,..lucia};
+        let mask=Mode::Health.bit()|Mode::Ammo.bit();
+        let mut restore=Restore::new();
+        restore.arm_switch(lucia,mask|Mode::VehicleRepair.bit(),now);
+        assert!(restore.switch_pending());
+        assert_eq!(restore.plan(mask,None,now+ms(300),false),None);
+        assert_eq!(restore.plan(mask,Some(jason),now+ms(600),false),None);
+        assert_eq!(restore.plan(mask,Some(jason),now+ms(2099),false),None);
+        assert_eq!(restore.plan(mask,Some(jason),now+ms(2100),true),None);
+        assert_eq!(restore.plan(mask,Some(jason),now+ms(2349),false),None);
+        assert_eq!(restore.plan(mask,Some(jason),now+ms(2350),false),Some((jason,Mode::Health)));
+        restore.completed(now+ms(2350));
+        assert_eq!(restore.plan(mask,Some(jason),now+ms(2600),false),Some((jason,Mode::Ammo)));
+        assert!(!restore.switch_pending());
+        assert_eq!(restore.plan(mask,Some(jason),now+ms(2850),false),None);
+    }
+    #[test] fn handoff_does_not_retry_after_pause_same_character_timeout_or_stall(){
+        let now=Instant::now();
+        let lucia=Player{ped:Guid([1,2]),index:0,character:0x2FE5AF54};
+        let jason=Player{ped:Guid([3,4]),character:0x257E5BAC,..lucia};
+        let respawn=Player{ped:Guid([5,6]),..lucia};
+        let mask=Mode::Health.bit()|Mode::Ammo.bit();
+        let mut restore=Restore::new();
+        restore.arm_switch(lucia,mask,now);
+        assert_eq!(restore.plan(mask,Some(respawn),now+ms(300),false),None);
+        assert!(!restore.switch_pending());
+        restore.arm_switch(lucia,mask,now);
+        for i in 1..=15{
+            assert_eq!(restore.plan(mask,None,now+ms(i*1000),false),None);
+        }
+        assert!(!restore.switch_pending());
+        restore.arm_switch(lucia,mask,now);
+        assert_eq!(restore.plan(mask,Some(jason),now+STALL_LIMIT+ms(1),false),None);
+        assert!(!restore.switch_pending());
+        restore.arm_switch(lucia,mask,now);
+        restore.suppress(mask,PROFILE_MASK);
+        assert!(!restore.switch_pending());
+        assert_eq!(restore.plan(mask,Some(jason),now+ms(2000),false),None);
+        restore.arm_switch(lucia,mask,now);
+        restore.cancel_switch();
+        assert_eq!(restore.waiting_mask(mask,mask),0);
+        // A normal explicit Apply is not a switch restore and is unaffected
+        // when the user turns off the optional switch policy.
+        restore.arm(jason,mask,now);
+        restore.cancel_switch();
+        assert_eq!(restore.plan(mask,Some(jason),now+ms(600),false),Some((jason,Mode::Health)));
     }
     #[test] fn launch_restore_waits_and_consumes_each_mode_once(){
         let now=Instant::now();

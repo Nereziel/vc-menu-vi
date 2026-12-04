@@ -126,7 +126,7 @@ impl Page {
 enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,WeatherMetrics,WeatherRaw,HealthInfo,HealthTarget,ApplyHealth,SeatCurrent,SeatChoice,SeatInfo,ApplySeat,VehicleModelInfo,VehicleHealthInfo(u8),VehicleSpeedInfo,VehicleLockInfo,VehicleDamageInfo,
     Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,WaypointInfo,WaypointDistance,GoWaypoint,ClearWaypoint,
     FocusInfo(u8),FocusContext(bool),FirearmCategory,FirearmChoice,FirearmInfo,AmmoPoolChoice,AmmoPoolInfo,ReserveTarget,ApplyReserve,MaxSelectedPool,AcquireWeapon,EquipWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
-    AssistPreference(assist::Mode),AssistInterval(assist::Mode),ArmorStatus,ArmorCount,VitalProfile,VitalPart(u8),ArmorDelta(u8),AssistSessionInfo,ApplyAssistProfile,SaveToggles,AutoSync,ExportLog,Back }
+    AssistPreference(assist::Mode),AssistInterval(assist::Mode),ArmorStatus,ArmorCount,VitalProfile,VitalPart(u8),ArmorDelta(u8),AssistSessionInfo,ApplyAssistProfile,ResumeOnSwitch,SaveToggles,AutoSync,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
 const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),
@@ -171,7 +171,7 @@ const ASSIST_PROFILE:&[Item]=&[
     Item::SaveToggles,Item::AutoSync,Item::Back];
 const ASSIST_SESSION:&[Item]=&[
     Item::AssistSessionInfo,Item::ApplyAssistProfile,Item::Action(Action::PauseAssists),
-    Item::ExportLog,Item::Back];
+    Item::ResumeOnSwitch,Item::SaveToggles,Item::ExportLog,Item::Back];
 const STATS:&[Item]=&[Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
     Item::ApplyRanks,Item::Page(Page::CapacityTools),Item::Page(Page::Fitness),Item::Page(Page::Cash),Item::Back];
 const CAPACITY_TOOLS:&[Item]=&[Item::RankStep,Item::Action(Action::BoostCapacities(false)),Item::Action(Action::BoostCapacities(true)),
@@ -484,7 +484,7 @@ impl Nav {
         self.sync();
         // Stopping local assists is safe even if the protagonist changed.
         let same_row=(self.page,self.selected)==(before.0,before.1);
-        let local=same_row&&matches!(items(self.page)[self.selected],Item::Action(Action::StopAssists|Action::PauseAssists)|Item::AssistPreference(_)|Item::AssistInterval(_)|Item::SaveToggles|Item::AutoSync);
+        let local=same_row&&matches!(items(self.page)[self.selected],Item::Action(Action::StopAssists|Action::PauseAssists)|Item::AssistPreference(_)|Item::AssistInterval(_)|Item::ResumeOnSwitch|Item::SaveToggles|Item::AutoSync);
         if !same_row||(!local&&self.player!=before.2){
             self.confirmation.clear();
             native::status("Menu target changed; confirm again.");
@@ -685,6 +685,9 @@ impl Nav {
                 if self.row(Item::Action(action)).1{
                     if let Some(p)=self.player{native::submit_for_player(action,p);}
                 }
+            },
+            Item::ResumeOnSwitch=>{
+                if self.row(Item::ResumeOnSwitch).1{native::status(assist::toggle_switch_resume());}
             },
             Item::SaveToggles=>native::status(config::save_toggles()),
             Item::AutoSync=>native::status(config::toggle_auto_sync()),
@@ -893,6 +896,7 @@ impl Nav {
                 (format!("Apply all preferences [{}/{}]",mask.count_ones(),config::ASSIST_KEYS.len()),
                     self.row(Item::Action(Action::ApplyAssistProfile(mask))).1)
             },
+            Item::ResumeOnSwitch=>(format!("Resume on character switch: {}",if config::resume_on_switch(){"ON"}else{"OFF"}),config::profile_writable()),
             Item::SaveToggles=>(format!("Save preferences [{}]",config::profile_label()),config::profile_writable()),
             Item::AutoSync=>(format!("Auto sync: {}",if config::auto_sync(){"ON"}else{"OFF"}),config::profile_writable()),
             Item::ExportLog=>("Export diagnostics log".into(),true),
@@ -1010,7 +1014,7 @@ fn row_kind(item:Item)->RowKind{
     match item{
         Item::Page(_)=>RowKind::Page,
         Item::Back=>RowKind::Back,
-        Item::AutoSync|Item::AssistPreference(_)|Item::Action(Action::ToggleAssist(_)|Action::TogglePlayerDamageProtection|
+        Item::AutoSync|Item::ResumeOnSwitch|Item::AssistPreference(_)|Item::Action(Action::ToggleAssist(_)|Action::TogglePlayerDamageProtection|
             Action::ToggleVehicleDamageProtection|Action::ToggleTyreProtection)=>RowKind::Toggle,
         Item::AssistInterval(_)|Item::Rank(_)|Item::RankStep|Item::Level(_)|Item::HealthTarget|Item::CashStep|Item::CashAmount|
         Item::ClockHour|Item::ClockMinute|Item::SeatChoice|Item::VehicleCategory|Item::VehicleChoice|
@@ -1639,6 +1643,8 @@ mod config_menu_tests{
         assert_eq!(Page::VehicleAssistSession.parent(),Some(Page::VehicleAssistProfile));
         assert_eq!(ASSIST_SESSION.iter().filter(|i|matches!(i,Item::ApplyAssistProfile)).count(),1);
         assert_eq!(ASSIST_SESSION.iter().filter(|i|matches!(i,Item::Action(Action::PauseAssists))).count(),1);
+        assert_eq!(ASSIST_SESSION.iter().filter(|i|matches!(i,Item::ResumeOnSwitch)).count(),1);
+        assert_eq!(row_kind(Item::ResumeOnSwitch),RowKind::Toggle);
         assert_eq!(row_kind(Item::AssistSessionInfo),RowKind::Info);
         assert!(!ASSIST_SESSION.iter().any(|i|matches!(i,Item::Action(Action::StopAssists))));
         assert!(ASSISTS.iter().any(|i|matches!(i,Item::Action(Action::StopAssists))));

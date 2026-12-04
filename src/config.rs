@@ -61,9 +61,9 @@ fn next_interval(ms:u16,direction:i32)->u16{
     else{ms}
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) struct AssistProfile{pub mask:u16,pub auto_sync:bool,pub intervals:[u16;INTERVAL_KEYS.len()]}
+pub(crate) struct AssistProfile{pub mask:u16,pub auto_sync:bool,pub resume_on_switch:bool,pub intervals:[u16;INTERVAL_KEYS.len()]}
 impl Default for AssistProfile{
-    fn default()->Self{Self{mask:0,auto_sync:false,intervals:DEFAULT_INTERVALS}}
+    fn default()->Self{Self{mask:0,auto_sync:false,resume_on_switch:false,intervals:DEFAULT_INTERVALS}}
 }
 impl AssistProfile{
     fn set(&mut self,mask:u16,on:bool){
@@ -163,6 +163,7 @@ fn parse(data:&str)->Result<Settings,String>{
             (2,"theme")=>28,(2,"scale_percent")=>29,(2,"anchor")=>30,
             (16,"auto_sync")=>31,
             (1,"armor_items")=>52,
+            (16,"resume_on_switch")=>53,
             (16,name)=>ASSIST_KEYS.iter().position(|&k|k==name).map(|i|32+i)
                 .or_else(||INTERVAL_KEYS.iter().position(|&k|k==name).map(|i|40+i))
                 .ok_or_else(||err("unknown saved assist or interval"))?,
@@ -214,6 +215,7 @@ fn parse(data:&str)->Result<Settings,String>{
             40..=51=>settings.assists.intervals[slot-40]=value.parse::<u16>().ok().filter(|&v|valid_interval(slot-40,v))
                 .ok_or_else(||err("assist interval outside supported range (armor stock: 2000..30000 ms; others: 250..30000 ms)"))?,
             52=>settings.armor_items=boolean()?,
+            53=>settings.assists.resume_on_switch=boolean()?,
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -311,6 +313,11 @@ impl ProfileState{
         *current=value;
         if self.selected.auto_sync{self.queue();}
     }
+    fn flip_resume_on_switch(&mut self)->bool{
+        self.selected.resume_on_switch=!self.selected.resume_on_switch;
+        if self.selected.auto_sync{self.queue();}
+        self.selected.resume_on_switch
+    }
     fn flip(&mut self,bit:u16)->Option<bool>{
         if bit.count_ones()!=1||bit&ASSIST_MASK!=bit{return None;}
         let on=self.selected.mask&bit==0;
@@ -345,6 +352,12 @@ pub(crate) fn reset_assist_interval(index:usize){
 pub(crate) fn profile_writable()->bool{
     profile().lock().unwrap_or_else(|e|e.into_inner()).writable
 }
+pub(crate) fn resume_on_switch()->bool{
+    profile().lock().unwrap_or_else(|e|e.into_inner()).selected.resume_on_switch
+}
+pub(crate) fn toggle_resume_on_switch()->bool{
+    profile().lock().unwrap_or_else(|e|e.into_inner()).flip_resume_on_switch()
+}
 pub(crate) fn auto_sync()->bool{
     profile().lock().unwrap_or_else(|e|e.into_inner()).selected.auto_sync
 }
@@ -378,18 +391,21 @@ fn read_profile_file(path:&Path)->io::Result<String>{
     if data.len()>LIMIT as usize{return Err(io::Error::new(io::ErrorKind::InvalidData,"INI too large"));}
     Ok(data)
 }
+const RESUME_FIELD:usize=1+ASSIST_KEYS.len()+INTERVAL_KEYS.len();
 fn profile_field(name:&str)->Option<usize>{
     if name=="auto_sync"{Some(0)}
+    else if name=="resume_on_switch"{Some(RESUME_FIELD)}
     else{ASSIST_KEYS.iter().position(|&key|key==name).map(|i|i+1)
         .or_else(||INTERVAL_KEYS.iter().position(|&key|key==name).map(|i|i+1+ASSIST_KEYS.len()))}
 }
 fn profile_value(profile:AssistProfile,index:usize)->String{
     if index==0{profile.auto_sync.to_string()}
+    else if index==RESUME_FIELD{profile.resume_on_switch.to_string()}
     else if index<=ASSIST_KEYS.len(){(profile.mask&ASSIST_BITS[index-1]!=0).to_string()}
     else{profile.intervals[index-1-ASSIST_KEYS.len()].to_string()}
 }
 fn append_profile_fields(out:&mut String,seen:u32,profile:AssistProfile,newline:&str){
-    for (i,key) in std::iter::once("auto_sync").chain(ASSIST_KEYS).chain(INTERVAL_KEYS).enumerate(){
+    for (i,key) in std::iter::once("auto_sync").chain(ASSIST_KEYS).chain(INTERVAL_KEYS).chain(std::iter::once("resume_on_switch")).enumerate(){
         if seen&(1u32<<i)!=0{continue;}
         if !out.is_empty()&&!out.ends_with('\n'){out.push_str(newline);}
         out.push_str(&format!("{key} = {}{newline}",profile_value(profile,i)));
@@ -609,6 +625,25 @@ mod tests{
         let mut state=ProfileState::new(s.assists);
         state.interval(ARMOR_INTERVAL_INDEX,250);
         assert_eq!(state.selected.intervals[ARMOR_INTERVAL_INDEX],2000);
+    }
+    #[test] fn character_switch_resume_is_opt_in_and_round_trips(){
+        let legacy="[assists]\nhealth=true\n";
+        let initial=parse(legacy).unwrap().assists;
+        assert!(!initial.resume_on_switch);
+        let mut state=ProfileState::new(initial);
+        state.writable=true;
+        assert!(state.flip_resume_on_switch());
+        assert_eq!(state.selected.mask,initial.mask);
+        assert!(state.pending.is_none());
+        let data=rewrite_profile(legacy,state.selected).unwrap();
+        assert_eq!(parse(&data).unwrap().assists,state.selected);
+        assert_eq!(rewrite_profile(&data,state.selected).unwrap(),data);
+        assert!(data.contains("resume_on_switch = true"));
+        state.selected.auto_sync=true;
+        assert!(!state.flip_resume_on_switch());
+        assert!(!state.pending.unwrap().resume_on_switch);
+        assert!(parse("[assists]\nresume_on_switch=maybe").is_err());
+        assert!(parse("[assists]\nresume_on_switch=true\nresume_on_switch=false").is_err());
     }
     #[test] fn profile_sync_tracks_explicit_choices_only(){
         let mut state=ProfileState::new(AssistProfile::default());
