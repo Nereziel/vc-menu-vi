@@ -778,22 +778,52 @@ fn set_vehicle_lock(s:&Session<'_>,p:Player,lock:bool,expected:Option<VehicleTar
         (true,false)=>"Nearby vehicle unlocked (state 1).",
     })
 }
-// Bound each automatic write to the real entry task and debounce its GUID
-// until the attempt ends. A missing target must never select a different car.
+// Require two quiet observations spanning at least one second before
+// forgetting an attempt. A single missing signal or delayed scheduler
+// turn is not proof of a new entry. Cached targets NEVER authorize writes.
+const ENTRY_QUIET:Duration=Duration::from_secs(1);
+fn quiet_expired(since:&mut Option<Instant>,now:Instant)->bool{
+    let first=*since.get_or_insert(now);
+    now.saturating_duration_since(first)>=ENTRY_QUIET
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum UnlockIssue{MissingTarget,InvalidOrDistantTarget,ChangedTarget}
+impl UnlockIssue{
+    fn label(self)->&'static str{
+        match self{
+            Self::MissingTarget=>"entry signal present but no valid task vehicle",
+            Self::InvalidOrDistantTarget=>"task vehicle invalid or outside action range",
+            Self::ChangedTarget=>"task target changed during validation",
+        }
+    }
+}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub(crate) enum UnlockAttempt{
-    #[default] Idle,
-    Unresolved,
-    Handled(Guid),
+pub(crate) struct UnlockAttempt{
+    handled:Option<Guid>,issue:Option<UnlockIssue>,quiet_since:Option<Instant>,
 }
 impl UnlockAttempt{
-    fn unresolved(self,p:Player)->Self{
-        if self==Self::Idle{
-            crate::experiments::note(format!("Auto unlock: {} attempted vehicle entry but no valid entry target was available.",p.name()));
-            Self::Unresolved
-        }else{self}
+    pub(crate) fn confirmed(v:Guid)->Self{Self{handled:Some(v),..Self::default()}}
+    fn unresolved(mut self,p:Player,issue:UnlockIssue,signal:UnlockSignal)->Self{
+        if self.issue!=Some(issue){
+            crate::experiments::note(format!("Auto unlock: {} {signal:?}: {}.",p.name(),issue.label()));
+        }
+        self.issue=Some(issue);
+        self.quiet_since=None;
+        self
     }
-    fn handled(self,v:Guid)->bool{self==Self::Handled(v)}
+    fn signal_seen(mut self)->Self{
+        self.quiet_since=None;
+        self
+    }
+    fn observed(mut self)->Self{
+        self.issue=None;
+        self.signal_seen()
+    }
+    fn quiet(mut self,now:Instant)->Self{
+        if self.handled.is_none()&&self.issue.is_none(){return Self::default();}
+        if quiet_expired(&mut self.quiet_since,now){Self::default()}else{self}
+    }
+    fn handled(self,v:Guid)->bool{self.handled==Some(v)}
 }
 fn entry_vehicle_args(p:Player)->[u64;3]{
     let [a,b]=p.ped.0;
@@ -825,28 +855,35 @@ pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)
     s.preflight(AUTO_UNLOCK_REQUIRED)?;
     s.check_player(p)?;
     if !config::get().nearby_vehicle_lock{return Err("Nearby vehicle locking disabled in INI.");}
-    let Some(signal)=unlock_signal(s,p)?else{return Ok(UnlockAttempt::Idle);};
+    let Some(signal)=unlock_signal(s,p)?else{return Ok(attempt.quiet(Instant::now()));};
     // Unlike the manual lock action, an actual entry transition is expected.
     // Still refuse an already occupied vehicle or a dead/changed protagonist.
-    if occupied_target(s,p)?.is_some(){return Ok(UnlockAttempt::Idle);}
+    if occupied_target(s,p)?.is_some(){return Ok(attempt.quiet(Instant::now()));}
+    // An intervening positive entry observation breaks the quiet period,
+    // including when the signal disappears again during revalidation.
+    let attempt=attempt.signal_seen();
     let Some(v)=vehicle_candidate(s,ENTERING_VEHICLE,&entry_vehicle_args(p))?
-        else{return Ok(attempt.unresolved(p));};
-    if attempt.handled(v){return Ok(attempt);}
+        else{return Ok(attempt.unresolved(p,UnlockIssue::MissingTarget,signal));};
+    if attempt.handled(v){return Ok(attempt.observed());}
     let radius=config::get().nearby_vehicle_radius_m;
-    if !entry_vehicle_in_range(s,p,v,radius)?{return Ok(attempt.unresolved(p));}
+    if !entry_vehicle_in_range(s,p,v,radius)?{
+        return Ok(attempt.unresolved(p,UnlockIssue::InvalidOrDistantTarget,signal));
+    }
     let observed=s.scalar(LOCK_GET,&v.0)?;
-    if !signal.needs_unlock(observed){return Ok(UnlockAttempt::Idle);}
+    if !signal.needs_unlock(observed){return Ok(attempt.observed());}
     s.check_player(p)?;
-    let Some(signal)=unlock_signal(s,p)?else{return Ok(UnlockAttempt::Idle);};
-    if occupied_target(s,p)?.is_some(){return Ok(UnlockAttempt::Idle);}
-    if vehicle_candidate(s,ENTERING_VEHICLE,&entry_vehicle_args(p))?!=Some(v)
-        ||!entry_vehicle_in_range(s,p,v,radius)?{
-        return Ok(attempt.unresolved(p));
+    let Some(signal)=unlock_signal(s,p)?else{return Ok(attempt.quiet(Instant::now()));};
+    if occupied_target(s,p)?.is_some(){return Ok(attempt.quiet(Instant::now()));}
+    if vehicle_candidate(s,ENTERING_VEHICLE,&entry_vehicle_args(p))?!=Some(v){
+        return Ok(attempt.unresolved(p,UnlockIssue::ChangedTarget,signal));
+    }
+    if !entry_vehicle_in_range(s,p,v,radius)?{
+        return Ok(attempt.unresolved(p,UnlockIssue::InvalidOrDistantTarget,signal));
     }
     // A previous paired alarm/key step or the game can change the lock
     // state. Check it again with the fresh entry signal before any write.
     let before=s.scalar(LOCK_GET,&v.0)?;
-    if !signal.needs_unlock(before){return Ok(UnlockAttempt::Idle);}
+    if !signal.needs_unlock(before){return Ok(attempt.observed());}
     s.check_player(p)?;
     if crate::native::assist_stop_pending(){return Ok(attempt);}
     let [a,b]=v.0;
@@ -862,7 +899,7 @@ pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)
     if after!=1{return Err("Automatic door unlock readback differs.");}
     invalidate_protection();
     invalidate_vehicle_status();
-    Ok(UnlockAttempt::Handled(v))
+    Ok(UnlockAttempt::confirmed(v))
 }
 // Entry assists accept a real entry task or a confirmed occupied vehicle.
 // Access-requirement edits only accept the driver when already seated.
@@ -883,10 +920,15 @@ fn entry_assist_target(s:&Session<'_>,p:Player,driver_only:bool)->Result<Option<
 // continuously observed vehicle starts sounding. No permanent write loop.
 const ALARM_MAX_REQUESTS:u8=2;
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub(crate) struct AlarmAttempt{vehicle:Option<Guid>,requests:u8}
+pub(crate) struct AlarmAttempt{vehicle:Option<Guid>,requests:u8,quiet_since:Option<Instant>}
 impl AlarmAttempt{
     pub(crate) fn for_vehicle(self,v:Guid)->Self{
-        if self.vehicle==Some(v){self}else{Self{vehicle:Some(v),requests:0}}
+        if self.vehicle==Some(v){Self{quiet_since:None,..self}}
+        else{Self{vehicle:Some(v),..Self::default()}}
+    }
+    fn quiet(mut self,now:Instant)->Self{
+        if self.vehicle.is_none(){return Self::default();}
+        if quiet_expired(&mut self.quiet_since,now){Self::default()}else{self}
     }
     fn should_disarm(self,active:bool)->Result<bool,&'static str>{
         if self.requests==0{return Ok(true);}
@@ -898,11 +940,15 @@ impl AlarmAttempt{
 pub(crate) fn auto_unalarm_attempt(s:&Session<'_>,p:Player,previous:AlarmAttempt)->Result<AlarmAttempt,&'static str>{
     s.preflight(AUTO_ALARM_REQUIRED)?;
     s.check_player(p)?;
-    let Some(v)=entry_assist_target(s,p,false)?else{return Ok(AlarmAttempt::default());};
+    let Some(v)=entry_assist_target(s,p,false)?else{return Ok(previous.quiet(Instant::now()));};
     let mut attempt=previous.for_vehicle(v);
     let before=s.flag(ALARM_GET,&v.0)?;
     if !attempt.should_disarm(before)?{return Ok(attempt);}
-    if entry_assist_target(s,p,false)?!=Some(v){return Ok(previous);}
+    if entry_assist_target(s,p,false)?!=Some(v){
+        // A live target was observed this turn, but not confirmed twice.
+        // Preserve the last request record and break the quiet period.
+        return Ok(AlarmAttempt{quiet_since:None,..previous});
+    }
     // Re-read before the corrective request in case the game has already
     // stopped the alarm. The first request remains preventive.
     if attempt.requests!=0&&!s.flag(ALARM_GET,&v.0)?{return Ok(attempt);}
@@ -2143,12 +2189,14 @@ mod tests{
         let p=Player{ped:Guid([12,34]),index:0,character:0x2FE5AF54};
         let v=Guid([56,78]);
         assert_eq!(entry_vehicle_args(p),[12,34,0]);
-        assert_eq!(UnlockAttempt::default(),UnlockAttempt::Idle);
-        assert!(UnlockAttempt::Handled(v).handled(v));
-        assert!(!UnlockAttempt::Handled(v).handled(Guid([90,12])));
-        assert!(!UnlockAttempt::Idle.handled(v));
-        assert_eq!(UnlockAttempt::Handled(v).unresolved(p),UnlockAttempt::Handled(v));
-        assert_eq!(UnlockAttempt::Unresolved.unresolved(p),UnlockAttempt::Unresolved);
+        let attempt=UnlockAttempt::confirmed(v);
+        assert!(attempt.handled(v));
+        assert!(!attempt.handled(Guid([90,12])));
+        assert!(!UnlockAttempt::default().handled(v));
+        let missing=attempt.unresolved(p,UnlockIssue::MissingTarget,UnlockSignal::LockedAttempt);
+        assert!(missing.handled(v));
+        assert_eq!(missing.issue,Some(UnlockIssue::MissingTarget));
+        assert_eq!(missing.unresolved(p,UnlockIssue::MissingTarget,UnlockSignal::LockedAttempt),missing);
         assert!(AUTO_UNLOCK_REQUIRED.contains(&TRY_LOCKED_VEHICLE));
         assert!(AUTO_UNLOCK_REQUIRED.contains(&ENTERING_VEHICLE));
         assert!(AUTO_UNLOCK_REQUIRED.contains(&LOCK_GET));
@@ -2158,6 +2206,28 @@ mod tests{
         assert!(!AUTO_UNLOCK_REQUIRED.contains(&ALARM_SET));
         let cfg=config::Settings{nearby_vehicle_lock:false,..config::Settings::default()};
         assert!(!Action::ToggleAssist(assist::Mode::VehicleUnlock).allowed(cfg));
+    }
+    #[test] fn short_entry_signal_gaps_do_not_rearm_unlock_or_alarm(){
+        let now=Instant::now();
+        let v=Guid([1,2]);
+        let unlock=UnlockAttempt::confirmed(v);
+        let once=unlock.quiet(now);
+        assert!(once.handled(v));
+        assert!(once.quiet(now+Duration::from_millis(999)).handled(v));
+        // A later positive observation is not a second quiet sample,
+        // even after a long scheduling gap.
+        assert_eq!(once.observed(),unlock);
+        assert!(once.signal_seen().quiet(now+ENTRY_QUIET).handled(v));
+        assert_eq!(once.quiet(now+ENTRY_QUIET),UnlockAttempt::default());
+        let mut alarm=AlarmAttempt::default().for_vehicle(v);
+        alarm.requests=ALARM_MAX_REQUESTS;
+        let once=alarm.quiet(now);
+        assert_eq!(once.requests,ALARM_MAX_REQUESTS);
+        assert_eq!(once.for_vehicle(v),alarm);
+        assert_eq!(once.quiet(now+Duration::from_millis(999)).requests,ALARM_MAX_REQUESTS);
+        assert!(once.for_vehicle(v).should_disarm(true).is_err());
+        assert_eq!(once.quiet(now+ENTRY_QUIET),AlarmAttempt::default());
+        assert_eq!(once.for_vehicle(Guid([3,4])).requests,0);
     }
     #[test] fn alarm_requests_are_bounded_per_continuously_observed_vehicle(){
         let a=Guid([1,2]);let b=Guid([3,4]);

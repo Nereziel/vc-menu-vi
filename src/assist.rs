@@ -169,7 +169,7 @@ impl Active{
         self.mask&=!mode.bit();
         self.schedule.deferred_primary&=!mode.bit();
         if mode==Mode::VehicleRepair{self.vehicle=None;}
-        if mode==Mode::VehicleUnlock{self.entry.unlock=trainer::UnlockAttempt::Idle;}
+        if mode==Mode::VehicleUnlock{self.entry.unlock=trainer::UnlockAttempt::default();}
         if mode==Mode::VehicleAlarm{self.entry.alarm=trainer::AlarmAttempt::default();}
         if mode==Mode::VehicleStart{self.entry.driver=trainer::EngineAttempt::default();}
         if mode==Mode::VehicleKeys{self.entry.keys=None;}
@@ -445,7 +445,7 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     a.schedule.sync_intervals(config::assist_intervals());
     a.mask|=mode.bit();
     if mode==Mode::VehicleRepair{a.vehicle=vehicle;}
-    if mode==Mode::VehicleUnlock{a.entry.unlock=trainer::UnlockAttempt::Idle;}
+    if mode==Mode::VehicleUnlock{a.entry.unlock=trainer::UnlockAttempt::default();}
     if mode==Mode::VehicleAlarm{a.entry.alarm=trainer::AlarmAttempt::default();}
     if mode==Mode::VehicleStart{a.entry.driver=trainer::EngineAttempt::observed(driver);}
     if mode==Mode::VehicleKeys{a.entry.keys=None;}
@@ -1185,13 +1185,13 @@ mod tests{
         let p=Player{ped:Guid([1,2]),index:0,character:1};
         let mut active=Active::new(p,now);
         active.mask=Mode::VehicleUnlock.bit()|Mode::VehicleRepair.bit();
-        active.entry.unlock=trainer::UnlockAttempt::Handled(Guid([3,4]));
+        active.entry.unlock=trainer::UnlockAttempt::confirmed(Guid([3,4]));
         let alarm=trainer::AlarmAttempt::default().for_vehicle(Guid([7,8]));
         active.entry.alarm=alarm;
         active.entry.driver=trainer::EngineAttempt::observed(Some(Guid([9,10])));
         active.vehicle=Some(Guid([5,6]));
         active.disable(Mode::VehicleUnlock);
-        assert_eq!(active.entry.unlock,trainer::UnlockAttempt::Idle);
+        assert_eq!(active.entry.unlock,trainer::UnlockAttempt::default());
         assert_eq!(active.entry.alarm,alarm);
         assert_eq!(active.entry.driver,trainer::EngineAttempt::observed(Some(Guid([9,10]))));
         assert_eq!(active.mask,Mode::VehicleRepair.bit());
