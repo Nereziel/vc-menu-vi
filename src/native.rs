@@ -336,6 +336,12 @@ impl Session<'_> {
         self.image_page(code.address,16,true) && self.image_executable(code.address)
             && read::<[u8;16]>(code.address)==Some(code.fingerprint)
     }
+    // Read-only corroboration of a published native binding. Never dispatch
+    // through the supplied RVA: the normal scanned handler remains authoritative.
+    pub(crate) fn native_at_rva(&self,hash:u64,rva:u32)->bool{
+        self.runtime.handlers.get(&hash).and_then(|h|self.runtime.address(*h))
+            .is_some_and(|address|address.checked_sub(self.runtime.image.base)==Some(rva as usize))
+    }
     pub(crate) fn preflight(&self,hashes:&[u64])->Result<(),&'static str> {
         if hashes.iter().all(|h| self.runtime.handlers.get(h)
             .is_some_and(|v|self.runtime.address(*v).is_some())) { Ok(()) }

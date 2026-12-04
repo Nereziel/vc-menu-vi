@@ -22,7 +22,7 @@ impl Mode {
     pub(crate) fn interval_label(self)->&'static str{
         match self{
             Self::Health=>"Health",Self::Stamina=>"Stamina",Self::Wanted=>"Clear wanted",
-            Self::Ammo=>"Reserve ammo",Self::Vitals=>"Body vitals",Self::VehicleRepair=>"Auto repair",
+            Self::Ammo=>"Reserve ammo",Self::Vitals=>"Armor / vitals",Self::VehicleRepair=>"Auto repair",
             Self::VehicleUnlock=>"Auto unlock",Self::VehicleAlarm=>"Auto unalarm",
             Self::VehicleStart=>"Auto start engine",Self::VehicleKeys=>"Auto clone key",
             Self::VehicleHotwire=>"Auto hotwire",Self::ArmorStock=>"Body armor stock",
@@ -31,7 +31,7 @@ impl Mode {
     pub(crate) fn label(self)->&'static str {
         match self {Self::Health=>"Auto refill health",Self::Stamina=>"Auto refill stamina",
             Self::Wanted=>"Auto clear wanted",Self::Ammo=>"Auto refill reserve ammo",
-            Self::Vitals=>"Auto refill body vitals",Self::VehicleRepair=>"Auto repair current vehicle",
+            Self::Vitals=>"Auto refill armor / vitals",Self::VehicleRepair=>"Auto repair current vehicle",
             Self::VehicleUnlock=>"Auto unlock on entry (test)",
             Self::VehicleAlarm=>"Auto unalarm (test)",Self::VehicleStart=>"Auto start engine (test)",
             Self::VehicleKeys=>"Auto clone key (test)",Self::VehicleHotwire=>"Auto hotwire (test)",Self::ArmorStock=>"Auto armor stock (test)"}
@@ -210,7 +210,7 @@ fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>,entry:&mut En
         Mode::Stamina=>trainer::execute(s,p,Action::Stamina).map(|_|()),
         Mode::Wanted=>trainer::execute(s,p,Action::ClearWanted).map(|_|()),
         Mode::Ammo=>equipment::refill_current(s,p).map(|_|()),
-        Mode::Vitals=>trainer::execute(s,p,Action::Vitals).map(|_|()),
+        Mode::Vitals=>trainer::maintain_vitals(s,p),
         Mode::ArmorStock=>crate::acquisition::armor::maintain_stock(s,p),
         Mode::VehicleRepair=>trainer::repair_vehicle(s,p,vehicle.ok_or("No pinned vehicle.")?,false),
         Mode::VehicleUnlock=>{

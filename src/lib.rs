@@ -15,6 +15,8 @@ mod equipment;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod acquisition;
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod armor_parts;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod spawn;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod vehicle_catalog;

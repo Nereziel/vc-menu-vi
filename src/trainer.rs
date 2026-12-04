@@ -161,7 +161,7 @@ impl ExtraWeather{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
-    Health,Stamina,Vitals,GrantBodyArmor,InspectBodyArmor,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
+    Health,Stamina,Vitals,InspectVitalParts,GrantBodyArmor,InspectBodyArmor,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
@@ -203,7 +203,8 @@ impl Action {
             Self::StopEngine=>"Stop engine (parked driver)",
             Self::CloseVehicleDoors=>"Close doors (stopped vehicle)",
             Self::Stamina=>"Refill stamina",
-            Self::Vitals=>"Refill body vitals",
+            Self::Vitals=>"Refill armor / vitals",
+            Self::InspectVitalParts=>"Refresh armor / vital parts",
             Self::RefillAllVitals=>"Refill health, stamina & vitals",
             Self::TestAllBuffs(true)=>"Apply all buffs (test)",
             Self::TestAllBuffs(false)=>"Remove all buffs (test)",
@@ -295,6 +296,7 @@ impl Action {
             Self::CloseVehicleDoors=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_DOORS_SHUT,VEHICLE_STOPPED,IN_AIR,SPEED],
             Self::Stamina=>&[HEALTH_GET,STAMINA_GET,STAMINA_MAX,STAMINA_SET],
             Self::Vitals=>&[HEALTH_GET,VITAL_GET,VITAL_MAX,VITAL_SET],
+            Self::InspectVitalParts=>&[HEALTH_GET,VITAL_GET,VITAL_MAX],
             Self::TestAllBuffs(_)=>BUFF_REQUIRED,
             Self::InspectFocus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET],
             Self::InspectWeapons|Self::InspectAmmoPools=>equipment::INSPECT_REQUIRED,
@@ -1661,34 +1663,14 @@ pub(crate) fn repair_vehicle(s:&Session<'_>,p:Player,v:Guid,force:bool)->Result<
     }
     Ok(())
 }
-// NativeDB identifies these as six per-ped vital records, not an armor item.
-// The game's own restore script reads each max and writes it through the setter.
+// The same six-pool ABI is independently associated with CArmourPart by
+// Project Mandy. Armor item acquisition is separate. No extra setter or loop.
 fn refill_vitals(s:&Session<'_>,p:Player)->Result<bool,&'static str>{
-    let [lo,hi]=p.ped.0;
-    let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
-    if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
-    let mut parts=[None;6];
-    for (part,out) in parts.iter_mut().enumerate(){
-        let max=s.float(VITAL_MAX,&[lo,hi,part as u64])?;
-        let current=s.float(VITAL_GET,&[lo,hi,part as u64])?;
-        // Negative sentinel values indicate an absent record.
-        if max<0.0 || current<0.0 || max==0.0{continue;}
-        if max>100_000.0 || current>100_000.0 {return Err("Body vital out of range.");}
-        *out=Some((max,current));
-    }
-    if parts.iter().all(Option::is_none){return Ok(false);}
-    for (part,value) in parts.into_iter().enumerate(){
-        let Some((max,current))=value else{continue;};
-        let tolerance=(max*0.01).max(0.01);
-        if current<max-tolerance{
-            s.check_player(p)?;
-            s.call(VITAL_SET,&[lo,hi,u64::from(max.to_bits()),part as u64],0)?;
-            if s.float(VITAL_GET,&[lo,hi,part as u64])?<max-tolerance{
-                return Err("Vital readback failed; earlier refills may have applied.");
-            }
-        }
-    }
-    Ok(true)
+    crate::armor_parts::refill(s,p,false)
+}
+pub(crate) fn maintain_vitals(s:&Session<'_>,p:Player)->Result<(),&'static str>{
+    // No currently defined part is an idle observation, not a native error.
+    crate::armor_parts::refill(s,p,true).map(|_|())
 }
 fn upright(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
     let v=vehicle(s,p)?;
@@ -1757,9 +1739,10 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             }
             Ok("Stamina verified.")
         },
+        Action::InspectVitalParts=>crate::armor_parts::inspect(s,p),
         Action::Vitals=>{
-            if refill_vitals(s,p)?{Ok("Body vitals verified.")}
-            else{Err("No readable active body vitals.")}
+            if refill_vitals(s,p)?{Ok("Defined armor/vital parts checked and refilled.")}
+            else{Ok("No defined armor/vital capacity; no write issued.")}
         },
         Action::RefillAllVitals=>{
             execute(s,p,Action::Health)?;
