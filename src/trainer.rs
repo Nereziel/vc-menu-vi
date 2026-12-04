@@ -170,7 +170,7 @@ impl ExtraWeather{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
-    Health,Stamina,Vitals,InspectVitalParts,CaptureArmorBaseline,CompareArmorBaseline,GrantBodyArmor,InspectBodyArmor,InspectFocus,CaptureFocusBaseline,CompareFocusBaseline,ClearWanted,WipeCriminalId,RefillFocus,RefillAmmo,MaxOwnedAmmo,
+    Health,Stamina,Vitals,InspectVitalParts,CaptureArmorBaseline,CompareArmorBaseline,GrantBodyArmor,InspectBodyArmor,GrantCatalogItem(u8),InspectFocus,CaptureFocusBaseline,CompareFocusBaseline,ClearWanted,WipeCriminalId,RefillFocus,RefillAmmo,MaxOwnedAmmo,
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,InspectTracker,RemoveTracker(Option<crate::extras::TrackerBinding>),
@@ -191,6 +191,7 @@ impl Action {
             Self::InspectTracker|Self::RemoveTracker(_)=>cfg.vehicle_tracker,
             Self::TestAllBuffs(_)=>cfg.buffs,
             Self::GrantBodyArmor|Self::InspectBodyArmor|Self::ToggleAssist(assist::Mode::ArmorStock)=>cfg.armor_items,
+            Self::GrantCatalogItem(_)=>cfg.inventory_items,
             Self::TestWeather(_)=>cfg.weather_extra,
             Self::Forward=>cfg.forward_teleport,
             Self::TestInfiniteClip(_)=>cfg.infinite_clip,
@@ -208,6 +209,7 @@ impl Action {
             Self::Health=>"Refill health",
             Self::GrantBodyArmor=>"Add 1 body armor (item test)",
             Self::InspectBodyArmor=>"Refresh armor stock",
+            Self::GrantCatalogItem(index)=>acquisition::armor::catalog_label(index),
             Self::InspectHealth=>"Refresh runtime health",
             Self::SetMaxHealth(..)=>"Apply maximum health and refill",
             Self::CleanPlayer=>"Clean and dry current player",
@@ -311,7 +313,7 @@ impl Action {
     pub(crate) fn required(self)->&'static [u64] {
         match self {
             Self::Health=>&[HEALTH_GET,ENTITY_HEALTH_MAX,HEALTH_SET],
-            Self::GrantBodyArmor|Self::InspectBodyArmor=>&[HEALTH_GET],
+            Self::GrantBodyArmor|Self::InspectBodyArmor|Self::GrantCatalogItem(_)=>&[HEALTH_GET],
             Self::InspectHealth=>&[HEALTH_GET,ENTITY_HEALTH_MAX],
             Self::SetMaxHealth(..)=>&[HEALTH_GET,ENTITY_HEALTH_MAX,PED_HEALTH_MAX_SET,HEALTH_SET],
             Self::CleanPlayer=>&[HEALTH_GET,PED_CLEAR_BLOOD,PED_CLEAR_DIRT,PED_CLEAR_WETNESS],
@@ -2153,6 +2155,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::AcquireWeapon(i)=>acquisition::acquire(s,p,i),
         Action::GrantBodyArmor=>acquisition::armor::grant(s,p),
         Action::InspectBodyArmor=>acquisition::armor::inspect(s,p),
+        Action::GrantCatalogItem(index)=>acquisition::armor::grant_catalog(s,p,index),
         Action::EquipWeapon(i)=>equipment::equip(s,p,i),
         Action::SpawnVehicle(i,distance)=>spawn::begin(s,p,i,distance),
         Action::CancelSpawn=>spawn::cancel(s),

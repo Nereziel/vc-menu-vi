@@ -1,4 +1,5 @@
-//! Explicit Body Armor inventory item test, not a worn-vest regen path.
+//! Explicit non-weapon inventory requests: Body Armor and a small allowlisted
+//! consumable/tool catalog. Not a worn-vest regen or capability-bit path.
 //! Pinned Scarlett 1.0.2.1 item ABI facts: VIper e05638128b3624caecafd74a8b3d2145ba6bb59a.
 //! Independent request/validation implementation; no VIper code linked or copied.
 use super::{alive,checked_owner,Owner,RESOLVE_PED,GET_INVENTORY,INVALID_TRANSACTION,BUSY,POLL_INTERVAL,POLL_LIMIT};
@@ -6,6 +7,35 @@ use crate::{config,experiments,native::{InternalCode,Player,Session,read}};
 use std::{sync::{Mutex,OnceLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 
 const BODY_ARMOR:u32=0xA4D3_299C;
+// Individual factual game item identifiers and observed pocket limits:
+// Save Garage 3f5642f, engine/consumables.py and engine/itemnames.py.
+// This runtime transaction implementation is independent. The Key Cloner
+// limit is a conservative trainer cap, not a proven game capacity.
+#[derive(Clone,Copy,Debug)]
+struct CatalogItem{hash:u32,cap:i32,label:&'static str}
+const CATALOG:[CatalogItem;9]=[
+    CatalogItem{hash:0x11B52F05,cap:3,label:"Fill Adrenaline (3)"},
+    CatalogItem{hash:0x2D06662E,cap:5,label:"Fill Zombix (5)"},
+    CatalogItem{hash:0x3C9C3511,cap:40,label:"Fill Cigarettes (40)"},
+    CatalogItem{hash:0x2C9435B6,cap:3,label:"Fill Macizo Cigars (3)"},
+    CatalogItem{hash:0xDBECA8C0,cap:2,label:"Fill Driip Vape (2)"},
+    CatalogItem{hash:0xA1DE5A95,cap:1,label:"Fill Joint (1)"},
+    CatalogItem{hash:0x06210773,cap:5,label:"Fill Vitality Manifestick (5)"},
+    CatalogItem{hash:0x38586BE1,cap:5,label:"Fill Pure Manifestick (5)"},
+    CatalogItem{hash:0x80718941,cap:1,label:"Grant Key Cloner item (test)"},
+];
+fn catalog_item(index:u8)->Option<CatalogItem>{CATALOG.get(usize::from(index)).copied()}
+pub(crate) fn catalog_label(index:u8)->&'static str{
+    catalog_item(index).map_or("Unknown inventory item",|v|v.label)
+}
+fn catalog_quantity(before:i32,cap:i32)->Option<i64>{
+    if !(0..=MAX_READ_COUNT).contains(&before)||!(1..=40).contains(&cap){return None;}
+    Some(i64::from((cap-before).max(0)))
+}
+#[derive(Clone,Copy)]
+struct CatalogJob{player:Player,owner:Owner,item:CatalogItem,before:i32,want:i32,transaction:u32,issued:Instant,last_poll:Instant}
+static CATALOG_JOB:Mutex<Option<CatalogJob>>=Mutex::new(None);
+static CATALOG_UNCERTAIN:AtomicBool=AtomicBool::new(false);
 const MAX_STOCK:i32=5;
 const AUTO_STOCK_TARGET:i32=1;
 const MAX_READ_COUNT:i32=10_000;
@@ -70,7 +100,8 @@ fn checked_entry(s:&Session<'_>,rva:u32,bytes:[u8;16],allow_leaf:bool)->Result<I
 }
 pub(super) fn prepare(s:&Session<'_>){
     let _=WORKERS.set((||{
-        if !config::get().armor_items{return Err("Armor items disabled in INI.");}
+        let cfg=config::get();
+        if !cfg.armor_items&&!cfg.inventory_items{return Err("Item grants disabled in INI.");}
         let registry=s.image_data(DEF_REGISTRY,8).ok_or("Armor item registry unavailable.")?;
         let registry_site=s.image_data(REGISTRY_SITE,7).ok_or("Armor registry reference unavailable.")?;
         if !s.image_executable(registry_site)||read::<[u8;7]>(registry_site)!=Some(REGISTRY_BYTES){
@@ -106,16 +137,17 @@ impl Workers{
         self.validate(s)?;
         checked_owner(s,p,self.resolve,self.inventory)
     }
-    fn check_definition(&self,s:&Session<'_>)->Result<(),&'static str>{
+    fn check_definition(&self,s:&Session<'_>)->Result<(),&'static str>{self.check_item_definition(s,BODY_ARMOR)}
+    fn check_item_definition(&self,s:&Session<'_>,item:u32)->Result<(),&'static str>{
         self.validate(s)?;
         let registry=read::<usize>(self.registry).filter(|v|*v>=0x10000)
             .ok_or("Armor item registry unavailable.")?;
         read::<usize>(registry).ok_or("Armor item registry unreadable.")?;
         let find:extern "system" fn(usize,u32)->usize=unsafe{std::mem::transmute(self.find.address)};
-        let record=find(registry,BODY_ARMOR);
+        let record=find(registry,item);
         let kind=record.checked_add(DEF_TYPE_OFFSET).filter(|_|record>=0x10000)
-            .and_then(read::<u32>).ok_or("Body Armor item definition unavailable.")?;
-        if kind==0||kind==u32::MAX||kind==WEAPON_TYPE{return Err("Body Armor item type invalid.");}
+            .and_then(read::<u32>).ok_or("Inventory item definition unavailable.")?;
+        if kind==0||kind==u32::MAX||kind==WEAPON_TYPE{return Err("Inventory item type invalid.");}
         Ok(())
     }
     fn query(&self,owner:Owner)->Result<(usize,usize),&'static str>{
@@ -126,12 +158,13 @@ impl Workers{
         read::<usize>(container).ok_or("Armor inventory container unreadable.")?;
         Ok((base,container))
     }
-    fn count(&self,s:&Session<'_>,owner:Owner)->Result<i32,&'static str>{
+    fn count(&self,s:&Session<'_>,owner:Owner)->Result<i32,&'static str>{self.count_item(s,owner,BODY_ARMOR)}
+    fn count_item(&self,s:&Session<'_>,owner:Owner,item:u32)->Result<i32,&'static str>{
         self.validate(s)?;
         let (query,_)=self.query(owner)?;
         let get:extern "system" fn(usize,u32)->i32=unsafe{std::mem::transmute(self.count.address)};
-        let count=get(query,BODY_ARMOR);
-        if !(0..=MAX_READ_COUNT).contains(&count){return Err("Body Armor count outside supported range.");}
+        let count=get(query,item);
+        if !(0..=MAX_READ_COUNT).contains(&count){return Err("Inventory item count outside supported range.");}
         Ok(count)
     }
 }
@@ -236,9 +269,83 @@ fn request(s:&Session<'_>,p:Player,origin:Origin)->Result<&'static str,&'static 
     *JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(Job{player:p,owner,before,transaction,issued:now,last_poll:now,origin});
     Ok("Body Armor item request accepted; waiting for inventory count.")
 }
-pub(super) fn pending()->bool{JOB.lock().unwrap_or_else(|e|e.into_inner()).is_some()}
+pub(crate) fn catalog_available(index:u8)->bool{
+    config::get().inventory_items&&catalog_item(index).is_some()&&workers().is_ok()
+        &&!super::busy()&&!CATALOG_UNCERTAIN.load(Ordering::Acquire)
+}
+pub(crate) fn grant_catalog(s:&Session<'_>,p:Player,index:u8)->Result<&'static str,&'static str>{
+    if !config::get().inventory_items{return Err("Inventory catalog disabled in INI.");}
+    if super::busy(){return Err("Inventory request pending.");}
+    if CATALOG_UNCERTAIN.load(Ordering::Acquire){return Err("Previous catalog receipt uncertain; restart required.");}
+    let item=catalog_item(index).ok_or("Item outside the allowed catalog.")?;
+    alive(s,p)?;
+    let w=workers()?;
+    let owner=w.owner(s,p)?;
+    w.check_item_definition(s,item.hash)?;
+    let before=w.count_item(s,owner,item.hash)?;
+    let amount=catalog_quantity(before,item.cap).ok_or("Invalid item count or catalog limit.")?;
+    if amount==0{
+        s.check_player(p)?;
+        return Ok("Item count already at or above the observed limit; no change.");
+    }
+    let (_,container)=w.query(owner)?;
+    if w.owner(s,p)?!=owner||w.query(owner)?.1!=container||w.count_item(s,owner,item.hash)?!=before{
+        return Err("Inventory owner or item count changed; confirm again.");
+    }
+    let invalid=read::<u32>(w.sentinel).ok_or("Inventory transaction sentinel unreadable.")?;
+    w.validate(s)?;
+    alive(s,p)?;
+    let mut transaction=invalid;
+    let flag=0u8;
+    let add:extern "system" fn(usize,*mut u32,u32,i64,u32,*const u8)=unsafe{std::mem::transmute(w.add.address)};
+    BUSY.store(true,Ordering::Release);
+    experiments::note(format!("Catalog item {:08X}: {} count={before}, request={amount}",item.hash,p.name()));
+    add(container,&mut transaction,item.hash,amount,ITEM_REASON,&flag);
+    if transaction==invalid{
+        BUSY.store(false,Ordering::Release);
+        return Err("Catalog transaction refused; item/container may be unsupported.");
+    }
+    let now=Instant::now();
+    *CATALOG_JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(CatalogJob{
+        player:p,owner,item,before,want:item.cap,transaction,issued:now,last_poll:now
+    });
+    Ok("Catalog item request accepted; waiting for count.")
+}
+fn catalog_pending()->bool{CATALOG_JOB.lock().unwrap_or_else(|e|e.into_inner()).is_some()}
+fn tick_catalog(s:&Session<'_>)->Option<String>{
+    let job={
+        let mut slot=CATALOG_JOB.lock().unwrap_or_else(|e|e.into_inner());
+        let job=slot.as_mut()?;
+        if job.last_poll.elapsed()<POLL_INTERVAL{return None;}
+        job.last_poll=Instant::now();*job
+    };
+    let result=(||->Result<Option<i32>,&'static str>{
+        let w=workers()?;
+        alive(s,job.player)?;
+        if w.owner(s,job.player)?!=job.owner{return Err("Catalog inventory owner changed.");}
+        let after=w.count_item(s,job.owner,job.item.hash)?;
+        s.check_player(job.player)?;
+        if after>=job.want{return Ok(Some(after));}
+        if job.issued.elapsed()>=POLL_LIMIT{return Err("Catalog target count not confirmed.");}
+        Ok(None)
+    })();
+    let message=match result{
+        Ok(None)=>return None,
+        Ok(Some(after))=>format!("{}: count {} -> {after}; transaction {:08X}. Item use not verified.",job.item.label,job.before,job.transaction),
+        Err(e)=>{
+            CATALOG_UNCERTAIN.store(true,Ordering::Release);
+            format!("{e} Request may still settle; no catalog retry this session.")
+        }
+    };
+    experiments::note(&message);
+    *CATALOG_JOB.lock().unwrap_or_else(|e|e.into_inner())=None;
+    BUSY.store(false,Ordering::Release);
+    Some(message)
+}
+pub(super) fn pending()->bool{catalog_pending()||JOB.lock().unwrap_or_else(|e|e.into_inner()).is_some()}
 fn confirmed(before:i32,after:i32)->bool{before.checked_add(1).is_some_and(|want|after>=want)}
 pub(super) fn tick(s:&Session<'_>)->Option<String>{
+    if catalog_pending(){return tick_catalog(s);}
     let job={
         let mut slot=JOB.lock().unwrap_or_else(|e|e.into_inner());
         let job=slot.as_mut()?;
@@ -281,6 +388,22 @@ pub(super) fn tick(s:&Session<'_>)->Option<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn catalog_is_bounded_and_never_reduces_stock(){
+        assert_eq!(CATALOG.len(),9);
+        for (i,item) in CATALOG.iter().enumerate(){
+            assert_ne!(item.hash,0);
+            assert!(!CATALOG[..i].iter().any(|old|old.hash==item.hash));
+            assert_ne!(item.hash,BODY_ARMOR);
+            assert_eq!(catalog_quantity(0,item.cap),Some(i64::from(item.cap)));
+            assert_eq!(catalog_quantity(item.cap,item.cap),Some(0));
+            assert_eq!(catalog_quantity(item.cap+1,item.cap),Some(0));
+            assert_eq!(catalog_quantity(-1,item.cap),None);
+        }
+        assert_eq!(catalog_item(8).unwrap().hash,0x80718941);
+        assert!(catalog_item(9).is_none());
+        assert_eq!(catalog_quantity(0,41),None);
+        assert_eq!(catalog_quantity(MAX_READ_COUNT+1,3),None);
+    }
     #[test] fn cached_stock_is_player_bound_and_marked_stale(){
         let now=Instant::now();
         let p=Player{ped:crate::native::Guid([1,2]),index:0,character:1};

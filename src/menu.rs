@@ -69,7 +69,7 @@ thread_local!{
 // mouse click must still belong to the exact visible foreground host.
 thread_local!{static MOUSE_HOST:Cell<usize>=const{Cell::new(0)};}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,Law,HealthEditor,BodyArmor,ArmorParts,ArmorComparison,ArmorInventory,Assists,AssistProfile,AssistSession,VehicleAssistSession,AssistIntervals,VehicleIntervals,Statistics,CapacityTools,Fitness,FitnessProgress,Cash,Vehicle,VehicleMaintenance,VehicleTracker,VehicleAssists,VehicleAssistProfile,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,WaypointManager,Equipment,AmmoPools,World,Weather,WeatherTest,Experiments,FocusTest,WeaponCatalog,VehicleSpawn,ClipTest }
+enum Page { Home,Player,Law,HealthEditor,BodyArmor,ArmorParts,ArmorComparison,ArmorInventory,InventoryItems,Consumables,Assists,AssistProfile,AssistSession,VehicleAssistSession,AssistIntervals,VehicleIntervals,Statistics,CapacityTools,Fitness,FitnessProgress,Cash,Vehicle,VehicleMaintenance,VehicleTracker,VehicleAssists,VehicleAssistProfile,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,WaypointManager,Equipment,AmmoPools,World,Weather,WeatherTest,Experiments,FocusTest,WeaponCatalog,VehicleSpawn,ClipTest }
 impl Page {
     fn protection_scope(self)->Option<trainer::ProtectionScope>{
         match self{
@@ -99,7 +99,8 @@ impl Page {
             Self::Home=>return None,
             Self::Player|Self::Statistics|Self::Vehicle|Self::Teleport|Self::Equipment|Self::World|Self::Experiments=>Self::Home,
             Self::Assists|Self::Law|Self::HealthEditor|Self::BodyArmor=>Self::Player,
-            Self::ArmorParts|Self::ArmorComparison|Self::ArmorInventory=>Self::BodyArmor,
+            Self::ArmorParts|Self::ArmorComparison|Self::ArmorInventory|Self::InventoryItems=>Self::BodyArmor,
+            Self::Consumables=>Self::InventoryItems,
             Self::AssistProfile|Self::AssistIntervals=>Self::Assists,
             Self::AssistSession=>Self::AssistProfile,
             Self::VehicleAssistSession=>Self::VehicleAssistProfile,
@@ -120,7 +121,7 @@ impl Page {
     }
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Law=>"Law / wanted",Self::VehicleTracker=>"Vehicle tracker (test)",Self::Statistics=>"Statistics",Self::CapacityTools=>"Capacity shortcuts",
-            Self::HealthEditor=>"Health / appearance",Self::BodyArmor=>"Armor / vitals",Self::ArmorParts=>"Armor / vital parts",Self::ArmorComparison=>"Armor comparison",Self::ArmorInventory=>"Armor inventory (test)",Self::Assists=>"Automatic assists",Self::AssistProfile=>"Assist preferences",Self::AssistSession|Self::VehicleAssistSession=>"Session controls",Self::AssistIntervals=>"Loop intervals",Self::VehicleIntervals=>"Vehicle loop intervals",Self::Experiments=>"Experiments / Diagnostics",Self::FocusTest=>"Special ability diagnostics",Self::WeaponCatalog=>"Weapon catalog",Self::VehicleSpawn=>"Spawn vehicle",Self::ClipTest=>"No reload test",
+            Self::HealthEditor=>"Health / appearance",Self::BodyArmor=>"Armor / vitals",Self::ArmorParts=>"Armor / vital parts",Self::ArmorComparison=>"Armor comparison",Self::ArmorInventory=>"Armor inventory (test)",Self::InventoryItems=>"Inventory & tools (test)",Self::Consumables=>"Consumables",Self::Assists=>"Automatic assists",Self::AssistProfile=>"Assist preferences",Self::AssistSession|Self::VehicleAssistSession=>"Session controls",Self::AssistIntervals=>"Loop intervals",Self::VehicleIntervals=>"Vehicle loop intervals",Self::Experiments=>"Experiments / Diagnostics",Self::FocusTest=>"Special ability diagnostics",Self::WeaponCatalog=>"Weapon catalog",Self::VehicleSpawn=>"Spawn vehicle",Self::ClipTest=>"No reload test",
             Self::Fitness=>"Fitness levels (saved)",Self::FitnessProgress=>"Fitness progress research",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance / protection",Self::VehicleAssists=>"Automatic assists",Self::VehicleAssistProfile=>"Vehicle assist preferences",Self::VehicleProtection=>"Vehicle access",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport & waypoints",Self::WaypointManager=>"Waypoint manager",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather",Self::WeatherTest=>"Extra weather (test)"}
     }
 }
@@ -137,8 +138,14 @@ const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),
     Item::Page(Page::BodyArmor),Item::Page(Page::HealthEditor),Item::Page(Page::Assists),Item::Back];
 const LAW_ROWS:&[Item]=&[Item::Action(Action::ClearWanted),Item::Action(Action::WipeCriminalId),Item::Back];
 const BODY_ARMOR:&[Item]=&[
-    Item::Page(Page::ArmorParts),Item::Page(Page::ArmorComparison),Item::Page(Page::ArmorInventory),
+    Item::Page(Page::ArmorParts),Item::Page(Page::ArmorComparison),Item::Page(Page::ArmorInventory),Item::Page(Page::InventoryItems),
     Item::Action(Action::StopAssists),Item::ExportLog,Item::Back];
+const INVENTORY_ITEMS:&[Item]=&[Item::Page(Page::Consumables),Item::Action(Action::GrantCatalogItem(8)),Item::ExportLog,Item::Back];
+const CONSUMABLES:&[Item]=&[
+    Item::Action(Action::GrantCatalogItem(0)),Item::Action(Action::GrantCatalogItem(1)),
+    Item::Action(Action::GrantCatalogItem(2)),Item::Action(Action::GrantCatalogItem(3)),
+    Item::Action(Action::GrantCatalogItem(4)),Item::Action(Action::GrantCatalogItem(5)),
+    Item::Action(Action::GrantCatalogItem(6)),Item::Action(Action::GrantCatalogItem(7)),Item::Back];
 const ARMOR_INVENTORY:&[Item]=&[
     Item::Action(Action::GrantBodyArmor),Item::Action(Action::ToggleAssist(assist::Mode::ArmorStock)),
     Item::ArmorCount,Item::Action(Action::InspectBodyArmor),Item::ArmorStatus,Item::Back];
@@ -247,6 +254,7 @@ fn page_allowed(page:Page,cfg:config::Settings)->bool{
         Page::Fitness|Page::FitnessProgress=>cfg.fitness_saved,
         Page::FocusTest=>cfg.focus,
         Page::ArmorInventory=>cfg.armor_items,
+        Page::InventoryItems|Page::Consumables=>cfg.inventory_items,
         Page::VehicleTracker=>cfg.vehicle_tracker,
         Page::VehicleSpawn=>cfg.vehicle_spawn,
         Page::ClipTest=>cfg.infinite_clip,
@@ -286,7 +294,7 @@ fn items(p:Page)->&'static [Item] {
         // category is absent. The settings cannot change after startup.
         Page::Home=>if cfg.any(){HOME}else{&HOME[..HOME.len()-1]},
         Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
-        Page::Player=>PLAYER_ROWS.get_or_init(||PLAYER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::HealthEditor=>HEALTH_EDITOR_ROWS.get_or_init(||HEALTH_EDITOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::BodyArmor=>BODY_ARMOR_ROWS.get_or_init(||BODY_ARMOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::ArmorParts=>ARMOR_PARTS,Page::ArmorComparison=>ARMOR_COMPARISON,Page::ArmorInventory=>ARMOR_INVENTORY,Page::Assists=>ASSISTS,Page::AssistProfile=>ASSIST_PROFILE,Page::AssistSession|Page::VehicleAssistSession=>ASSIST_SESSION,Page::AssistIntervals=>ASSIST_INTERVAL_ROWS.get_or_init(||ASSIST_INTERVALS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleIntervals=>VEHICLE_INTERVALS,Page::Statistics=>STAT_ROWS.get_or_init(||STATS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>MAINTENANCE_FILTERED.get_or_init(||VEHICLE_MAINTENANCE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleTracker=>VEHICLE_TRACKER,Page::Law=>LAW_FILTERED.get_or_init(||LAW_ROWS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleAssists=>VEHICLE_ASSIST_ROWS.get_or_init(||VEHICLE_ASSISTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleAssistProfile=>VEHICLE_ASSIST_PROFILE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
+        Page::Player=>PLAYER_ROWS.get_or_init(||PLAYER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::HealthEditor=>HEALTH_EDITOR_ROWS.get_or_init(||HEALTH_EDITOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::BodyArmor=>BODY_ARMOR_ROWS.get_or_init(||BODY_ARMOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::ArmorParts=>ARMOR_PARTS,Page::ArmorComparison=>ARMOR_COMPARISON,Page::ArmorInventory=>ARMOR_INVENTORY,Page::InventoryItems=>INVENTORY_ITEMS,Page::Consumables=>CONSUMABLES,Page::Assists=>ASSISTS,Page::AssistProfile=>ASSIST_PROFILE,Page::AssistSession|Page::VehicleAssistSession=>ASSIST_SESSION,Page::AssistIntervals=>ASSIST_INTERVAL_ROWS.get_or_init(||ASSIST_INTERVALS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleIntervals=>VEHICLE_INTERVALS,Page::Statistics=>STAT_ROWS.get_or_init(||STATS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>MAINTENANCE_FILTERED.get_or_init(||VEHICLE_MAINTENANCE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleTracker=>VEHICLE_TRACKER,Page::Law=>LAW_FILTERED.get_or_init(||LAW_ROWS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleAssists=>VEHICLE_ASSIST_ROWS.get_or_init(||VEHICLE_ASSISTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleAssistProfile=>VEHICLE_ASSIST_PROFILE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
         Page::FocusTest=>FOCUS_TEST,Page::WeaponCatalog=>WEAPON_ROWS.get_or_init(||WEAPON_CATALOG.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleSpawn=>VEHICLE_SPAWN,Page::ClipTest=>CLIP_TEST,
         Page::Fitness=>FITNESS,Page::FitnessProgress=>FITNESS_PROGRESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT_ROWS.get_or_init(||TELEPORT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::WaypointManager=>WAYPOINT_MANAGER,Page::Equipment=>EQUIPMENT_ROWS.get_or_init(||EQUIPMENT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER_ROWS.get_or_init(||WEATHER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::WeatherTest=>WEATHER_TEST
     }
@@ -514,7 +522,7 @@ impl Nav {
             Item::Action(a @ (Action::StopAssists|Action::PauseAssists))=>{
                 if self.row(Item::Action(a)).1{native::submit(a);}
             },
-            Item::Action(a @ (Action::WipeCriminalId|Action::RefillFocus|Action::InspectTracker|Action::SaveCurrentAssistPreset|Action::GrantBodyArmor|Action::InspectBodyArmor|Action::InspectVitalParts|Action::CaptureArmorBaseline|Action::CompareArmorBaseline|Action::InspectFocus|Action::CaptureFocusBaseline|Action::CompareFocusBaseline|Action::ToggleAssist(assist::Mode::ArmorStock)))=>{
+            Item::Action(a @ (Action::WipeCriminalId|Action::RefillFocus|Action::InspectTracker|Action::SaveCurrentAssistPreset|Action::GrantCatalogItem(_)|Action::GrantBodyArmor|Action::InspectBodyArmor|Action::InspectVitalParts|Action::CaptureArmorBaseline|Action::CompareArmorBaseline|Action::InspectFocus|Action::CaptureFocusBaseline|Action::CompareFocusBaseline|Action::ToggleAssist(assist::Mode::ArmorStock)))=>{
                 if self.row(Item::Action(a)).1{
                     if let Some(p)=self.player{native::submit_for_player(a,p);}
                 }
@@ -739,6 +747,7 @@ impl Nav {
                             Action::InspectCash=>cash::available(),Action::GrantCash(amount)=>cash::valid_amount(amount)&&cash::can_grant(),
                             Action::AcquireWeapon(index)=>acquisition::can_acquire(self.player,index),
                             Action::GrantBodyArmor=>acquisition::armor::available(),
+                            Action::GrantCatalogItem(index)=>acquisition::armor::catalog_available(index),
                             Action::InspectBodyArmor=>acquisition::armor::can_inspect(),
                             Action::CaptureArmorBaseline=>crate::armor_parts::can_capture(self.player),
                             Action::CompareArmorBaseline=>crate::armor_parts::can_compare(self.player),
@@ -1497,7 +1506,7 @@ mod config_menu_tests{
     }
     #[test] fn back_restores_submenu_entry_at_every_depth(){
         for (parent,rows) in [
-            (Page::Home,HOME),(Page::Player,PLAYER),(Page::Law,LAW_ROWS),(Page::VehicleTracker,VEHICLE_TRACKER),(Page::BodyArmor,BODY_ARMOR),(Page::ArmorParts,ARMOR_PARTS),(Page::ArmorComparison,ARMOR_COMPARISON),(Page::ArmorInventory,ARMOR_INVENTORY),(Page::Assists,ASSISTS),(Page::AssistProfile,ASSIST_PROFILE),(Page::AssistSession,ASSIST_SESSION),(Page::VehicleAssistSession,ASSIST_SESSION),(Page::AssistIntervals,ASSIST_INTERVALS),(Page::VehicleIntervals,VEHICLE_INTERVALS),(Page::Statistics,STATS),(Page::Fitness,FITNESS),
+            (Page::Home,HOME),(Page::Player,PLAYER),(Page::Law,LAW_ROWS),(Page::VehicleTracker,VEHICLE_TRACKER),(Page::BodyArmor,BODY_ARMOR),(Page::ArmorParts,ARMOR_PARTS),(Page::ArmorComparison,ARMOR_COMPARISON),(Page::ArmorInventory,ARMOR_INVENTORY),(Page::InventoryItems,INVENTORY_ITEMS),(Page::Consumables,CONSUMABLES),(Page::Assists,ASSISTS),(Page::AssistProfile,ASSIST_PROFILE),(Page::AssistSession,ASSIST_SESSION),(Page::VehicleAssistSession,ASSIST_SESSION),(Page::AssistIntervals,ASSIST_INTERVALS),(Page::VehicleIntervals,VEHICLE_INTERVALS),(Page::Statistics,STATS),(Page::Fitness,FITNESS),
             (Page::Vehicle,VEHICLE),(Page::VehicleMaintenance,VEHICLE_MAINTENANCE),(Page::VehicleAssists,VEHICLE_ASSISTS),(Page::VehicleAssistProfile,VEHICLE_ASSIST_PROFILE),(Page::VehicleProtection,VEHICLE_PROTECTION),(Page::VehicleSpawn,VEHICLE_SPAWN),
             (Page::Teleport,TELEPORT),(Page::Equipment,EQUIPMENT),
             (Page::World,WORLD),(Page::Weather,WEATHER),(Page::Experiments,EXPERIMENTS),
@@ -1704,7 +1713,7 @@ mod config_menu_tests{
         assert_eq!(row_kind(Item::AssistInterval(assist::Mode::Health)),RowKind::Adjust);
     }
     #[test] fn basic_pages_fit_window(){
-        for page in [PLAYER,LAW_ROWS,VEHICLE_TRACKER,HEALTH_EDITOR,BODY_ARMOR,ARMOR_PARTS,ARMOR_COMPARISON,ARMOR_INVENTORY,ASSISTS,ASSIST_PROFILE,ASSIST_SESSION,ASSIST_INTERVALS,VEHICLE_INTERVALS,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_ASSISTS,VEHICLE_ASSIST_PROFILE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,FITNESS,FITNESS_PROGRESS,FOCUS_TEST,TELEPORT,WAYPOINT_MANAGER,WORLD,WEATHER,WEATHER_TEST]{
+        for page in [PLAYER,LAW_ROWS,VEHICLE_TRACKER,HEALTH_EDITOR,BODY_ARMOR,ARMOR_PARTS,ARMOR_COMPARISON,ARMOR_INVENTORY,INVENTORY_ITEMS,CONSUMABLES,ASSISTS,ASSIST_PROFILE,ASSIST_SESSION,ASSIST_INTERVALS,VEHICLE_INTERVALS,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_ASSISTS,VEHICLE_ASSIST_PROFILE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,FITNESS,FITNESS_PROGRESS,FOCUS_TEST,TELEPORT,WAYPOINT_MANAGER,WORLD,WEATHER,WEATHER_TEST]{
             assert!(page.len()<=MAX_ROWS);
         }
         assert!(page_allowed(Page::HealthEditor,config::Settings::default()));
@@ -1808,6 +1817,21 @@ mod config_menu_tests{
             assert_eq!(HEALTH_EDITOR.iter().filter(|i|matches!(i,Item::Action(a) if *a==action)).count(),1);
             assert!(!PLAYER.iter().any(|i|matches!(i,Item::Action(a) if *a==action)));
         }
+    }
+    #[test] fn consumable_catalog_is_separate_and_fits_the_menu(){
+        let off=config::Settings::experiments_off();
+        let on=config::Settings{inventory_items:true,..off};
+        assert_eq!(Page::InventoryItems.parent(),Some(Page::BodyArmor));
+        assert_eq!(Page::Consumables.parent(),Some(Page::InventoryItems));
+        assert!(!page_allowed(Page::InventoryItems,off)&&page_allowed(Page::InventoryItems,on));
+        assert!(!page_allowed(Page::ArmorInventory,on));
+        assert_eq!(CONSUMABLES.len(),MAX_ROWS);
+        for i in 0..8{
+            assert_eq!(CONSUMABLES.iter().filter(|row|matches!(row,Item::Action(Action::GrantCatalogItem(n)) if *n==i)).count(),1);
+            assert!(!visible(Item::Action(Action::GrantCatalogItem(i)),off));
+            assert!(visible(Item::Action(Action::GrantCatalogItem(i)),on));
+        }
+        assert!(INVENTORY_ITEMS.iter().any(|row|matches!(row,Item::Action(Action::GrantCatalogItem(8)))));
     }
     #[test] fn new_optional_tools_have_single_menu_locations(){
         let off=config::Settings::experiments_off();

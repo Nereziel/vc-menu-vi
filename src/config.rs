@@ -100,6 +100,7 @@ pub(crate) struct Settings {
     pub armor_items:bool,
     pub crime_wipe:bool,
     pub vehicle_tracker:bool,
+    pub inventory_items:bool,
     pub weather_extra:bool,
     pub diagnostics:bool,
 }
@@ -109,7 +110,7 @@ impl Default for Settings {
             capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
             repeat_interval_ms:75,double_confirm_weapon:true,double_confirm_spawn:true,confirmation_timeout_ms:5000,keys:DEFAULT_KEYS,fitness_saved:true,
             focus:false,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
-            vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,nearby_vehicle_radius_m:6,buffs:true,armor_items:false,crime_wipe:false,vehicle_tracker:false,weather_extra:false,diagnostics:true}
+            vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,nearby_vehicle_radius_m:6,buffs:true,armor_items:false,crime_wipe:false,vehicle_tracker:false,inventory_items:false,weather_extra:false,diagnostics:true}
     }
 }
 impl Settings {
@@ -166,7 +167,7 @@ fn parse(data:&str)->Result<Settings,String>{
             (16,"auto_sync")=>31,
             (1,"armor_items")=>52,
             (16,"resume_on_switch")=>53,
-            (1,"crime_wipe")=>54,(1,"vehicle_tracker")=>55,
+            (1,"crime_wipe")=>54,(1,"vehicle_tracker")=>55,(1,"inventory_items")=>56,
             (16,name)=>ASSIST_KEYS.iter().position(|&k|k==name).map(|i|32+i)
                 .or_else(||INTERVAL_KEYS.iter().position(|&k|k==name).map(|i|40+i))
                 .ok_or_else(||err("unknown saved assist or interval"))?,
@@ -219,7 +220,7 @@ fn parse(data:&str)->Result<Settings,String>{
                 .ok_or_else(||err("assist interval outside supported range (armor stock: 2000..30000 ms; others: 250..30000 ms)"))?,
             52=>settings.armor_items=boolean()?,
             53=>settings.assists.resume_on_switch=boolean()?,
-            54=>settings.crime_wipe=boolean()?,55=>settings.vehicle_tracker=boolean()?,
+            54=>settings.crime_wipe=boolean()?,55=>settings.vehicle_tracker=boolean()?,56=>settings.inventory_items=boolean()?,
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -556,6 +557,13 @@ mod tests{
         assert!(parse("[experiments]\narmor_items=true").unwrap().armor_items);
         assert!(parse("[experiments]\narmor_items=true\narmor_items=false").is_err());
         assert!(!fail("bad").settings.armor_items);
+    }
+    #[test] fn catalog_is_independent_of_armor_and_off_by_default(){
+        assert!(!Settings::default().inventory_items);
+        let s=parse("[experiments]\ninventory_items=true").unwrap();
+        assert!(s.inventory_items&&!s.armor_items);
+        assert!(!fail("bad").settings.inventory_items);
+        assert!(parse("[experiments]\ninventory_items=true\ninventory_items=false").is_err());
     }
     #[test] fn law_and_tracker_tools_are_independent_opt_ins(){
         let default=Settings::default();
