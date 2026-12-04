@@ -1398,8 +1398,8 @@ mod config_menu_tests{
         assert!(matches!(VEHICLE_PROTECTION[6],Item::Action(Action::SuppressVehicleAlarm(None))));
         assert_eq!(VEHICLE.len(),MAX_ROWS);
         assert_eq!(return_selection(VEHICLE,Page::VehicleAssists),4);
-        assert!(VEHICLE_ASSISTS.contains(&Item::Action(Action::StopAssists)));
-        assert!(VEHICLE_ASSISTS.contains(&Item::ExportLog));
+        assert!(VEHICLE_ASSISTS.iter().any(|i|matches!(i,Item::Action(Action::StopAssists))));
+        assert!(VEHICLE_ASSISTS.iter().any(|i|matches!(i,Item::ExportLog)));
         assert_eq!(VEHICLE_ASSISTS.len(),MAX_ROWS);
         for mode in [assist::Mode::VehicleUnlock,assist::Mode::VehicleAlarm,assist::Mode::VehicleKeys,assist::Mode::VehicleHotwire,assist::Mode::VehicleStart,assist::Mode::VehicleRepair]{
             assert_eq!(VEHICLE_ASSISTS.iter().filter(|i|matches!(i,Item::Action(Action::ToggleAssist(m)) if *m==mode)).count(),1);

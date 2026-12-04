@@ -112,7 +112,7 @@ impl Schedule{
 }
 #[derive(Clone,Copy,Default)]
 struct EntryState{
-    unlock:trainer::UnlockAttempt,alarm:Option<Guid>,driver:Option<Guid>,keys:Option<Guid>,hotwire:Option<Guid>,
+    unlock:trainer::UnlockAttempt,alarm:trainer::AlarmAttempt,driver:trainer::EngineAttempt,keys:Option<Guid>,hotwire:Option<Guid>,
 }
 #[derive(Clone,Copy)]
 struct Active {
@@ -127,8 +127,8 @@ impl Active{
         self.mask&=!mode.bit();
         if mode==Mode::VehicleRepair{self.vehicle=None;}
         if mode==Mode::VehicleUnlock{self.entry.unlock=trainer::UnlockAttempt::Idle;}
-        if mode==Mode::VehicleAlarm{self.entry.alarm=None;}
-        if mode==Mode::VehicleStart{self.entry.driver=None;}
+        if mode==Mode::VehicleAlarm{self.entry.alarm=trainer::AlarmAttempt::default();}
+        if mode==Mode::VehicleStart{self.entry.driver=trainer::EngineAttempt::default();}
         if mode==Mode::VehicleKeys{self.entry.keys=None;}
         if mode==Mode::VehicleHotwire{self.entry.hotwire=None;}
     }
@@ -274,8 +274,8 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     a.mask|=mode.bit();
     if mode==Mode::VehicleRepair{a.vehicle=vehicle;}
     if mode==Mode::VehicleUnlock{a.entry.unlock=trainer::UnlockAttempt::Idle;}
-    if mode==Mode::VehicleAlarm{a.entry.alarm=None;}
-    if mode==Mode::VehicleStart{a.entry.driver=driver;}
+    if mode==Mode::VehicleAlarm{a.entry.alarm=trainer::AlarmAttempt::default();}
+    if mode==Mode::VehicleStart{a.entry.driver=trainer::EngineAttempt::observed(driver);}
     if mode==Mode::VehicleKeys{a.entry.keys=None;}
     if mode==Mode::VehicleHotwire{a.entry.hotwire=None;}
     a.last_tick=now;
@@ -646,21 +646,22 @@ mod tests{
         let mut active=Active::new(p,now);
         active.mask=Mode::VehicleUnlock.bit()|Mode::VehicleRepair.bit();
         active.entry.unlock=trainer::UnlockAttempt::Handled(Guid([3,4]));
-        active.entry.alarm=Some(Guid([7,8]));
-        active.entry.driver=Some(Guid([9,10]));
+        let alarm=trainer::AlarmAttempt::default().for_vehicle(Guid([7,8]));
+        active.entry.alarm=alarm;
+        active.entry.driver=trainer::EngineAttempt::observed(Some(Guid([9,10])));
         active.vehicle=Some(Guid([5,6]));
         active.disable(Mode::VehicleUnlock);
         assert_eq!(active.entry.unlock,trainer::UnlockAttempt::Idle);
-        assert_eq!(active.entry.alarm,Some(Guid([7,8])));
-        assert_eq!(active.entry.driver,Some(Guid([9,10])));
+        assert_eq!(active.entry.alarm,alarm);
+        assert_eq!(active.entry.driver,trainer::EngineAttempt::observed(Some(Guid([9,10]))));
         assert_eq!(active.mask,Mode::VehicleRepair.bit());
         assert_eq!(active.vehicle,Some(Guid([5,6])));
         assert_eq!(reconcile_profile(Mode::VehicleUnlock.bit(),0),(Mode::VehicleUnlock.bit(),0));
         active.disable(Mode::VehicleAlarm);
-        assert_eq!(active.entry.alarm,None);
-        assert_eq!(active.entry.driver,Some(Guid([9,10])));
+        assert_eq!(active.entry.alarm,trainer::AlarmAttempt::default());
+        assert_eq!(active.entry.driver,trainer::EngineAttempt::observed(Some(Guid([9,10]))));
         active.disable(Mode::VehicleStart);
-        assert_eq!(active.entry.driver,None);
+        assert_eq!(active.entry.driver,trainer::EngineAttempt::default());
     }
     #[test] fn access_assists_are_independent_and_ordered_before_unlock_or_start(){
         let keys=Mode::VehicleKeys.bit();let hotwire=Mode::VehicleHotwire.bit();
@@ -681,7 +682,7 @@ mod tests{
         active.mask=keys|hotwire|start;
         active.entry.keys=Some(Guid([3,4]));
         active.entry.hotwire=Some(Guid([3,4]));
-        active.entry.driver=Some(Guid([3,4]));
+        active.entry.driver=trainer::EngineAttempt::observed(Some(Guid([3,4])));
         active.disable(Mode::VehicleKeys);
         assert_eq!(active.mask,hotwire|start);
         assert_eq!(active.entry.keys,None);
@@ -689,7 +690,7 @@ mod tests{
         active.disable(Mode::VehicleHotwire);
         assert_eq!(active.mask,start);
         assert_eq!(active.entry.hotwire,None);
-        assert_eq!(active.entry.driver,Some(Guid([3,4])));
+        assert_eq!(active.entry.driver,trainer::EngineAttempt::observed(Some(Guid([3,4]))));
     }
     #[test] fn active_state_is_player_bound_and_stops_after_script_stall(){
         let now=Instant::now();

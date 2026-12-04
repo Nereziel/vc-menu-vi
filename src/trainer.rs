@@ -744,17 +744,37 @@ fn entry_assist_target(s:&Session<'_>,p:Player,driver_only:bool)->Result<Option<
     let Some(v)=vehicle_candidate(s,ENTERING_VEHICLE,&entry_vehicle_args(p))?else{return Ok(None);};
     Ok(entry_vehicle_in_range(s,p,v,config::get().nearby_vehicle_radius_m)?.then_some(v))
 }
-pub(crate) fn auto_unalarm_attempt(s:&Session<'_>,p:Player,previous:Option<Guid>)->Result<Option<Guid>,&'static str>{
+// Preventive disarm plus at most one corrective request if the same
+// continuously observed vehicle starts sounding. No permanent write loop.
+const ALARM_MAX_REQUESTS:u8=2;
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) struct AlarmAttempt{vehicle:Option<Guid>,requests:u8}
+impl AlarmAttempt{
+    pub(crate) fn for_vehicle(self,v:Guid)->Self{
+        if self.vehicle==Some(v){self}else{Self{vehicle:Some(v),requests:0}}
+    }
+    fn should_disarm(self,active:bool)->Result<bool,&'static str>{
+        if self.requests==0{return Ok(true);}
+        if !active{return Ok(false);}
+        if self.requests>=ALARM_MAX_REQUESTS{return Err("Vehicle alarm active after two disarm requests.");}
+        Ok(true)
+    }
+}
+pub(crate) fn auto_unalarm_attempt(s:&Session<'_>,p:Player,previous:AlarmAttempt)->Result<AlarmAttempt,&'static str>{
     s.preflight(AUTO_ALARM_REQUIRED)?;
     s.check_player(p)?;
-    let Some(v)=entry_assist_target(s,p,false)?else{return Ok(None);};
-    if previous==Some(v){return Ok(previous);}
+    let Some(v)=entry_assist_target(s,p,false)?else{return Ok(AlarmAttempt::default());};
+    let mut attempt=previous.for_vehicle(v);
     let before=s.flag(ALARM_GET,&v.0)?;
+    if !attempt.should_disarm(before)?{return Ok(attempt);}
     if entry_assist_target(s,p,false)?!=Some(v){return Ok(previous);}
+    // Re-read before the corrective request in case the game has already
+    // stopped the alarm. The first request remains preventive.
+    if attempt.requests!=0&&!s.flag(ALARM_GET,&v.0)?{return Ok(attempt);}
     s.check_player(p)?;
     if crate::native::assist_stop_pending(){return Ok(previous);}
-    // Disarm even when inactive: activation is not the armed flag.
     s.call(ALARM_SET,&vehicle_false_args(v),0)?;
+    attempt.requests+=1;
     s.check_player(p)?;
     // The entry task can end between the request and its readback.
     // Revalidate the actual GUID without substituting a new target.
@@ -762,9 +782,10 @@ pub(crate) fn auto_unalarm_attempt(s:&Session<'_>,p:Player,previous:Option<Guid>
         return Err("Auto unalarm issued; vehicle no longer confirmed.");
     }
     let after=s.flag(ALARM_GET,&v.0)?;
-    crate::experiments::note(format!("Auto unalarm: {} target {:?} active {before} -> {after}",p.name(),v));
-    if after{return Err("Automatic alarm disable not confirmed.");}
-    Ok(Some(v))
+    crate::experiments::note(format!("Auto unalarm: {} target {:?} request {} / {} active {before} -> {after}",p.name(),v,attempt.requests,ALARM_MAX_REQUESTS));
+    // An immediate readback may precede the game update. The next normal
+    // observation checks activation again, within the same two-write cap.
+    Ok(attempt)
 }
 // The proposed key-lock getter tests two access bits, but this setter
 // changes only one. Report the observed predicate, not an actual key item
@@ -823,24 +844,55 @@ fn engine_start_args(v:Guid)->[u64;5]{
     let [a,b]=v.0;
     [a,b,1,1,0]
 }
-pub(crate) fn auto_start_attempt(s:&Session<'_>,p:Player,previous:Option<Guid>)->Result<Option<Guid>,&'static str>{
+const ENGINE_VERIFY_WINDOW:std::time::Duration=std::time::Duration::from_secs(3);
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) struct EngineAttempt{
+    vehicle:Option<Guid>,verify_until:Option<std::time::Instant>,
+}
+impl EngineAttempt{
+    pub(crate) fn observed(vehicle:Option<Guid>)->Self{Self{vehicle,verify_until:None}}
+    fn pending(v:Guid,now:std::time::Instant)->Self{
+        Self{vehicle:Some(v),verify_until:Some(now+ENGINE_VERIFY_WINDOW)}
+    }
+    fn verify(self,running:bool,now:std::time::Instant)->Result<Self,&'static str>{
+        if running{return Ok(Self::observed(self.vehicle));}
+        if self.verify_until.is_some_and(|deadline|now>=deadline){
+            return Err("Engine start not confirmed within verification window.");
+        }
+        Ok(self)
+    }
+}
+pub(crate) fn auto_start_attempt(s:&Session<'_>,p:Player,previous:EngineAttempt)->Result<EngineAttempt,&'static str>{
     s.preflight(AUTO_START_REQUIRED)?;
     let current=current_driver_vehicle(s,p)?;
-    let Some(v)=new_driver_vehicle(previous,current)else{return Ok(current);};
-    if s.flag(ENGINE_RUNNING,&v.0)?{return Ok(current);}
+    let Some(v)=current else{return Ok(EngineAttempt::default());};
+    if new_driver_vehicle(previous.vehicle,current).is_none(){
+        if previous.verify_until.is_none(){return Ok(previous);}
+        let running=s.flag(ENGINE_RUNNING,&v.0)?;
+        if current_driver_vehicle(s,p)?!=Some(v){return Ok(EngineAttempt::default());}
+        let result=previous.verify(running,std::time::Instant::now());
+        if running{
+            crate::experiments::note(format!("Auto start engine: {} target {:?} running verified",p.name(),v));
+            invalidate_vehicle_status();
+        }
+        return result;
+    }
+    if s.flag(ENGINE_RUNNING,&v.0)?{return Ok(EngineAttempt::observed(current));}
     if current_driver_vehicle(s,p)?!=Some(v){return Ok(previous);}
     s.check_player(p)?;
     if crate::native::assist_stop_pending(){return Ok(previous);}
     s.call(VEHICLE_ENGINE,&engine_start_args(v),0)?;
+    let issued=std::time::Instant::now();
     if current_driver_vehicle(s,p)?!=Some(v){
         return Err("Engine start requested; driver vehicle changed.");
     }
-    // A real engine start may settle later. Record the observed immediate
-    // state, but do not continuously force it on or retry a stalled engine.
     let running=s.flag(ENGINE_RUNNING,&v.0)?;
     crate::experiments::note(format!("Auto start engine: {} target {:?} running immediately={running}",p.name(),v));
     invalidate_vehicle_status();
-    Ok(current)
+    // Observe the result on later scheduler ticks without any repeated
+    // engine-on requests. Once verified, a manual engine stop stays stopped.
+    if running{Ok(EngineAttempt::observed(current))}
+    else{Ok(EngineAttempt::pending(v,issued))}
 }
 fn vehicle_false_args(v:Guid)->[u64;3]{
     let [a,b]=v.0;
@@ -1963,6 +2015,32 @@ mod tests{
         assert!(!AUTO_UNLOCK_REQUIRED.contains(&ALARM_SET));
         let cfg=config::Settings{nearby_vehicle_lock:false,..config::Settings::default()};
         assert!(!Action::ToggleAssist(assist::Mode::VehicleUnlock).allowed(cfg));
+    }
+    #[test] fn alarm_requests_are_bounded_per_continuously_observed_vehicle(){
+        let a=Guid([1,2]);let b=Guid([3,4]);
+        let mut attempt=AlarmAttempt::default().for_vehicle(a);
+        assert_eq!(attempt.should_disarm(false),Ok(true));
+        attempt.requests=1;
+        assert_eq!(attempt.for_vehicle(a),attempt);
+        assert_eq!(attempt.should_disarm(false),Ok(false));
+        assert_eq!(attempt.should_disarm(true),Ok(true));
+        attempt.requests=ALARM_MAX_REQUESTS;
+        assert_eq!(attempt.should_disarm(false),Ok(false));
+        assert!(attempt.should_disarm(true).is_err());
+        assert_eq!(attempt.for_vehicle(b).requests,0);
+        assert_eq!(AlarmAttempt::default().for_vehicle(a).requests,0);
+    }
+    #[test] fn delayed_engine_confirmation_does_not_schedule_a_second_start(){
+        let now=std::time::Instant::now();
+        let v=Guid([1,2]);
+        let observed=EngineAttempt::observed(Some(v));
+        let pending=EngineAttempt::pending(v,now);
+        assert_eq!(pending.verify(false,now),Ok(pending));
+        assert_eq!(pending.verify(true,now),Ok(observed));
+        assert!(pending.verify(false,now+ENGINE_VERIFY_WINDOW).is_err());
+        assert_eq!(observed.verify(false,now+ENGINE_VERIFY_WINDOW),Ok(observed));
+        assert_eq!(new_driver_vehicle(pending.vehicle,Some(v)),None);
+        assert_eq!(EngineAttempt::default().vehicle,None);
     }
     #[test] fn independent_entry_assists_use_confirmed_targets_and_driver_transitions(){
         let a=Guid([1,2]);let b=Guid([3,4]);
