@@ -67,15 +67,29 @@ fn entry_prerequisites(work:Work,mask:u16)->[Option<Mode>;2]{
     };
     modes.map(|m|m.filter(|mode|mask&mode.bit()!=0))
 }
-// One bounded native-work slot, with independent per-mode deadlines. The
-// rotating cursor skips modes not due, and never catches up missed periods.
+// One bounded native-work slot, with independent per-mode deadlines.
+// Alternate time-sensitive entry work and ordinary maintenance when both
+// are due. Each lane has its own rotating cursor; idle lanes lend their
+// slot to the other. No extra thread, shorter spacing or catch-up burst.
 #[derive(Clone,Copy)]
 struct Schedule{
-    due:[Instant;MODES.len()],cursor:usize,not_before:Instant,next_alive:Instant,
+    due:[Instant;MODES.len()],cursor:usize,entry_cursor:usize,prefer_entry:bool,
+    not_before:Instant,next_alive:Instant,
 }
 impl Schedule{
     fn new(now:Instant)->Self{
-        Self{due:[now;MODES.len()],cursor:0,not_before:now,next_alive:now}
+        Self{due:[now;MODES.len()],cursor:0,entry_cursor:0,prefer_entry:true,not_before:now,next_alive:now}
+    }
+    fn due_in_lane(&self,mask:u16,now:Instant,entry:bool)->Option<(usize,Mode)>{
+        let cursor=if entry{self.entry_cursor}else{self.cursor};
+        for offset in 0..MODES.len(){
+            let i=(cursor+offset)%MODES.len();
+            let mode=MODES[i];
+            if mode.entry_mode()==entry&&mask&mode.bit()!=0&&now>=self.due[i]{
+                return Some((i,mode));
+            }
+        }
+        None
     }
     fn plan(&mut self,mask:u16,now:Instant,paused:bool)->Option<Work>{
         if paused{
@@ -83,13 +97,13 @@ impl Schedule{
             return None;
         }
         if mask==0||now<self.not_before{return None;}
-        for offset in 0..MODES.len(){
-            let i=(self.cursor+offset)%MODES.len();
-            let mode=MODES[i];
-            if mask&mode.bit()!=0&&now>=self.due[i]{
-                self.cursor=(i+1)%MODES.len();
-                return Some(Work::Maintain(mode));
-            }
+        let choice=self.due_in_lane(mask,now,self.prefer_entry)
+            .or_else(||self.due_in_lane(mask,now,!self.prefer_entry));
+        if let Some((i,mode))=choice{
+            let next=(i+1)%MODES.len();
+            if mode.entry_mode(){self.entry_cursor=next;}else{self.cursor=next;}
+            self.prefer_entry=!mode.entry_mode();
+            return Some(Work::Maintain(mode));
         }
         (now>=self.next_alive).then_some(Work::Watchdog)
     }
@@ -404,10 +418,12 @@ fn restore_step(s:&Session<'_>,p:Option<Player>,now:Instant,paused:bool)->Option
         active.schedule.not_before=active.schedule.not_before.max(completed+MIN_SPACING);
         active.last_tick=completed;
     }
-    Some(match result{
+    let message=match result{
         Ok(())=>format!("Restored selected assist: {}",mode.label()),
         Err(e)=>format!("Selected {} not enabled: {e}",mode.label()),
-    })
+    };
+    crate::experiments::note(message.clone());
+    Some(message)
 }
 
 // did_work tells the dispatcher to defer passive menu sampling for just
@@ -442,7 +458,7 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
     if crate::native::assist_stop_pending(){return (true,None);}
     // Try enabled alarm/key steps before unlocking and key/hotwire steps
     // before starting. The same validated entry/driver path is used by
-    // standalone steps, and one observed GUID is handled at most once.
+    // standalone steps, with their own per-target write limits.
     let mut paired_results=[None;2];
     for (i,mode) in entry_prerequisites(work,mask).into_iter().enumerate(){
         if crate::native::assist_stop_pending(){break;}
@@ -644,15 +660,47 @@ mod tests{
         assert_eq!(s.cursor,3);
         assert_eq!(s.plan(Mode::Health.bit(),now+ms(500),false),Some(Work::Maintain(Mode::Health)));
     }
+    #[test] fn entry_lane_gets_next_slot_even_with_all_resource_modes_due(){
+        let now=Instant::now();
+        let resources=[Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,
+            Mode::Vitals,Mode::VehicleRepair].into_iter().fold(0,|mask,m|mask|m.bit());
+        let unlock=Mode::VehicleUnlock;
+        let mask=resources|unlock.bit();
+        let mut s=Schedule::new(now);
+        assert_eq!(s.plan(mask,now,false),Some(Work::Maintain(unlock)));
+        s.completed(Work::Maintain(unlock),now);
+        assert_eq!(s.plan(mask,now+ms(249),false),None);
+        let work=s.plan(mask,now+ms(250),false).unwrap();
+        assert_eq!(work,Work::Maintain(Mode::Health));
+        s.completed(work,now+ms(250));
+        assert_eq!(s.plan(mask,now+ms(500),false),Some(Work::Maintain(unlock)));
+        s.completed(Work::Maintain(unlock),now+ms(500));
+        assert_eq!(s.plan(mask,now+ms(750),false),Some(Work::Maintain(Mode::Stamina)));
+    }
+    #[test] fn unused_lane_lends_slot_and_paused_work_does_not_change_turn(){
+        let now=Instant::now();
+        let mut s=Schedule::new(now);
+        let unlock=Mode::VehicleUnlock;
+        let mask=unlock.bit()|Mode::Vitals.bit();
+        s.enabled(Mode::Vitals.bit(),now);
+        assert_eq!(s.plan(mask,now+ms(250),false),Some(Work::Maintain(unlock)));
+        s.completed(Work::Maintain(unlock),now+ms(250));
+        assert!(!s.prefer_entry);
+        assert_eq!(s.plan(mask,now+ms(500),true),None);
+        assert!(!s.prefer_entry);
+        assert_eq!(s.plan(mask,now+ms(749),false),None);
+        assert_eq!(s.plan(mask,now+ms(750),false),Some(Work::Maintain(unlock)));
+    }
     #[test] fn all_modes_get_a_turn_without_exceeding_shared_budget(){
         let now=Instant::now();
         let mut s=Schedule::new(now);
         let all=MODES.into_iter().fold(0,|mask,m|mask|m.bit());
         let mut seen=0;
-        for i in 0..MODES.len() as u64{
+        for i in 0..(MODES.len() as u64+1){
             let at=now+ms(i*250);
             let work=s.plan(all,at,false).unwrap();
             let Work::Maintain(mode)=work else{panic!("Expected due mode");};
+            assert_eq!(mode.entry_mode(),i%2==0);
             seen|=mode.bit();
             s.completed(work,at);
             assert_eq!(s.plan(all,at+ms(249),false),None);
