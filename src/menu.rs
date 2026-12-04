@@ -125,7 +125,7 @@ impl Page {
 #[derive(Clone,Copy)]
 enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,WeatherMetrics,WeatherRaw,HealthInfo,HealthTarget,ApplyHealth,SeatCurrent,SeatChoice,SeatInfo,ApplySeat,VehicleModelInfo,VehicleHealthInfo(u8),VehicleSpeedInfo,VehicleLockInfo,VehicleDamageInfo,
     Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,WaypointInfo,WaypointDistance,GoWaypoint,ClearWaypoint,
-    FocusInfo(u8),FocusContext(bool),FirearmCategory,FirearmChoice,FirearmInfo,AmmoPoolChoice,AmmoPoolInfo,ReserveTarget,ApplyReserve,MaxSelectedPool,AcquireWeapon,EquipWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
+    FocusInfo(u8),FocusContext(bool),FirearmCategory,FirearmChoice,FirearmInfo,AmmoPoolChoice,AmmoPoolInfo,ReserveTarget,ApplyReserve,MaxSelectedPool,AcquireWeapon,EquipWeapon,InventoryState,BulkAmmoStatus,CancelBulkAmmo,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
     AssistPreference(assist::Mode),AssistInterval(assist::Mode),ArmorStatus,ArmorCount,VitalProfile,VitalPart(u8),ArmorDelta(u8),AssistSessionInfo,AssistTimingInfo,ApplyAssistProfile,ResumeOnSwitch,SaveToggles,AutoSync,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
@@ -224,7 +224,8 @@ const LOCATIONS:&[Item]=&[Item::Slot,Item::SlotInfo,Item::StorageInfo,Item::Save
 const COORDINATES:&[Item]=&[Item::Action(Action::InspectPosition),Item::PositionInfo,Item::CoordStep,
     Item::CoordAxis(0),Item::CoordAxis(1),Item::GoCoordinates,Item::Action(Action::CancelTeleport),Item::Back];
 const EQUIPMENT:&[Item]=&[Item::Action(Action::RefillAmmo),Item::Action(Action::MaxOwnedAmmo),
-    Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Page(Page::AmmoPools),Item::Page(Page::WeaponCatalog),Item::Page(Page::ClipTest),Item::Back];
+    Item::Action(Action::ToggleAssist(assist::Mode::Ammo)),Item::Page(Page::AmmoPools),Item::Page(Page::WeaponCatalog),Item::Page(Page::ClipTest),
+    Item::BulkAmmoStatus,Item::CancelBulkAmmo,Item::Back];
 const AMMO_POOLS:&[Item]=&[Item::Action(Action::InspectAmmoPools),Item::AmmoPoolChoice,Item::AmmoPoolInfo,
     Item::ReserveTarget,Item::ApplyReserve,Item::MaxSelectedPool,Item::Back];
 const WORLD:&[Item]=&[Item::Action(Action::InspectClock),Item::ClockInfo,Item::ClockHour,Item::ClockMinute,
@@ -419,7 +420,7 @@ impl Nav {
             Item::SeatChoice=>self.seats.choose(d),
             Item::RankStep=>self.rank_step=(self.rank_step as i32+d).rem_euclid(stats::RANK_STEPS.len() as i32) as usize,
             Item::Level(i)=>{
-                if native::has_all(stats::FITNESS_WRITE) && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy() {
+                if native::has_all(stats::FITNESS_WRITE) && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy() {
                     if let Some((current,expected))=self.level(i) {
                         let value=(i32::from(current)+d).clamp(0,i32::from(stats::LEVEL_MAX[i as usize])) as u8;
                         self.fitness_draft[i as usize]=Some((value,expected));
@@ -461,7 +462,7 @@ impl Nav {
             Item::Slot=>self.slot=(i32::from(self.slot)+d).rem_euclid(i32::from(teleport::SLOT_COUNT)) as u8,
             Item::CoordStep=>self.coord_step=(self.coord_step as i32+d).rem_euclid(teleport::STEPS.len() as i32) as usize,
             Item::CoordAxis(i)=>{
-                if !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy(){
+                if !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy(){
                     if let Some(mut xy)=self.xy(){
                         let i=usize::from(i);
                         xy[i]=(xy[i]+d*teleport::STEPS[self.coord_step]).clamp(-teleport::XY_LIMIT,teleport::XY_LIMIT);
@@ -484,7 +485,7 @@ impl Nav {
         self.sync();
         // Stopping local assists is safe even if the protagonist changed.
         let same_row=(self.page,self.selected)==(before.0,before.1);
-        let local=same_row&&matches!(items(self.page)[self.selected],Item::Action(Action::StopAssists|Action::PauseAssists)|Item::AssistPreference(_)|Item::AssistInterval(_)|Item::ResumeOnSwitch|Item::SaveToggles|Item::AutoSync);
+        let local=same_row&&matches!(items(self.page)[self.selected],Item::Action(Action::StopAssists|Action::PauseAssists)|Item::CancelBulkAmmo|Item::AssistPreference(_)|Item::AssistInterval(_)|Item::ResumeOnSwitch|Item::SaveToggles|Item::AutoSync);
         if !same_row||(!local&&self.player!=before.2){
             self.confirmation.clear();
             native::status("Menu target changed; confirm again.");
@@ -661,7 +662,10 @@ impl Nav {
                     }
                 }
             },
-            Item::InventoryState=>{},
+            Item::InventoryState|Item::BulkAmmoStatus=>{},
+            Item::CancelBulkAmmo=>{
+                if equipment::bulk_cancellable(){native::status(equipment::request_cancel_bulk());}
+            },
             Item::ReserveTarget|Item::AmmoPoolChoice|Item::AmmoPoolInfo=>{},
             Item::ApplyReserve|Item::MaxSelectedPool=>{
                 let item=items(self.page)[self.selected];
@@ -711,7 +715,7 @@ impl Nav {
                 } else if a==Action::CancelTeleport {
                     teleport::busy()
                 } else {
-                    self.player.is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy()
+                    self.player.is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy()
                         && (a!=Action::PreviousPosition || self.player.is_some_and(teleport::has_previous))
                         && match a {Action::SelectVehicleAhead|Action::ClearVehicleSelection if self.page==Page::VehicleSeats=>config::get().nearby_vehicle_entry,
                             Action::InspectCash=>cash::available(),Action::GrantCash(amount)=>cash::valid_amount(amount)&&cash::can_grant(),
@@ -763,7 +767,7 @@ impl Nav {
                     }else{current}
                 });
                 (format!("{}: {}",stats::NAMES[index],value),
-                    native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy())
+                    native::has_all(stats::WRITE) && self.rank(i).is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy())
             },
             Item::ApplyRanks=>{
                 let edits=self.capacity_drafts();
@@ -806,7 +810,9 @@ impl Nav {
             Item::FirearmInfo=>(self.selected_weapon().map_or("No firearm selected".into(),|i|
                 if acquisition::unresolved(self.player,i){"Unconfirmed request; checking ownership".into()}
                 else{acquisition::weapon_state_label(self.player,i).into()}),false),
-            Item::InventoryState=>(equipment::equip_status().unwrap_or_else(||acquisition::state_label().into()),false),
+            Item::InventoryState=>(equipment::job_status().unwrap_or_else(||acquisition::state_label().into()),false),
+            Item::BulkAmmoStatus=>(equipment::job_status().unwrap_or_else(||"Equipment: idle".into()),false),
+            Item::CancelBulkAmmo=>("Cancel bulk ammo".into(),equipment::bulk_cancellable()),
             Item::SpawnState=>(spawn::state_label().into(),false),
             Item::VehicleCategory=>(format!("Category: {}  < >",vehicle_catalog::CATEGORIES[usize::from(self.vehicle_category)]),true),
             Item::VehicleChoice=>(format!("{} / {}: {}  < >",self.vehicle_ordinal+1,vehicle_catalog::count(self.vehicle_category),self.selected_vehicle().and_then(vehicle_catalog::get).map_or("None",|p|p.name)),true),
@@ -858,7 +864,7 @@ impl Nav {
             },
             Item::CoordStep=>(format!("Coordinate step: {} m  < >",teleport::STEPS[self.coord_step]),true),
             Item::CoordAxis(i)=>(format!("{}: {}  < >",if i==0{"X"}else{"Y"},self.xy().map_or("refresh first".into(),|xy|xy[usize::from(i)].to_string())),
-                self.xy().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy()),
+                self.xy().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy()),
             Item::GoCoordinates=>self.coord_draft.map_or(("Adjust X/Y first".into(),false),|[x,y]|
                 (format!("Teleport to {x}, {y} (ground)"),self.row(Item::Action(Action::Coordinates(x,y))).1)),
             Item::CashBalance=>(cash::balance_label(self.player),false),
@@ -883,10 +889,10 @@ impl Nav {
                     else {format!("{} / {max}",expected+1)}
                 });
                 (format!("{}: {label}",stats::LEVEL_NAMES[i as usize]),
-                    native::has_all(stats::FITNESS_WRITE) && self.level(i).is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy())
+                    native::has_all(stats::FITNESS_WRITE) && self.level(i).is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy())
             },
             Item::MaxFitness=>("Max all saved levels (test)".into(),
-                native::has_all(stats::FITNESS_WRITE) && self.all_levels().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::equip_busy()),
+                native::has_all(stats::FITNESS_WRITE) && self.all_levels().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy()),
             Item::AssistPreference(mode)=>(format!("{}: {}",mode.label(),if assist::preferred(mode){"ON"}else{"OFF"}),true),
             Item::AssistInterval(mode)=>(format!("{}: {} ms  < >",mode.interval_label(),config::assist_intervals()[mode.index()]),true),
             Item::ArmorStatus=>(acquisition::armor::stock_status(self.player).into(),false),
@@ -1030,7 +1036,7 @@ fn row_kind(item:Item)->RowKind{
         Item::VehicleModelInfo|Item::VehicleHealthInfo(_)|Item::VehicleSpeedInfo|Item::VehicleLockInfo|
         Item::VehicleDamageInfo|Item::SlotInfo|Item::StorageInfo|Item::PositionInfo|
         Item::WaypointInfo|Item::WaypointDistance|Item::FocusInfo(_)|Item::FocusContext(_)|Item::FirearmInfo|
-        Item::AmmoPoolInfo|Item::InventoryState|Item::SpawnState|Item::ArmorStatus|Item::ArmorCount|Item::VitalProfile|Item::VitalPart(_)|Item::ArmorDelta(_)|Item::AssistSessionInfo|Item::AssistTimingInfo=>RowKind::Info,
+        Item::AmmoPoolInfo|Item::InventoryState|Item::BulkAmmoStatus|Item::SpawnState|Item::ArmorStatus|Item::ArmorCount|Item::VitalProfile|Item::VitalPart(_)|Item::ArmorDelta(_)|Item::AssistSessionInfo|Item::AssistTimingInfo=>RowKind::Info,
         _=>RowKind::Action,
     }
 }
@@ -1706,6 +1712,13 @@ mod config_menu_tests{
         assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,diag)).count(),2);
         let all=config::Settings{fitness_saved:true,focus:true,infinite_clip:true,weapon_acquisition:true,diagnostics:true,..off};
         assert_eq!(EXPERIMENTS.iter().filter(|&&i|visible(i,all)).count(),3);
+    }
+    #[test] fn bulk_ammo_progress_and_cancel_are_separate_menu_rows(){
+        assert_eq!(EQUIPMENT.iter().filter(|i|matches!(i,Item::BulkAmmoStatus)).count(),1);
+        assert_eq!(EQUIPMENT.iter().filter(|i|matches!(i,Item::CancelBulkAmmo)).count(),1);
+        assert_eq!(row_kind(Item::BulkAmmoStatus),RowKind::Info);
+        assert_eq!(row_kind(Item::CancelBulkAmmo),RowKind::Action);
+        assert!(EQUIPMENT.iter().any(|i|matches!(i,Item::Action(Action::MaxOwnedAmmo))));
     }
     #[test] fn regular_weapon_catalog_retains_equip_when_acquisition_disabled(){
         let on=config::Settings::experiments_off();

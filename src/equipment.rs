@@ -111,28 +111,6 @@ fn current(s:&Session<'_>,p:Player,ammo:u32)->Result<i32,&'static str>{
     if !(0..=1_000_000).contains(&amount){return Err("Invalid reserve ammo readback.");}
     Ok(amount)
 }
-pub(crate) fn max_owned(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
-    s.preflight(REQUIRED)?;
-    alive(s,p)?;
-    invalidate();
-    // Reuse the live ownership scan as the ammo browser's topology instead
-    // of discarding it and scanning the entire catalog again on entry.
-    let mut scan=Scan::new();
-    scan_range(s,p,&mut scan,GUNS.len())?;
-    let at=Instant::now();
-    let targets=targets_from_states(&scan.states);
-    if targets.is_empty(){return Err("No owned catalog firearms with readable ammo capacity.");}
-    apply_targets(s,p,&targets)?;
-    read_amounts(s,p,&mut scan.states)?;
-    let pools=pool_samples(&scan.states);
-    if targets.iter().any(|t|!pools.iter().any(|v|v.ammo==t.ammo&&v.amount>=t.max)){
-        return Err("Final ammo pool readback differs; earlier refills may have applied.");
-    }
-    *VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(View{
-        player:p,states:scan.states,at,amounts_at:Instant::now(),
-    });
-    Ok("Readable owned ammo pools verified at capacity.")
-}
 fn current_weapon(s:&Session<'_>,p:Player)->Result<Option<u32>,&'static str>{
     let [a,b]=p.ped.0;
     let mut weapon=0u32;
@@ -186,7 +164,7 @@ fn can_equip_owned(s:&Session<'_>,p:Player,w:u32)->Result<bool,&'static str>{
     Ok(s.flag(VALID,&[u64::from(w)])?&&s.flag(GUN,&[u64::from(w)])?&&owned(s,p,w)?)
 }
 pub(crate) fn equip(s:&Session<'_>,p:Player,index:u8)->Result<&'static str,&'static str>{
-    if equip_busy(){return Err("Previous firearm selection is pending.");}
+    if busy(){return Err("Previous equipment operation is pending.");}
     s.preflight(EQUIP_REQUIRED)?;
     alive(s,p)?;
     let w=weapon_hash(index).ok_or("Unknown catalog firearm.")?;
@@ -287,13 +265,6 @@ fn raise_target_observed(s:&Session<'_>,p:Player,t:Target,minimum:i32,require_cu
         update_amount(p,t.ammo,before);
     }
     Ok(RaiseOutcome::Confirmed)
-}
-fn apply_targets(s:&Session<'_>,p:Player,targets:&[Target])->Result<&'static str,&'static str>{
-    // Validate every planned reserve before writing; overlapping ammo pools are merged.
-    for t in targets{current(s,p,t.ammo)?;}
-    for &t in targets{raise_target(s,p,t,t.max,false)?;}
-    s.check_player(p)?;
-    Ok("Readable owned ammo pools verified at capacity.")
 }
 // Unarmed, melee, invalid or unsupported weapons are skipped rather than
 // repeatedly calling an ambiguous current-weapon refill handler.
@@ -406,11 +377,190 @@ const AMOUNT_INTERVAL:Duration=Duration::from_secs(1);
 const TOPOLOGY_TTL:Duration=Duration::from_secs(30);
 const AMOUNT_TTL:Duration=Duration::from_secs(5);
 
+#[derive(Clone)]
 struct Scan{cursor:usize,states:[State;GUNS.len()]}
 impl Scan{
     fn new()->Self{Self{cursor:0,states:[State::Unknown;GUNS.len()]}}
     fn end(&self)->usize{(self.cursor+SCAN_BATCH).min(GUNS.len())}
 }
+// Explicit all-owned refill: one bounded phase per dispatcher turn.
+// No native work is performed while holding the job mutex. The UI can
+// request cancellation at any time, but cannot interrupt a running call.
+const BULK_WINDOW:Duration=Duration::from_secs(20);
+const BULK_STALL:Duration=Duration::from_secs(5);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum BulkPhase{Scan,Validate,Raise,Verify,Done}
+#[derive(Clone)]
+struct BulkJob{
+    player:Player,scan:Scan,targets:Vec<Target>,phase:BulkPhase,cursor:usize,
+    started:Instant,next:Instant,last_progress:Instant,amounts_at:Option<Instant>,
+    cancel:bool,possible_writes:bool,
+}
+impl BulkJob{
+    fn new(player:Player,now:Instant)->Self{
+        Self{player,scan:Scan::new(),targets:Vec::new(),phase:BulkPhase::Scan,cursor:0,
+            started:now,next:now+SCAN_INTERVAL,last_progress:now,amounts_at:None,
+            cancel:false,possible_writes:false}
+    }
+    fn finish_scan(&mut self)->Result<(),&'static str>{
+        if self.scan.cursor!=GUNS.len(){return Err("Ammo catalog scan incomplete.");}
+        self.targets=targets_from_states(&self.scan.states);
+        if self.targets.is_empty(){return Err("No owned catalog firearms with readable ammo capacity.");}
+        self.phase=BulkPhase::Validate;
+        self.cursor=0;
+        Ok(())
+    }
+    fn batch_end(&self)->usize{
+        (self.cursor+if self.phase==BulkPhase::Raise{1}else{SCAN_BATCH}).min(self.targets.len())
+    }
+    fn advance(&mut self,end:usize){
+        self.cursor=end;
+        if self.cursor==self.targets.len(){
+            self.phase=match self.phase{
+                BulkPhase::Validate=>BulkPhase::Raise,
+                BulkPhase::Raise=>BulkPhase::Verify,
+                BulkPhase::Verify=>BulkPhase::Done,
+                other=>other,
+            };
+            self.cursor=0;
+        }
+    }
+    fn timeout(&self,now:Instant)->Option<&'static str>{
+        if now.saturating_duration_since(self.started)>=BULK_WINDOW{Some("deadline expired")}
+        else if now.saturating_duration_since(self.last_progress)>=BULK_STALL{Some("script updates stalled")}
+        else{None}
+    }
+    fn label(&self)->String{
+        if self.cancel{return "Bulk ammo: cancelling".into();}
+        match self.phase{
+            BulkPhase::Scan=>format!("Bulk ammo: scan {}/{}",self.scan.cursor,GUNS.len()),
+            BulkPhase::Validate=>format!("Bulk ammo: check {}/{}",self.cursor,self.targets.len()),
+            BulkPhase::Raise=>format!("Bulk ammo: fill {}/{}",self.cursor,self.targets.len()),
+            BulkPhase::Verify=>format!("Bulk ammo: verify {}/{}",self.cursor,self.targets.len()),
+            BulkPhase::Done=>"Bulk ammo: confirmed".into(),
+        }
+    }
+    fn step(&mut self,s:&Session<'_>)->Result<(),&'static str>{
+        let p=self.player;
+        alive(s,p)?;
+        if self.phase==BulkPhase::Scan{
+            let end=self.scan.end();
+            scan_range(s,p,&mut self.scan,end)?;
+            if self.scan.cursor==GUNS.len(){self.finish_scan()?;}
+            return Ok(());
+        }
+        let end=self.batch_end();
+        if self.phase==BulkPhase::Verify&&self.amounts_at.is_none(){
+            self.amounts_at=Some(Instant::now());
+        }
+        for i in self.cursor..end{
+            let t=self.targets[i];
+            s.check_player(p)?;
+            match self.phase{
+                BulkPhase::Validate|BulkPhase::Verify=>{
+                    if target(s,p,t.weapon)?!=Some(t){
+                        return Err("Owned firearm or ammo capacity changed.");
+                    }
+                    let amount=current(s,p,t.ammo)?;
+                    s.check_player(p)?;
+                    if self.phase==BulkPhase::Verify{
+                        if amount<t.max{return Err("Final ammo pool readback below requested capacity.");}
+                        set_amount(&mut self.scan.states,t.ammo,amount);
+                    }
+                },
+                BulkPhase::Raise=>{
+                    // At most one pool per turn, with the original fully
+                    // checked setter and immediate readback. A failure
+                    // after this boundary may leave a write applied.
+                    self.possible_writes=true;
+                    if !raise_target(s,p,t,t.max,false)?{
+                        return Err("Planned reserve increase skipped.");
+                    }
+                },
+                _=>return Err("Invalid bulk ammo phase."),
+            }
+        }
+        s.check_player(p)?;
+        self.advance(end);
+        Ok(())
+    }
+}
+static BULK_JOB:Mutex<Option<BulkJob>>=Mutex::new(None);
+fn bulk_busy()->bool{
+    BULK_JOB.lock().unwrap_or_else(|e|e.into_inner()).is_some()
+}
+pub(crate) fn busy()->bool{equip_busy()||bulk_busy()}
+pub(crate) fn bulk_status()->Option<String>{
+    BULK_JOB.lock().unwrap_or_else(|e|e.into_inner()).as_ref().map(BulkJob::label)
+}
+pub(crate) fn job_status()->Option<String>{
+    bulk_status().or_else(equip_status)
+}
+pub(crate) fn bulk_cancellable()->bool{
+    BULK_JOB.lock().unwrap_or_else(|e|e.into_inner()).as_ref().is_some_and(|j|!j.cancel)
+}
+pub(crate) fn request_cancel_bulk()->&'static str{
+    let mut slot=BULK_JOB.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(j)=slot.as_mut(){
+        j.cancel=true;
+        "Bulk ammo cancellation requested; completed changes remain."
+    }else{"No bulk ammo operation pending."}
+}
+pub(crate) fn max_owned(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    if busy(){return Err("Previous equipment operation is pending.");}
+    s.preflight(REQUIRED)?;
+    alive(s,p)?;
+    invalidate();
+    *BULK_JOB.lock().unwrap_or_else(|e|e.into_inner())=Some(BulkJob::new(p,Instant::now()));
+    crate::experiments::note(format!("Bulk ammo: {} started explicit catalog scan",p.name()));
+    Ok("Bulk ammo started; scanning owned catalog weapons.")
+}
+fn finish_bulk(j:BulkJob,result:Result<(),&'static str>)->String{
+    let message=match result{
+        Ok(())=>{
+            // The final verification reads each distinct pool once. Use
+            // the earliest sample times, not the end of the entire job.
+            *VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(View{
+                player:j.player,states:j.scan.states,at:j.started,
+                amounts_at:j.amounts_at.unwrap_or(j.started),
+            });
+            format!("Bulk ammo: {} planned pools verified in final pass.",j.targets.len())
+        },
+        Err(e)=>{
+            invalidate();
+            format!("Bulk ammo stopped: {e}{}",if j.possible_writes{"; earlier changes may have applied."}else{"; no refill writes issued."})
+        },
+    };
+    crate::experiments::note(format!("{} {} phase={:?} progress={}/{} elapsed_ms={}",
+        j.player.name(),message,j.phase,j.cursor,j.targets.len(),j.started.elapsed().as_millis()));
+    *BULK_JOB.lock().unwrap_or_else(|e|e.into_inner())=None;
+    message
+}
+fn tick_bulk(s:&Session<'_>)->Option<String>{
+    let mut job=BULK_JOB.lock().unwrap_or_else(|e|e.into_inner()).as_ref()?.clone();
+    let now=Instant::now();
+    if job.cancel{return Some(finish_bulk(job,Err("cancelled")));}
+    if let Some(e)=job.timeout(now){return Some(finish_bulk(job,Err(e)));}
+    if crate::native::player_snapshot()!=Some(job.player){
+        return Some(finish_bulk(job,Err("player changed or unavailable")));
+    }
+    if now<job.next{return None;}
+    if let Err(e)=job.step(s){return Some(finish_bulk(job,Err(e)));}
+    let finished=Instant::now();
+    if let Some(e)=job.timeout(finished){return Some(finish_bulk(job,Err(e)));}
+    if job.phase==BulkPhase::Done{return Some(finish_bulk(job,Ok(())));}
+    job.last_progress=finished;
+    job.next=finished+SCAN_INTERVAL;
+    // Merge any cancellation requested while the native work was running.
+    let mut slot=BULK_JOB.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(current)=slot.as_ref(){job.cancel|=current.cancel;}
+    *slot=Some(job);
+    None
+}
+pub(crate) fn tick_job(s:&Session<'_>)->Option<String>{
+    if bulk_busy(){tick_bulk(s)}else{tick_equip(s)}
+}
+
 struct AmmoBrowser{
     interest:Option<(Player,Instant)>,generation:u64,scan:Option<Scan>,next:Option<Instant>,
 }
@@ -738,6 +888,50 @@ mod tests{
             Target{ammo:5,max:100,weapon:GUNS[2].hash},
             Target{ammo:7,max:20,weapon:GUNS[3].hash},
         ]);
+    }
+    #[test] fn bulk_ammo_requires_complete_scan_and_validation_before_single_pool_writes(){
+        let now=Instant::now();
+        let p=Player{ped:crate::native::Guid([12,34]),index:0,character:1};
+        let mut j=BulkJob::new(p,now);
+        assert_eq!(j.phase,BulkPhase::Scan);
+        assert_eq!(j.next,now+SCAN_INTERVAL);
+        assert!(!j.possible_writes);
+        assert!(j.finish_scan().is_err());
+        j.scan.cursor=GUNS.len();
+        assert!(j.finish_scan().is_err());
+        for i in 0..5{j.scan.states[i]=State::Reserve(0,100,10+i as u32);}
+        j.scan.states[5]=State::Reserve(0,150,10);
+        j.finish_scan().unwrap();
+        assert_eq!(j.targets.len(),5);
+        assert_eq!(j.targets[0],Target{ammo:10,max:150,weapon:GUNS[5].hash});
+        assert_eq!(j.phase,BulkPhase::Validate);
+        assert_eq!(j.batch_end(),4);
+        j.advance(4);
+        assert_eq!(j.phase,BulkPhase::Validate);
+        assert_eq!(j.batch_end(),5);
+        j.advance(5);
+        assert_eq!((j.phase,j.cursor),(BulkPhase::Raise,0));
+        for i in 1..=5{
+            assert_eq!(j.batch_end(),i);
+            j.advance(i);
+        }
+        assert_eq!((j.phase,j.cursor),(BulkPhase::Verify,0));
+        j.advance(4);
+        assert_eq!(j.phase,BulkPhase::Verify);
+        j.advance(5);
+        assert_eq!(j.phase,BulkPhase::Done);
+    }
+    #[test] fn bulk_job_has_bounded_deadline_and_stall_guard(){
+        let now=Instant::now();
+        let p=Player{ped:crate::native::Guid([12,34]),index:0,character:1};
+        let mut j=BulkJob::new(p,now);
+        assert_eq!(j.timeout(now),None);
+        assert_eq!(j.timeout(now+BULK_STALL),Some("script updates stalled"));
+        j.last_progress=now+BULK_WINDOW-Duration::from_secs(1);
+        assert_eq!(j.timeout(j.last_progress),None);
+        assert_eq!(j.timeout(now+BULK_WINDOW),Some("deadline expired"));
+        j.cancel=true;
+        assert_eq!(j.label(),"Bulk ammo: cancelling");
     }
     #[test] fn selected_pool_uses_sampled_highest_capacity_representative(){
         let states=[

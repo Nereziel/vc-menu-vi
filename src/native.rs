@@ -455,7 +455,7 @@ fn submit_inner(action:Action,expected_player:Option<Player>) {
     }
     if is_assist_change(action)&&assist_stop_pending(){status("Stopping automatic assists; confirm again after completion.");return;}
     if !ready() || !has_all(action.required()) { status("Action unavailable: native handler missing."); return; }
-    if crate::cash::busy() || crate::acquisition::busy() || crate::equipment::equip_busy() { return; } // preserve in-flight status
+    if crate::cash::busy() || crate::acquisition::busy() || crate::equipment::busy() { return; } // preserve in-flight status
     if action==Action::CancelSpawn{
         if !crate::spawn::busy(){status("No active vehicle spawn.");return;}
         if let Ok(mut p)=PENDING.try_lock(){
@@ -550,8 +550,8 @@ extern "system" fn update_detour(collection:*mut c_void) {
             Err("Inventory transaction readback pending.")
         } else if crate::cash::busy() {
             Err("Cash reward pending; no additional action issued.")
-        } else if crate::equipment::equip_busy() {
-            Err("Firearm selection readback pending.")
+        } else if crate::equipment::busy() {
+            Err("Equipment operation pending.")
         } else if r.action==Action::CancelTeleport {
             crate::teleport::cancel(&session)
         } else if r.queued.elapsed()>Duration::from_secs(2) {
@@ -569,14 +569,14 @@ extern "system" fn update_detour(collection:*mut c_void) {
     if let Some(message)=crate::cash::tick(&session) { status(message); }
     if let Some(message)=crate::acquisition::tick(&session) { status(message); }
     if let Some(message)=crate::spawn::tick(&session) { status(message); }
-    // Remember a receipt even on the update that completes it, so no
-    // automatic work or passive native read follows a verification poll.
-    let equip_work=crate::equipment::equip_busy();
-    if let Some(message)=crate::equipment::tick_equip(&session) { status(message); }
-    // Do not maintain resources during queued actions, streaming jobs, cash,
-    // inventory transactions or explicit equip confirmation. No competing writes.
+    // Remember the equipment job even on the update that completes it,
+    // so no automatic work or passive native read follows its last batch.
+    let equipment_work=crate::equipment::busy();
+    if let Some(message)=crate::equipment::tick_job(&session) { status(message); }
+    // No competing writes during an explicit equipment job, queued action,
+    // streaming job, cash or inventory transaction.
     let pending=PENDING.try_lock().map_or(true,|p|p.is_some());
-    let foreground=had_request || pending || equip_work || crate::equipment::equip_busy() || crate::teleport::busy() || crate::cash::busy() || crate::acquisition::busy() || crate::spawn::busy();
+    let foreground=had_request || pending || equipment_work || crate::equipment::busy() || crate::teleport::busy() || crate::cash::busy() || crate::acquisition::busy() || crate::spawn::busy();
     // Clear local assist state even when a streaming/transaction job is active.
     // If a toggle was already executing when stop was requested, clear it too.
     process_stop_assists();
