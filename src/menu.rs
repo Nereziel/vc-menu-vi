@@ -837,7 +837,8 @@ impl Nav {
             Item::ApplyReserve=>(self.selected_reserve().map_or("Apply selected reserve".into(),|(_,value,_)|format!("Raise reserve to at least {value}")),
                 self.selected_reserve().is_some_and(|(ammo,value,max)|value>0&&self.selected_pool().is_some_and(|p|value>p.amount)
                     &&self.row(Item::Action(Action::RaiseAmmoPool(ammo,value,max))).1)),
-            Item::MaxSelectedPool=>("Max selected ammo type".into(),self.selected_pool().is_some_and(|p|self.row(Item::Action(Action::RaiseAmmoPool(p.ammo,p.max,p.max))).1)),
+            Item::MaxSelectedPool=>(self.selected_pool().map_or_else(||"Max selected ammo (sampled)".into(),|p|format!("Max selected ammo ({})",p.max)),
+                self.selected_pool().is_some_and(|p|self.row(Item::Action(Action::RaiseAmmoPool(p.ammo,p.max,p.max))).1)),
             Item::SaveSlot|Item::LoadSlot|Item::ClearSlot=>{
                 let (action,label)=match item {
                     Item::SaveSlot=>(Action::SavePosition(self.slot),"Save current position"),

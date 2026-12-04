@@ -111,15 +111,6 @@ fn current(s:&Session<'_>,p:Player,ammo:u32)->Result<i32,&'static str>{
     if !(0..=1_000_000).contains(&amount){return Err("Invalid reserve ammo readback.");}
     Ok(amount)
 }
-fn owned_targets(s:&Session<'_>,p:Player)->Result<Vec<Target>,&'static str>{
-    let mut targets=Vec::new();
-    for w in GUNS{
-        s.check_player(p)?;
-        if let Some(t)=target(s,p,w.hash)?{merge(&mut targets,t);}
-    }
-    s.check_player(p)?;
-    Ok(targets)
-}
 pub(crate) fn max_owned(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
     s.preflight(REQUIRED)?;
     alive(s,p)?;
@@ -609,23 +600,36 @@ pub(crate) fn sampled_pools(player:Option<Player>)->Vec<AmmoPool>{
 pub(crate) fn adjust_reserve(value:i32,max:i32,direction:i32)->i32{
     (i64::from(value)+50*i64::from(direction.signum())).clamp(0,i64::from(max.max(0))) as i32
 }
+// Resolve the same highest-capacity representative used by the sampled
+// pool, not a weapon category or an arbitrary live replacement. The
+// sample supplies only a candidate, never authority for a native write.
+fn sampled_target(states:&[State],ammo:u32,minimum:i32,expected_max:i32)->Result<Target,&'static str>{
+    let t=targets_from_states(states).into_iter().find(|t|t.ammo==ammo)
+        .ok_or("Ammo pool not in sample; refresh ammo types.")?;
+    if t.max!=expected_max||!(1..=t.max).contains(&minimum){
+        return Err("Reserve draft invalid or changed; refresh ammo types.");
+    }
+    Ok(t)
+}
 pub(crate) fn raise_pool(s:&Session<'_>,p:Player,ammo:u32,minimum:i32,expected_max:i32)->Result<&'static str,&'static str>{
     s.preflight(REQUIRED)?;
     alive(s,p)?;
-    let sampled=sampled_pools(Some(p)).into_iter().find(|pool|pool.ammo==ammo)
-        .ok_or("Ammo pool sample expired; refresh ammo types.")?;
-    if sampled.max!=expected_max||!(1..=sampled.max).contains(&minimum){
-        return Err("Reserve draft invalid or changed; refresh ammo types.");
-    }
-    // Rebuild the live ownership/capacity set so the maximum is still valid
-    // even if the representative firearm was sold or another was acquired.
-    let live=owned_targets(s,p)?.into_iter().find(|t|t.ammo==ammo);
-    let Some(t)=live.filter(|t|t.max==expected_max)else{
+    let view=view_for(Some(p)).ok_or("Ammo pool sample expired; refresh ammo types.")?;
+    let t=sampled_target(&view.states,ammo,minimum,expected_max)?;
+    // The shared write path freshly verifies validity, ownership, gun
+    // classification, exact ammo hash and exact capacity of this firearm,
+    // then reads the actual reserve before any raise. No full catalog
+    // scan or reliance on a cached current amount. A newly acquired
+    // higher-capacity firearm does not authorize raising beyond this
+    // sampled, freshly revalidated bound.
+    let result=raise_target(s,p,t,minimum,false)
+        .and_then(|_|s.check_player(p));
+    if let Err(e)=result{
+        // A changed representative or uncertain readback must not leave
+        // a stale actionable draft. The leased browser scans again.
         invalidate();
-        return Err("Ammo pool ownership or capacity changed; refresh ammo types.");
-    };
-    raise_target(s,p,t,minimum,false)?;
-    s.check_player(p)?;
+        return Err(e);
+    }
     Ok("Shared ammo pool verified at or above requested amount.")
 }
 #[cfg(test)]
@@ -734,6 +738,43 @@ mod tests{
             Target{ammo:5,max:100,weapon:GUNS[2].hash},
             Target{ammo:7,max:20,weapon:GUNS[3].hash},
         ]);
+    }
+    #[test] fn selected_pool_uses_sampled_highest_capacity_representative(){
+        let states=[
+            State::Reserve(10,50,5),
+            State::Reserve(10,100,5),
+            State::Reserve(10,100,5),
+            State::Reserve(1,200,7),
+            State::Owned,
+            State::Unknown,
+        ];
+        // Match the exact same tie-breaking rule as bulk merging.
+        let expected=Target{ammo:5,max:100,weapon:GUNS[1].hash};
+        assert_eq!(sampled_target(&states,5,50,100),Ok(expected));
+        assert_eq!(sampled_target(&states,5,100,100),Ok(expected));
+        assert_eq!(sampled_target(&states,7,100,200),Ok(Target{ammo:7,max:200,weapon:GUNS[3].hash}));
+        assert!(sampled_target(&states,5,101,100).is_err());
+        assert!(sampled_target(&states,5,0,100).is_err());
+        assert!(sampled_target(&states,5,50,50).is_err());
+        assert!(sampled_target(&states,5,50,200).is_err());
+        assert!(sampled_target(&states,8,50,100).is_err());
+    }
+    #[test] fn selected_pool_candidate_requires_fresh_player_bound_view(){
+        let now=Instant::now();
+        let p=Player{ped:crate::native::Guid([12,34]),index:0,character:1};
+        let other=Player{character:2,..p};
+        let mut states=[State::Unknown;GUNS.len()];
+        states[0]=State::Reserve(10,100,5);
+        let view=View{player:p,states,at:now,amounts_at:now};
+        assert!(readable_view(view,Some(p),now));
+        assert!(!readable_view(view,Some(other),now));
+        assert!(!readable_view(view,None,now));
+        assert!(!readable_view(view,Some(p),now+AMOUNT_TTL));
+        let refreshed=View{amounts_at:now+TOPOLOGY_TTL,..view};
+        assert!(!readable_view(refreshed,Some(p),now+TOPOLOGY_TTL));
+        // A changed sample maximum cannot silently accept the old draft.
+        states[0]=State::Reserve(10,80,5);
+        assert!(sampled_target(&states,5,50,100).is_err());
     }
     #[test] fn shared_ammo_uses_highest_reported_capacity(){
         let mut v=Vec::new();
