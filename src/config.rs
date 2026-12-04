@@ -45,8 +45,22 @@ pub(crate) const ASSIST_KEYS:[&str;8]=["health","stamina","wanted","ammo","vital
     "vehicle_unlock","vehicle_alarm","vehicle_start"];
 pub(crate) const ASSIST_BITS:[u16;ASSIST_KEYS.len()]=[1,2,4,8,16,64,128,256];
 pub(crate) const ASSIST_MASK:u16=0x01DF;
-#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub(crate) struct AssistProfile{pub mask:u16,pub auto_sync:bool}
+// Match assist::Mode discriminants, including session-only modes. Saving a
+// timing preference does not opt a session-only mode into startup restore.
+pub(crate) const INTERVAL_KEYS:[&str;11]=["health_interval_ms","stamina_interval_ms","wanted_interval_ms","ammo_interval_ms","vitals_interval_ms","vehicle_repair_interval_ms","vehicle_unlock_interval_ms","vehicle_alarm_interval_ms","vehicle_start_interval_ms","vehicle_keys_interval_ms","vehicle_hotwire_interval_ms"];
+pub(crate) const DEFAULT_INTERVALS:[u16;INTERVAL_KEYS.len()]=[500,750,1500,750,4000,2000,250,250,500,250,250];
+const INTERVAL_PRESETS:[u16;13]=[250,500,750,1000,1500,2000,3000,4000,5000,7500,10000,15000,30000];
+fn valid_interval(ms:u16)->bool{(250..=30000).contains(&ms)}
+fn next_interval(ms:u16,direction:i32)->u16{
+    if direction>0{INTERVAL_PRESETS.into_iter().find(|&v|v>ms).unwrap_or(30000)}
+    else if direction<0{INTERVAL_PRESETS.into_iter().rev().find(|&v|v<ms).unwrap_or(250)}
+    else{ms}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct AssistProfile{pub mask:u16,pub auto_sync:bool,pub intervals:[u16;INTERVAL_KEYS.len()]}
+impl Default for AssistProfile{
+    fn default()->Self{Self{mask:0,auto_sync:false,intervals:DEFAULT_INTERVALS}}
+}
 impl AssistProfile{
     fn set(&mut self,mask:u16,on:bool){
         let mask=mask&ASSIST_MASK;
@@ -143,7 +157,9 @@ fn parse(data:&str)->Result<Settings,String>{
             (2,"double_confirm_weapon")=>24,(2,"double_confirm_spawn")=>25,(2,"confirmation_timeout_ms")=>26,(1,"weather_extra")=>27,
             (2,"theme")=>28,(2,"scale_percent")=>29,(2,"anchor")=>30,
             (16,"auto_sync")=>31,
-            (16,name)=>32+ASSIST_KEYS.iter().position(|&k|k==name).ok_or_else(||err("unknown saved assist"))?,
+            (16,name)=>ASSIST_KEYS.iter().position(|&k|k==name).map(|i|32+i)
+                .or_else(||INTERVAL_KEYS.iter().position(|&k|k==name).map(|i|40+i))
+                .ok_or_else(||err("unknown saved assist or interval"))?,
             _=>return Err(err("unknown setting")),
         };
         let bit=1u64<<slot;
@@ -189,6 +205,8 @@ fn parse(data:&str)->Result<Settings,String>{
             },
             31=>settings.assists.auto_sync=boolean()?,
             32..=39=>settings.assists.set(ASSIST_BITS[slot-32],boolean()?),
+            40..=50=>settings.assists.intervals[slot-40]=value.parse::<u16>().ok().filter(|&v|valid_interval(v))
+                .ok_or_else(||err("assist interval must be 250..30000 ms"))?,
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -265,6 +283,13 @@ impl ProfileState{
         self.selected.set(mask,on);
         if self.selected!=old&&self.selected.auto_sync{self.queue();}
     }
+    fn interval(&mut self,index:usize,value:u16){
+        if !valid_interval(value){return;}
+        let Some(current)=self.selected.intervals.get_mut(index)else{return;};
+        if *current==value{return;}
+        *current=value;
+        if self.selected.auto_sync{self.queue();}
+    }
     fn flip(&mut self,bit:u16)->Option<bool>{
         if bit.count_ones()!=1||bit&ASSIST_MASK!=bit{return None;}
         let on=self.selected.mask&bit==0;
@@ -285,6 +310,17 @@ pub(crate) fn toggle_assist_preference(bit:u16)->Option<bool>{
 pub(crate) fn selected_assists()->u16{
     profile().lock().unwrap_or_else(|e|e.into_inner()).selected.mask
 }
+pub(crate) fn assist_intervals()->[u16;INTERVAL_KEYS.len()]{
+    profile().lock().unwrap_or_else(|e|e.into_inner()).selected.intervals
+}
+pub(crate) fn adjust_assist_interval(index:usize,direction:i32){
+    let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(&value)=state.selected.intervals.get(index){state.interval(index,next_interval(value,direction));}
+}
+pub(crate) fn reset_assist_interval(index:usize){
+    let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(&value)=DEFAULT_INTERVALS.get(index){state.interval(index,value);}
+}
 pub(crate) fn profile_writable()->bool{
     profile().lock().unwrap_or_else(|e|e.into_inner()).writable
 }
@@ -295,7 +331,7 @@ pub(crate) fn save_toggles()->&'static str{
     let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
     if !state.writable{return "Toggle storage unavailable; check INI.";}
     state.queue();
-    "Saving toggle preferences to INI..."
+    "Saving assist preferences and intervals to INI..."
 }
 pub(crate) fn toggle_auto_sync()->&'static str{
     let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
@@ -323,14 +359,17 @@ fn read_profile_file(path:&Path)->io::Result<String>{
 }
 fn profile_field(name:&str)->Option<usize>{
     if name=="auto_sync"{Some(0)}
-    else{ASSIST_KEYS.iter().position(|&key|key==name).map(|i|i+1)}
+    else{ASSIST_KEYS.iter().position(|&key|key==name).map(|i|i+1)
+        .or_else(||INTERVAL_KEYS.iter().position(|&key|key==name).map(|i|i+1+ASSIST_KEYS.len()))}
 }
-fn profile_value(profile:AssistProfile,index:usize)->bool{
-    if index==0{profile.auto_sync}else{profile.mask&ASSIST_BITS[index-1]!=0}
+fn profile_value(profile:AssistProfile,index:usize)->String{
+    if index==0{profile.auto_sync.to_string()}
+    else if index<=ASSIST_KEYS.len(){(profile.mask&ASSIST_BITS[index-1]!=0).to_string()}
+    else{profile.intervals[index-1-ASSIST_KEYS.len()].to_string()}
 }
-fn append_profile_fields(out:&mut String,seen:u16,profile:AssistProfile,newline:&str){
-    for (i,key) in std::iter::once("auto_sync").chain(ASSIST_KEYS).enumerate(){
-        if seen&(1u16<<i)!=0{continue;}
+fn append_profile_fields(out:&mut String,seen:u32,profile:AssistProfile,newline:&str){
+    for (i,key) in std::iter::once("auto_sync").chain(ASSIST_KEYS).chain(INTERVAL_KEYS).enumerate(){
+        if seen&(1u32<<i)!=0{continue;}
         if !out.is_empty()&&!out.ends_with('\n'){out.push_str(newline);}
         out.push_str(&format!("{key} = {}{newline}",profile_value(profile,i)));
     }
@@ -344,7 +383,7 @@ fn rewrite_profile(data:&str,profile:AssistProfile)->Result<String,String>{
     let data=if let Some(rest)=data.strip_prefix('\u{feff}'){out.push('\u{feff}');rest}else{data};
     let mut in_assists=false;
     let mut found=false;
-    let mut seen=0u16;
+    let mut seen=0u32;
     for line in data.split_inclusive('\n'){
         let trimmed=line.trim();
         if trimmed.starts_with('['){
@@ -358,10 +397,10 @@ fn rewrite_profile(data:&str,profile:AssistProfile)->Result<String,String>{
                 let (prefix,_)=line.split_once('=').expect("parsed key");
                 // Leave already-correct lines byte-for-byte unchanged.
                 let current=trimmed.split_once('=').map(|(_,value)|value.trim());
-                let value=if profile_value(profile,index){"true"}else{"false"};
-                if current==Some(value){out.push_str(line);}
+                let value=profile_value(profile,index);
+                if current==Some(value.as_str()){out.push_str(line);}
                 else{out.push_str(prefix);out.push_str(&format!("= {value}{ending}"));}
-                seen|=1u16<<index;
+                seen|=1u32<<index;
                 continue;
             }
         }
@@ -459,7 +498,7 @@ mod tests{
     }
     #[test] fn saved_assists_parse_and_preserve_unrelated_ini(){
         let original="\u{feff}; keep me\r\n[menu]\r\ntheme=classic\r\n[assists]\r\n; keep this too\r\nhealth=false\r\n[features]\r\nvehicle_spawn=false";
-        let wanted=AssistProfile{mask:0b01001,auto_sync:true};
+        let wanted=AssistProfile{mask:0b01001,auto_sync:true,..AssistProfile::default()};
         let data=rewrite_profile(original,wanted).unwrap();
         assert!(data.starts_with("\u{feff}; keep me\r\n[menu]\r\ntheme=classic\r\n"));
         assert!(data.contains("; keep this too\r\nhealth= true\r\n"));
@@ -477,7 +516,7 @@ mod tests{
     #[test] fn vehicle_preferences_round_trip_without_changing_legacy_bits(){
         let legacy="[assists]\nhealth=true\nammo=true\n";
         assert_eq!(parse(legacy).unwrap().assists.mask,9);
-        let all=AssistProfile{mask:ASSIST_MASK,auto_sync:true};
+        let all=AssistProfile{mask:ASSIST_MASK,auto_sync:true,..AssistProfile::default()};
         let rewritten=rewrite_profile(legacy,all).unwrap();
         for key in ["vehicle_unlock","vehicle_alarm","vehicle_start"]{
             assert!(rewritten.contains(&format!("{key} = true")));
@@ -493,6 +532,35 @@ mod tests{
         state.writable=true;
         state.change(ASSIST_MASK,false);
         assert_eq!(state.pending.unwrap().mask,0);
+    }
+    #[test] fn intervals_round_trip_and_default_on_legacy_ini(){
+        let legacy="[assists]\nhealth=true\n";
+        assert_eq!(parse(legacy).unwrap().assists.intervals,DEFAULT_INTERVALS);
+        let mut profile=parse(legacy).unwrap().assists;
+        for (i,value) in profile.intervals.iter_mut().enumerate(){*value=250+(i as u16)*125;}
+        let data=rewrite_profile(legacy,profile).unwrap();
+        assert_eq!(parse(&data).unwrap().assists,profile);
+        assert_eq!(rewrite_profile(&data,profile).unwrap(),data);
+        assert_eq!(parse("[assists]\nvehicle_start_interval_ms=30000").unwrap().assists.intervals[8],30000);
+        for bad in ["249","30001","-1","no","500.5"]{
+            assert!(parse(&format!("[assists]\nhealth_interval_ms={bad}")).is_err());
+        }
+        assert!(parse("[assists]\nhealth_interval_ms=500\nhealth_interval_ms=750").is_err());
+        assert_eq!(next_interval(250,-1),250);
+        assert_eq!(next_interval(30000,1),30000);
+        assert_eq!(next_interval(600,1),750);
+        assert_eq!(next_interval(600,-1),500);
+        let mut state=ProfileState::new(profile);
+        state.writable=true;
+        state.interval(0,1500);
+        assert_eq!(state.selected.intervals[0],1500);
+        assert!(state.pending.is_none());
+        state.selected.auto_sync=true;
+        state.interval(10,30000);
+        assert_eq!(state.pending.unwrap().intervals[10],30000);
+        state.interval(0,100);
+        assert_eq!(state.selected.intervals[0],1500);
+        assert_eq!(state.selected.mask,1);
     }
     #[test] fn profile_sync_tracks_explicit_choices_only(){
         let mut state=ProfileState::new(AssistProfile::default());
@@ -512,7 +580,7 @@ mod tests{
         assert_eq!(state.pending.unwrap().mask,0);
     }
     #[test] fn preference_edit_only_changes_the_selected_profile(){
-        let original=AssistProfile{mask:1,auto_sync:false};
+        let original=AssistProfile{mask:1,auto_sync:false,..AssistProfile::default()};
         let mut state=ProfileState::new(original);
         state.writable=true;
         assert_eq!(state.flip(1),Some(false));
@@ -533,7 +601,7 @@ mod tests{
         fs::create_dir(&dir).unwrap();
         let path=dir.join(FILE_NAME);
         let old="[menu]\ntheme=vice\n";
-        let data=rewrite_profile(old,AssistProfile{mask:1,auto_sync:false}).unwrap();
+        let data=rewrite_profile(old,AssistProfile{mask:1,auto_sync:false,..AssistProfile::default()}).unwrap();
         fs::write(&path,old).unwrap();
         write_profile_file(&path,old,&data).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(),data);

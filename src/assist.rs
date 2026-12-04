@@ -16,19 +16,17 @@ fn profile_bits(mask:u16)->u16{mask&PROFILE_MASK}
 pub(crate) enum Mode { Health,Stamina,Wanted,Ammo,Vitals,VehicleRepair,VehicleUnlock,VehicleAlarm,VehicleStart,VehicleKeys,VehicleHotwire }
 const MODES:[Mode;11]=[Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals,Mode::VehicleRepair,Mode::VehicleUnlock,Mode::VehicleAlarm,Mode::VehicleStart,Mode::VehicleKeys,Mode::VehicleHotwire];
 impl Mode {
-    fn index(self)->usize{self as usize}
+    pub(crate) fn index(self)->usize{self as usize}
     fn bit(self)->u16 {1u16<<self.index()}
     fn entry_mode(self)->bool{matches!(self,Self::VehicleUnlock|Self::VehicleAlarm|Self::VehicleStart|Self::VehicleKeys|Self::VehicleHotwire)}
-    fn interval(self)->Duration{
-        Duration::from_millis(match self{
-            Self::Health=>500,
-            Self::Stamina|Self::Ammo=>750,
-            Self::Wanted=>1500,
-            Self::VehicleRepair=>2000,
-            Self::VehicleUnlock|Self::VehicleAlarm|Self::VehicleKeys|Self::VehicleHotwire=>250,
-            Self::VehicleStart=>500,
-            Self::Vitals=>4000,
-        })
+    pub(crate) fn interval_label(self)->&'static str{
+        match self{
+            Self::Health=>"Health",Self::Stamina=>"Stamina",Self::Wanted=>"Clear wanted",
+            Self::Ammo=>"Reserve ammo",Self::Vitals=>"Body vitals",Self::VehicleRepair=>"Auto repair",
+            Self::VehicleUnlock=>"Auto unlock",Self::VehicleAlarm=>"Auto unalarm",
+            Self::VehicleStart=>"Auto start engine",Self::VehicleKeys=>"Auto clone key",
+            Self::VehicleHotwire=>"Auto hotwire",
+        }
     }
     pub(crate) fn label(self)->&'static str {
         match self {Self::Health=>"Auto refill health",Self::Stamina=>"Auto refill stamina",
@@ -73,12 +71,31 @@ fn entry_prerequisites(work:Work,mask:u16)->[Option<Mode>;2]{
 // slot to the other. No extra thread, shorter spacing or catch-up burst.
 #[derive(Clone,Copy)]
 struct Schedule{
-    due:[Instant;MODES.len()],cursor:usize,entry_cursor:usize,prefer_entry:bool,
+    due:[Instant;MODES.len()],last_done:[Option<Instant>;MODES.len()],
+    intervals:[u16;MODES.len()],cursor:usize,entry_cursor:usize,prefer_entry:bool,
     not_before:Instant,next_alive:Instant,
 }
 impl Schedule{
     fn new(now:Instant)->Self{
-        Self{due:[now;MODES.len()],cursor:0,entry_cursor:0,prefer_entry:true,not_before:now,next_alive:now}
+        Self{due:[now;MODES.len()],last_done:[None;MODES.len()],intervals:config::DEFAULT_INTERVALS,
+            cursor:0,entry_cursor:0,prefer_entry:true,not_before:now,next_alive:now}
+    }
+    fn sync_intervals(&mut self,intervals:[u16;MODES.len()]){
+        if self.intervals==intervals{return;}
+        for (i,&interval) in intervals.iter().enumerate(){
+            if self.intervals[i]!=interval{
+                if let Some(last)=self.last_done[i]{self.due[i]=last+Duration::from_millis(u64::from(interval));}
+            }
+        }
+        self.intervals=intervals;
+    }
+    fn mark_done(&mut self,mode:Mode,now:Instant){
+        let i=mode.index();
+        self.last_done[i]=Some(now);
+        self.due[i]=now+Duration::from_millis(u64::from(self.intervals[i]));
+    }
+    fn paired_due(&self,work:Work,mask:u16,now:Instant)->[Option<Mode>;2]{
+        entry_prerequisites(work,mask).map(|m|m.filter(|mode|now>=self.due[mode.index()]))
     }
     fn due_in_lane(&self,mask:u16,now:Instant,entry:bool)->Option<(usize,Mode)>{
         let cursor=if entry{self.entry_cursor}else{self.cursor};
@@ -111,14 +128,14 @@ impl Schedule{
         self.not_before=now+MIN_SPACING;
         self.next_alive=now+ALIVE_INTERVAL;
         if let Work::Maintain(mode)=work{
-            self.due[mode.index()]=now+mode.interval();
+            self.mark_done(mode,now);
         }
     }
     fn enabled(&mut self,mask:u16,now:Instant){
         // Explicit enable already maintained these modes once. Preserve
         // deadlines and round-robin position for all other enabled modes.
         for mode in MODES{
-            if mask&mode.bit()!=0{self.due[mode.index()]=now+mode.interval();}
+            if mask&mode.bit()!=0{self.mark_done(mode,now);}
         }
         self.not_before=now+MIN_SPACING;
         self.next_alive=now+ALIVE_INTERVAL;
@@ -291,6 +308,7 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     let now=Instant::now();
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let a=state.get_or_insert_with(||Active::new(p,now));
+    a.schedule.sync_intervals(config::assist_intervals());
     a.mask|=mode.bit();
     if mode==Mode::VehicleRepair{a.vehicle=vehicle;}
     if mode==Mode::VehicleUnlock{a.entry.unlock=trainer::UnlockAttempt::Idle;}
@@ -326,6 +344,7 @@ pub(crate) fn enable_survival(s:&Session<'_>,p:Player)->Result<&'static str,&'st
     let now=Instant::now();
     let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
     let active=state.get_or_insert_with(||Active::new(p,now));
+    active.schedule.sync_intervals(config::assist_intervals());
     active.mask|=mask;
     active.last_tick=now;
     active.schedule.enabled(mask,now);
@@ -444,12 +463,14 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
         return (false,Some("Automatic assists stopped: player changed or script updates paused.".into()));
     }
     if let Some(message)=restore_step(s,player,now,foreground_job){return (true,Some(message));}
-    let (p,work,vehicle,mask,mut entry)={
+    let intervals=config::assist_intervals();
+    let (p,work,vehicle,paired,mut entry)={
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
         let Some(a)=state.as_mut()else{return (false,None);};
         a.last_tick=now;
+        a.schedule.sync_intervals(intervals);
         let Some(work)=a.schedule.plan(a.mask,now,foreground_job)else{return (false,None);};
-        (a.player,work,a.vehicle,a.mask,a.entry)
+        (a.player,work,a.vehicle,a.schedule.paired_due(work,a.mask,now),a.entry)
     };
     if let Err(e)=alive(s,p){
         let _=stop_all();
@@ -460,7 +481,7 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
     // before starting. The same validated entry/driver path is used by
     // standalone steps, with their own per-target write limits.
     let mut paired_results=[None;2];
-    for (i,mode) in entry_prerequisites(work,mask).into_iter().enumerate(){
+    for (i,mode) in paired.into_iter().enumerate(){
         if crate::native::assist_stop_pending(){break;}
         if let Some(mode)=mode{
             paired_results[i]=Some((mode,maintain(s,p,mode,vehicle,&mut entry)));
@@ -480,7 +501,7 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
         a.schedule.completed(work,completed);
         a.entry=entry;
         for (mode,result) in paired_results.into_iter().flatten(){
-            a.schedule.due[mode.index()]=completed+mode.interval();
+            a.schedule.mark_done(mode,completed);
             if let Err(e)=result{
                 a.disable(mode);
                 let error=format!("{} stopped: {e}",mode.label());
@@ -519,7 +540,10 @@ mod tests{
         let all=MODES.into_iter().fold(0,|mask,m|mask|m.bit());
         assert_eq!(all.count_ones() as usize,MODES.len());
         assert_eq!(profile_bits(Mode::VehicleAlarm.bit()|Mode::VehicleStart.bit()|Mode::Health.bit()),385);
-        assert_eq!(Mode::VehicleUnlock.interval(),MIN_SPACING);
+        assert_eq!(Duration::from_millis(u64::from(config::DEFAULT_INTERVALS[Mode::VehicleUnlock.index()])),MIN_SPACING);
+        assert_eq!(MODES.len(),config::INTERVAL_KEYS.len());
+        assert_eq!(config::INTERVAL_KEYS[Mode::Health.index()],"health_interval_ms");
+        assert_eq!(config::INTERVAL_KEYS[Mode::VehicleHotwire.index()],"vehicle_hotwire_interval_ms");
         assert_eq!(Mode::VehicleUnlock.required(),trainer::AUTO_UNLOCK_REQUIRED);
     }
     #[test] fn applying_profile_preserves_session_modes_and_skips_active_modes(){
@@ -690,6 +714,41 @@ mod tests{
         assert!(!s.prefer_entry);
         assert_eq!(s.plan(mask,now+ms(749),false),None);
         assert_eq!(s.plan(mask,now+ms(750),false),Some(Work::Maintain(unlock)));
+    }
+    #[test] fn live_interval_change_reschedules_from_last_completed_without_burst(){
+        let now=Instant::now();
+        let mut schedule=Schedule::new(now);
+        let health=Mode::Health;
+        let mask=health.bit();
+        schedule.enabled(mask,now);
+        let mut intervals=config::DEFAULT_INTERVALS;
+        intervals[health.index()]=2000;
+        schedule.sync_intervals(intervals);
+        assert_eq!(schedule.due[health.index()],now+ms(2000));
+        assert_eq!(schedule.plan(mask,now+ms(500),false),None);
+        intervals[health.index()]=250;
+        schedule.sync_intervals(intervals);
+        let work=schedule.plan(mask,now+ms(500),false).unwrap();
+        assert_eq!(work,Work::Maintain(health));
+        schedule.completed(work,now+ms(500));
+        assert_eq!(schedule.plan(mask,now+ms(749),false),None);
+        assert_eq!(schedule.due[health.index()],now+ms(750));
+    }
+    #[test] fn paired_entry_steps_respect_their_own_interval(){
+        let now=Instant::now();
+        let mut schedule=Schedule::new(now);
+        let alarm=Mode::VehicleAlarm;
+        let unlock=Mode::VehicleUnlock;
+        let mask=alarm.bit()|unlock.bit();
+        let work=Work::Maintain(unlock);
+        let mut intervals=config::DEFAULT_INTERVALS;
+        intervals[alarm.index()]=2000;
+        schedule.sync_intervals(intervals);
+        assert_eq!(schedule.paired_due(work,mask,now),[Some(alarm),None]);
+        schedule.mark_done(alarm,now);
+        assert_eq!(schedule.paired_due(work,mask,now+ms(250)),[None,None]);
+        assert_eq!(schedule.paired_due(work,mask,now+ms(1999)),[None,None]);
+        assert_eq!(schedule.paired_due(work,mask,now+ms(2000)),[Some(alarm),None]);
     }
     #[test] fn all_modes_get_a_turn_without_exceeding_shared_budget(){
         let now=Instant::now();
