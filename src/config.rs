@@ -39,14 +39,16 @@ pub(crate) enum Theme{Vice,Midnight,Classic}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Anchor{Left,Right}
 
-// The first five Mode indices are persistable. The mapping is tested in
-// assist.rs. Do not serialize vehicle GUIDs or persistent native flags.
-pub(crate) const ASSIST_KEYS:[&str;5]=["health","stamina","wanted","ammo","vitals"];
-pub(crate) const ASSIST_MASK:u8=(1<<ASSIST_KEYS.len())-1;
+// Keep the first five legacy bits. Vehicle repair (bit 5) is pinned to
+// a live GUID; keys/hotwire (bits 9/10) remain session-only experiments.
+pub(crate) const ASSIST_KEYS:[&str;8]=["health","stamina","wanted","ammo","vitals",
+    "vehicle_unlock","vehicle_alarm","vehicle_start"];
+pub(crate) const ASSIST_BITS:[u16;ASSIST_KEYS.len()]=[1,2,4,8,16,64,128,256];
+pub(crate) const ASSIST_MASK:u16=0x01DF;
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub(crate) struct AssistProfile{pub mask:u8,pub auto_sync:bool}
+pub(crate) struct AssistProfile{pub mask:u16,pub auto_sync:bool}
 impl AssistProfile{
-    fn set(&mut self,mask:u8,on:bool){
+    fn set(&mut self,mask:u16,on:bool){
         let mask=mask&ASSIST_MASK;
         if on{self.mask|=mask;}else{self.mask&=!mask;}
     }
@@ -186,7 +188,7 @@ fn parse(data:&str)->Result<Settings,String>{
                 "left"=>Anchor::Left,"right"=>Anchor::Right,_=>return Err(err("anchor must be left or right")),
             },
             31=>settings.assists.auto_sync=boolean()?,
-            32..=36=>settings.assists.set(1u8<<(slot-32),boolean()?),
+            32..=39=>settings.assists.set(ASSIST_BITS[slot-32],boolean()?),
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -258,12 +260,12 @@ impl ProfileState{
     fn queue(&mut self){
         if self.writable{self.pending=Some(self.selected);self.status="Saving";}
     }
-    fn change(&mut self,mask:u8,on:bool){
+    fn change(&mut self,mask:u16,on:bool){
         let old=self.selected;
         self.selected.set(mask,on);
         if self.selected!=old&&self.selected.auto_sync{self.queue();}
     }
-    fn flip(&mut self,bit:u8)->Option<bool>{
+    fn flip(&mut self,bit:u16)->Option<bool>{
         if bit.count_ones()!=1||bit&ASSIST_MASK!=bit{return None;}
         let on=self.selected.mask&bit==0;
         self.change(bit,on);
@@ -274,13 +276,13 @@ static PROFILE:OnceLock<Mutex<ProfileState>>=OnceLock::new();
 fn profile()->&'static Mutex<ProfileState>{
     PROFILE.get_or_init(||Mutex::new(ProfileState::new(get().assists)))
 }
-pub(crate) fn select_assists(mask:u8,on:bool){
+pub(crate) fn select_assists(mask:u16,on:bool){
     profile().lock().unwrap_or_else(|e|e.into_inner()).change(mask,on);
 }
-pub(crate) fn toggle_assist_preference(bit:u8)->Option<bool>{
+pub(crate) fn toggle_assist_preference(bit:u16)->Option<bool>{
     profile().lock().unwrap_or_else(|e|e.into_inner()).flip(bit)
 }
-pub(crate) fn selected_assists()->u8{
+pub(crate) fn selected_assists()->u16{
     profile().lock().unwrap_or_else(|e|e.into_inner()).selected.mask
 }
 pub(crate) fn profile_writable()->bool{
@@ -324,16 +326,16 @@ fn profile_field(name:&str)->Option<usize>{
     else{ASSIST_KEYS.iter().position(|&key|key==name).map(|i|i+1)}
 }
 fn profile_value(profile:AssistProfile,index:usize)->bool{
-    if index==0{profile.auto_sync}else{profile.mask&(1u8<<(index-1))!=0}
+    if index==0{profile.auto_sync}else{profile.mask&ASSIST_BITS[index-1]!=0}
 }
-fn append_profile_fields(out:&mut String,seen:u8,profile:AssistProfile,newline:&str){
+fn append_profile_fields(out:&mut String,seen:u16,profile:AssistProfile,newline:&str){
     for (i,key) in std::iter::once("auto_sync").chain(ASSIST_KEYS).enumerate(){
-        if seen&(1u8<<i)!=0{continue;}
+        if seen&(1u16<<i)!=0{continue;}
         if !out.is_empty()&&!out.ends_with('\n'){out.push_str(newline);}
         out.push_str(&format!("{key} = {}{newline}",profile_value(profile,i)));
     }
 }
-// Change only the six managed key lines. Preserve all unrelated sections,
+// Change only the managed profile key lines. Preserve all unrelated sections,
 // comments, BOM and existing line endings. Validate both input and output.
 fn rewrite_profile(data:&str,profile:AssistProfile)->Result<String,String>{
     let settings=parse(data)?;
@@ -342,7 +344,7 @@ fn rewrite_profile(data:&str,profile:AssistProfile)->Result<String,String>{
     let data=if let Some(rest)=data.strip_prefix('\u{feff}'){out.push('\u{feff}');rest}else{data};
     let mut in_assists=false;
     let mut found=false;
-    let mut seen=0u8;
+    let mut seen=0u16;
     for line in data.split_inclusive('\n'){
         let trimmed=line.trim();
         if trimmed.starts_with('['){
@@ -359,7 +361,7 @@ fn rewrite_profile(data:&str,profile:AssistProfile)->Result<String,String>{
                 let value=if profile_value(profile,index){"true"}else{"false"};
                 if current==Some(value){out.push_str(line);}
                 else{out.push_str(prefix);out.push_str(&format!("= {value}{ending}"));}
-                seen|=1u8<<index;
+                seen|=1u16<<index;
                 continue;
             }
         }
@@ -471,6 +473,26 @@ mod tests{
         assert!(parse("[assists]\nhealth=true\nhealth=false").is_err());
         assert!(parse("[assists]\nvehicle_repair=true").is_err());
         assert_eq!(fail("bad").settings.assists,AssistProfile::default());
+    }
+    #[test] fn vehicle_preferences_round_trip_without_changing_legacy_bits(){
+        let legacy="[assists]\nhealth=true\nammo=true\n";
+        assert_eq!(parse(legacy).unwrap().assists.mask,9);
+        let all=AssistProfile{mask:ASSIST_MASK,auto_sync:true};
+        let rewritten=rewrite_profile(legacy,all).unwrap();
+        for key in ["vehicle_unlock","vehicle_alarm","vehicle_start"]{
+            assert!(rewritten.contains(&format!("{key} = true")));
+        }
+        assert_eq!(parse(&rewritten).unwrap().assists,all);
+        assert_eq!(rewrite_profile(&rewritten,all).unwrap(),rewritten);
+        assert_eq!(parse("[assists]\nvehicle_start=true").unwrap().assists.mask,256);
+        for key in ["vehicle_repair","vehicle_keys","vehicle_hotwire"]{
+            assert!(parse(&format!("[assists]\n{key}=true")).is_err());
+        }
+        assert!(parse("[assists]\nvehicle_unlock=true\nvehicle_unlock=false").is_err());
+        let mut state=ProfileState::new(all);
+        state.writable=true;
+        state.change(ASSIST_MASK,false);
+        assert_eq!(state.pending.unwrap().mask,0);
     }
     #[test] fn profile_sync_tracks_explicit_choices_only(){
         let mut state=ProfileState::new(AssistProfile::default());

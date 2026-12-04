@@ -170,7 +170,7 @@ pub(crate) enum Action {
     Waypoint,WaypointAt(teleport::WaypointKey),InspectWaypoint,ClearWaypoint(teleport::WaypointKey),ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
     InspectWeather,SetWeather(Weather),TestWeather(ExtraWeather),ClearWeather,
-    RefillAllVitals,TestAllBuffs(bool),BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,ApplyAssistProfile(u8),StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
+    RefillAllVitals,TestAllBuffs(bool),BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,ApplyAssistProfile(u16),StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
 }
 impl Action {
     pub(crate) fn allowed(self,cfg:config::Settings)->bool{

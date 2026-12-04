@@ -69,7 +69,7 @@ thread_local!{
 // mouse click must still belong to the exact visible foreground host.
 thread_local!{static MOUSE_HOST:Cell<usize>=const{Cell::new(0)};}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Page { Home,Player,HealthEditor,Assists,AssistProfile,Statistics,CapacityTools,Fitness,FitnessProgress,Cash,Vehicle,VehicleMaintenance,VehicleAssists,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,WaypointManager,Equipment,AmmoPools,World,Weather,WeatherTest,Experiments,FocusTest,WeaponCatalog,VehicleSpawn,ClipTest }
+enum Page { Home,Player,HealthEditor,Assists,AssistProfile,Statistics,CapacityTools,Fitness,FitnessProgress,Cash,Vehicle,VehicleMaintenance,VehicleAssists,VehicleAssistProfile,VehicleProtection,VehicleSeats,VehicleStatus,Teleport,Locations,Coordinates,WaypointManager,Equipment,AmmoPools,World,Weather,WeatherTest,Experiments,FocusTest,WeaponCatalog,VehicleSpawn,ClipTest }
 impl Page {
     fn protection_scope(self)->Option<trainer::ProtectionScope>{
         match self{
@@ -99,6 +99,7 @@ impl Page {
             Self::Player|Self::Statistics|Self::Vehicle|Self::Teleport|Self::Equipment|Self::World|Self::Experiments=>Self::Home,
             Self::Assists|Self::HealthEditor=>Self::Player,
             Self::AssistProfile=>Self::Assists,
+            Self::VehicleAssistProfile=>Self::VehicleAssists,
             Self::Cash|Self::CapacityTools|Self::Fitness=>Self::Statistics,
             Self::FitnessProgress=>Self::Fitness,
             Self::VehicleMaintenance|Self::VehicleAssists|Self::VehicleProtection|Self::VehicleSpawn|Self::VehicleStatus=>Self::Vehicle,
@@ -114,7 +115,7 @@ impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",Self::CapacityTools=>"Capacity shortcuts",
             Self::HealthEditor=>"Health / appearance",Self::Assists=>"Automatic assists",Self::AssistProfile=>"Assist preferences",Self::Experiments=>"Experiments / Diagnostics",Self::FocusTest=>"Special ability diagnostics",Self::WeaponCatalog=>"Weapon catalog",Self::VehicleSpawn=>"Spawn vehicle",Self::ClipTest=>"No reload test",
-            Self::Fitness=>"Fitness levels (saved)",Self::FitnessProgress=>"Fitness progress research",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance",Self::VehicleAssists=>"Automatic assists",Self::VehicleProtection=>"Vehicle access / protection",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport & waypoints",Self::WaypointManager=>"Waypoint manager",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather",Self::WeatherTest=>"Extra weather (test)"}
+            Self::Fitness=>"Fitness levels (saved)",Self::FitnessProgress=>"Fitness progress research",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance",Self::VehicleAssists=>"Automatic assists",Self::VehicleAssistProfile=>"Vehicle assist preferences",Self::VehicleProtection=>"Vehicle access / protection",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport & waypoints",Self::WaypointManager=>"Waypoint manager",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather",Self::WeatherTest=>"Extra weather (test)"}
     }
 }
 #[derive(Clone,Copy)]
@@ -168,7 +169,11 @@ const VEHICLE_ASSISTS:&[Item]=&[
     Item::Action(Action::ToggleAssist(assist::Mode::VehicleHotwire)),
     Item::Action(Action::ToggleAssist(assist::Mode::VehicleStart)),
     Item::Action(Action::ToggleAssist(assist::Mode::VehicleRepair)),
-    Item::Action(Action::StopAssists),Item::ExportLog,Item::Back];
+    Item::Action(Action::StopAssists),Item::Page(Page::VehicleAssistProfile),Item::Back];
+const VEHICLE_ASSIST_PROFILE:&[Item]=&[
+    Item::AssistPreference(assist::Mode::VehicleUnlock),Item::AssistPreference(assist::Mode::VehicleAlarm),
+    Item::AssistPreference(assist::Mode::VehicleStart),Item::ApplyAssistProfile,
+    Item::SaveToggles,Item::AutoSync,Item::ExportLog,Item::Back];
 const VEHICLE_PROTECTION:&[Item]=&[Item::Action(Action::ToggleVehicleDamageProtection),Item::Action(Action::ToggleTyreProtection),
     Item::Action(Action::SelectVehicleAhead),Item::Action(Action::ClearVehicleSelection),
     Item::Action(Action::VehicleLock(false,None)),Item::Action(Action::VehicleLock(true,None)),
@@ -235,7 +240,7 @@ fn items(p:Page)->&'static [Item] {
         // category is absent. The settings cannot change after startup.
         Page::Home=>if cfg.any(){HOME}else{&HOME[..HOME.len()-1]},
         Page::Experiments=>EXPERIMENT_ROWS.get_or_init(||EXPERIMENTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),
-        Page::Player=>PLAYER_ROWS.get_or_init(||PLAYER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::HealthEditor=>HEALTH_EDITOR_ROWS.get_or_init(||HEALTH_EDITOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Assists=>ASSISTS,Page::AssistProfile=>ASSIST_PROFILE,Page::Statistics=>STAT_ROWS.get_or_init(||STATS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>VEHICLE_MAINTENANCE,Page::VehicleAssists=>VEHICLE_ASSIST_ROWS.get_or_init(||VEHICLE_ASSISTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
+        Page::Player=>PLAYER_ROWS.get_or_init(||PLAYER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::HealthEditor=>HEALTH_EDITOR_ROWS.get_or_init(||HEALTH_EDITOR.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Assists=>ASSISTS,Page::AssistProfile=>ASSIST_PROFILE,Page::Statistics=>STAT_ROWS.get_or_init(||STATS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::CapacityTools=>CAPACITY_TOOLS,Page::Vehicle=>VEHICLE_ROWS.get_or_init(||VEHICLE.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleMaintenance=>VEHICLE_MAINTENANCE,Page::VehicleAssists=>VEHICLE_ASSIST_ROWS.get_or_init(||VEHICLE_ASSISTS.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleAssistProfile=>VEHICLE_ASSIST_PROFILE,Page::VehicleProtection=>VEHICLE_PROTECTION,Page::VehicleSeats=>VEHICLE_SEATS,Page::VehicleStatus=>VEHICLE_STATUS,
         Page::FocusTest=>FOCUS_TEST,Page::WeaponCatalog=>WEAPON_ROWS.get_or_init(||WEAPON_CATALOG.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::VehicleSpawn=>VEHICLE_SPAWN,Page::ClipTest=>CLIP_TEST,
         Page::Fitness=>FITNESS,Page::FitnessProgress=>FITNESS_PROGRESS,Page::Cash=>CASH,Page::Teleport=>TELEPORT_ROWS.get_or_init(||TELEPORT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::Locations=>LOCATIONS,Page::Coordinates=>COORDINATES,Page::WaypointManager=>WAYPOINT_MANAGER,Page::Equipment=>EQUIPMENT_ROWS.get_or_init(||EQUIPMENT.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::AmmoPools=>AMMO_POOLS,Page::World=>WORLD,Page::Weather=>WEATHER_ROWS.get_or_init(||WEATHER.iter().copied().filter(|&i|visible(i,cfg)).collect()).as_slice(),Page::WeatherTest=>WEATHER_TEST
     }
@@ -814,7 +819,7 @@ impl Nav {
             Item::AssistPreference(mode)=>(format!("{}: {}",mode.label(),if assist::preferred(mode){"ON"}else{"OFF"}),true),
             Item::ApplyAssistProfile=>{
                 let mask=config::selected_assists();
-                (format!("Apply preferences [{}/{}]",mask.count_ones(),config::ASSIST_KEYS.len()),
+                (format!("Apply all preferences [{}/{}]",mask.count_ones(),config::ASSIST_KEYS.len()),
                     self.row(Item::Action(Action::ApplyAssistProfile(mask))).1)
             },
             Item::SaveToggles=>(format!("Save toggles [{}]",config::profile_label()),config::profile_writable()),
@@ -1381,7 +1386,7 @@ mod config_menu_tests{
     #[test] fn back_restores_submenu_entry_at_every_depth(){
         for (parent,rows) in [
             (Page::Home,HOME),(Page::Player,PLAYER),(Page::Assists,ASSISTS),(Page::AssistProfile,ASSIST_PROFILE),(Page::Statistics,STATS),(Page::Fitness,FITNESS),
-            (Page::Vehicle,VEHICLE),(Page::VehicleMaintenance,VEHICLE_MAINTENANCE),(Page::VehicleAssists,VEHICLE_ASSISTS),(Page::VehicleProtection,VEHICLE_PROTECTION),(Page::VehicleSpawn,VEHICLE_SPAWN),
+            (Page::Vehicle,VEHICLE),(Page::VehicleMaintenance,VEHICLE_MAINTENANCE),(Page::VehicleAssists,VEHICLE_ASSISTS),(Page::VehicleAssistProfile,VEHICLE_ASSIST_PROFILE),(Page::VehicleProtection,VEHICLE_PROTECTION),(Page::VehicleSpawn,VEHICLE_SPAWN),
             (Page::Teleport,TELEPORT),(Page::Equipment,EQUIPMENT),
             (Page::World,WORLD),(Page::Weather,WEATHER),(Page::Experiments,EXPERIMENTS),
         ]{
@@ -1399,7 +1404,8 @@ mod config_menu_tests{
         assert_eq!(VEHICLE.len(),MAX_ROWS);
         assert_eq!(return_selection(VEHICLE,Page::VehicleAssists),4);
         assert!(VEHICLE_ASSISTS.iter().any(|i|matches!(i,Item::Action(Action::StopAssists))));
-        assert!(VEHICLE_ASSISTS.iter().any(|i|matches!(i,Item::ExportLog)));
+        assert!(VEHICLE_ASSISTS.iter().any(|i|matches!(i,Item::Page(Page::VehicleAssistProfile))));
+        assert!(VEHICLE_ASSIST_PROFILE.iter().any(|i|matches!(i,Item::ExportLog)));
         assert_eq!(VEHICLE_ASSISTS.len(),MAX_ROWS);
         for mode in [assist::Mode::VehicleUnlock,assist::Mode::VehicleAlarm,assist::Mode::VehicleKeys,assist::Mode::VehicleHotwire,assist::Mode::VehicleStart,assist::Mode::VehicleRepair]{
             assert_eq!(VEHICLE_ASSISTS.iter().filter(|i|matches!(i,Item::Action(Action::ToggleAssist(m)) if *m==mode)).count(),1);
@@ -1542,8 +1548,19 @@ mod config_menu_tests{
         assert_eq!(ASSIST_PROFILE.len(),MAX_ROWS);
         assert!(matches!(ASSIST_PROFILE.last(),Some(Item::Back)));
     }
+    #[test] fn vehicle_preferences_only_include_restorable_modes(){
+        use assist::Mode;
+        assert_eq!(Page::VehicleAssistProfile.parent(),Some(Page::VehicleAssists));
+        let modes:Vec<_>=VEHICLE_ASSIST_PROFILE.iter().filter_map(|item|match item{
+            Item::AssistPreference(mode)=>Some(*mode),_=>None,
+        }).collect();
+        assert_eq!(modes,vec![Mode::VehicleUnlock,Mode::VehicleAlarm,Mode::VehicleStart]);
+        assert!(VEHICLE_ASSIST_PROFILE.iter().any(|i|matches!(i,Item::ApplyAssistProfile)));
+        assert!(VEHICLE_ASSIST_PROFILE.iter().any(|i|matches!(i,Item::SaveToggles)));
+        assert!(VEHICLE_ASSIST_PROFILE.iter().any(|i|matches!(i,Item::AutoSync)));
+    }
     #[test] fn basic_pages_fit_window(){
-        for page in [PLAYER,HEALTH_EDITOR,ASSISTS,ASSIST_PROFILE,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_ASSISTS,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,FITNESS,FITNESS_PROGRESS,FOCUS_TEST,TELEPORT,WAYPOINT_MANAGER,WORLD,WEATHER,WEATHER_TEST]{
+        for page in [PLAYER,HEALTH_EDITOR,ASSISTS,ASSIST_PROFILE,VEHICLE,VEHICLE_MAINTENANCE,VEHICLE_ASSISTS,VEHICLE_ASSIST_PROFILE,VEHICLE_SPAWN,VEHICLE_PROTECTION,VEHICLE_SEATS,VEHICLE_STATUS,WEAPON_CATALOG,AMMO_POOLS,STATS,CAPACITY_TOOLS,FITNESS,FITNESS_PROGRESS,FOCUS_TEST,TELEPORT,WAYPOINT_MANAGER,WORLD,WEATHER,WEATHER_TEST]{
             assert!(page.len()<=MAX_ROWS);
         }
         assert!(page_allowed(Page::HealthEditor,config::Settings::default()));

@@ -1,7 +1,7 @@
 //! Optional, protagonist-scoped resource maintenance using existing natives.
 //! No permanent proof flags, inventory patches, or global wanted-level edits.
 //! Modes stop on loss of player identity or readback failure. An opt-in
-//! launch profile can restore five resource modes for the first stable player.
+//! launch profile can restore resource and selected vehicle modes for the first stable player.
 use crate::{config,equipment,native::{Guid,Player,Session},trainer::{self,Action}};
 use std::{sync::Mutex,time::{Duration,Instant}};
 
@@ -9,8 +9,8 @@ const HEALTH_GET:u64=0x158C3F087DC97878;
 const MIN_SPACING:Duration=Duration::from_millis(250);
 const ALIVE_INTERVAL:Duration=Duration::from_secs(1);
 const STALL_LIMIT:Duration=Duration::from_secs(5);
-const PROFILE_MASK:u16=config::ASSIST_MASK as u16;
-fn profile_bits(mask:u16)->u8{(mask&PROFILE_MASK) as u8}
+const PROFILE_MASK:u16=config::ASSIST_MASK;
+fn profile_bits(mask:u16)->u16{mask&PROFILE_MASK}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Mode { Health,Stamina,Wanted,Ammo,Vitals,VehicleRepair,VehicleUnlock,VehicleAlarm,VehicleStart,VehicleKeys,VehicleHotwire }
@@ -194,10 +194,10 @@ fn maintain(s:&Session<'_>,p:Player,mode:Mode,vehicle:Option<Guid>,entry:&mut En
     }
 }
 pub(crate) fn preferred(mode:Mode)->bool{
-    u16::from(config::selected_assists())&mode.bit()!=0
+    config::selected_assists()&mode.bit()!=0
 }
 pub(crate) fn edit_preference(mode:Mode)->&'static str{
-    if mode.bit()&PROFILE_MASK==0{return "Vehicle assists are session-only.";}
+    if mode.bit()&PROFILE_MASK==0{return "This assist is session-only.";}
     // Only the preference changes. Suppress any pending restore of this
     // mode; never start/stop game maintenance from the UI thread.
     cancel_restore(mode.bit());
@@ -212,30 +212,31 @@ fn reconcile_profile(active:u16,desired:u16)->(u16,u16){
     let retained=active&(!PROFILE_MASK|desired);
     (retained,desired&!retained)
 }
-pub(crate) fn apply_profile(s:&Session<'_>,p:Player,expected:u8)->Result<&'static str,&'static str>{
-    let expected=u16::from(expected);
-    if expected&!PROFILE_MASK!=0||u16::from(config::selected_assists())!=expected{
+pub(crate) fn apply_profile(s:&Session<'_>,p:Player,expected:u16)->Result<&'static str,&'static str>{
+    if expected&!PROFILE_MASK!=0||config::selected_assists()!=expected{
         return Err("Assist preferences changed; select Apply again.");
     }
     alive(s,p)?;
     check_stop()?;
     let now=Instant::now();
     clear_stale(now,Some(p));
-    // Keep active matching resource modes and all unrelated vehicle assists.
-    // Turning off resource modes changes local state only. Starting missing
+    // Keep active matching preferences and all session-only vehicle assists.
+    // Turning off deselected modes changes local state only. Starting missing
     // modes is staged through the existing checked restore scheduler.
     let missing={
         let mut state=STATE.lock().unwrap_or_else(|e|e.into_inner());
         let (retained,missing)=reconcile_profile(state.as_ref().map_or(0,|a|a.mask),expected);
         if retained==0{*state=None;}
         else if let Some(active)=state.as_mut(){
-            active.mask=retained;
+            for mode in MODES{
+                if active.mask&mode.bit()!=0&&retained&mode.bit()==0{active.disable(mode);}
+            }
             active.last_tick=now;
         }
         missing
     };
     RESTORE.lock().unwrap_or_else(|e|e.into_inner()).arm(p,missing,now);
-    if missing==0{Ok("Current resource assists match selected preferences.")}
+    if missing==0{Ok("Current assists match selected preferences.")}
     else{Ok("Applying selected assists in sequence for this player.")}
 }
 pub(crate) fn toggle(s:&Session<'_>,p:Player,mode:Mode)->Result<&'static str,&'static str>{
@@ -255,6 +256,11 @@ pub(crate) fn toggle(s:&Session<'_>,p:Player,mode:Mode)->Result<&'static str,&'s
     Ok("Automatic assist enabled for this player.")
 }
 fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
+    // Restore uses this same path as live toggles; a saved preference
+    // must not bypass a feature disabled in the current INI.
+    if !Action::ToggleAssist(mode).allowed(config::get()){
+        return Err("Assist disabled by feature configuration.");
+    }
     clear_stale(Instant::now(),Some(p));
     s.preflight(mode.required())?;
     alive(s,p)?;
@@ -370,7 +376,7 @@ impl Restore{
 }
 static RESTORE:Mutex<Restore>=Mutex::new(Restore::new());
 fn cancel_restore(mask:u16){
-    RESTORE.lock().unwrap_or_else(|e|e.into_inner()).suppress(u16::from(config::get().assists.mask),mask);
+    RESTORE.lock().unwrap_or_else(|e|e.into_inner()).suppress(config::get().assists.mask,mask);
 }
 fn restore_step(s:&Session<'_>,p:Option<Player>,now:Instant,paused:bool)->Option<String>{
     // Restoration and ordinary maintenance share the same native-work
@@ -380,9 +386,9 @@ fn restore_step(s:&Session<'_>,p:Option<Player>,now:Instant,paused:bool)->Option
         let mut restore=RESTORE.lock().unwrap_or_else(|e|e.into_inner());
         // A preference cleared after Apply was queued must not start a
         // new mode. Edits never add modes to an in-progress restore plan.
-        restore.suppress(u16::from(config::get().assists.mask),!u16::from(config::selected_assists()));
+        restore.suppress(config::get().assists.mask,!config::selected_assists());
         if let Some(at)=earliest{restore.defer_until(at);}
-        restore.plan(u16::from(config::get().assists.mask),p,now,paused)
+        restore.plan(config::get().assists.mask,p,now,paused)
     };
     let (p,mode)=job?;
     // Validate life/identity before each restoration, even if an earlier
@@ -481,15 +487,14 @@ pub(crate) fn tick(s:&Session<'_>,foreground_job:bool)->(bool,Option<String>){
 mod tests{
     use super::*;
     fn ms(n:u64)->Duration{Duration::from_millis(n)}
-    #[test] fn persisted_mode_mapping_excludes_vehicle_repair(){
-        for (i,mode) in [Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals].into_iter().enumerate(){
-            assert_eq!(mode.bit(),1u16<<i);
+    #[test] fn persisted_mode_mapping_keeps_legacy_bits_and_selected_vehicle_modes(){
+        for (mode,bit) in [Mode::Health,Mode::Stamina,Mode::Wanted,Mode::Ammo,Mode::Vitals,
+            Mode::VehicleUnlock,Mode::VehicleAlarm,Mode::VehicleStart].into_iter().zip(config::ASSIST_BITS){
+            assert_eq!(mode.bit(),bit);
             assert_ne!(mode.bit()&PROFILE_MASK,0);
         }
+        assert_eq!(config::ASSIST_BITS.into_iter().fold(0,|mask,bit|mask|bit),PROFILE_MASK);
         assert_eq!(Mode::VehicleRepair.bit()&PROFILE_MASK,0);
-        assert_eq!(Mode::VehicleUnlock.bit()&PROFILE_MASK,0);
-        assert_eq!(Mode::VehicleAlarm.bit()&PROFILE_MASK,0);
-        assert_eq!(Mode::VehicleStart.bit()&PROFILE_MASK,0);
         assert_ne!(Mode::VehicleStart.bit(),0);
         assert_eq!(Mode::VehicleKeys.bit()&PROFILE_MASK,0);
         assert_eq!(Mode::VehicleHotwire.bit()&PROFILE_MASK,0);
@@ -497,15 +502,16 @@ mod tests{
         assert_eq!(Mode::VehicleHotwire.required(),trainer::AUTO_HOTWIRE_REQUIRED);
         let all=MODES.into_iter().fold(0,|mask,m|mask|m.bit());
         assert_eq!(all.count_ones() as usize,MODES.len());
-        assert_eq!(profile_bits(Mode::VehicleAlarm.bit()|Mode::VehicleStart.bit()|Mode::Health.bit()),1);
+        assert_eq!(profile_bits(Mode::VehicleAlarm.bit()|Mode::VehicleStart.bit()|Mode::Health.bit()),385);
         assert_eq!(Mode::VehicleUnlock.interval(),MIN_SPACING);
         assert_eq!(Mode::VehicleUnlock.required(),trainer::AUTO_UNLOCK_REQUIRED);
     }
-    #[test] fn applying_profile_preserves_vehicle_and_skips_active_modes(){
+    #[test] fn applying_profile_preserves_session_modes_and_skips_active_modes(){
         let vehicle=MODES.into_iter().fold(0,|mask,m|mask|m.bit())&!PROFILE_MASK;
         for active in 0u16..=2047{
-            for desired in 0u16..=PROFILE_MASK{
-                let (retained,missing)=reconcile_profile(active,desired);
+            for raw in 0u16..=PROFILE_MASK{
+                let desired=raw&PROFILE_MASK;
+                let (retained,missing)=reconcile_profile(active,raw);
                 assert_eq!(retained&vehicle,active&vehicle);
                 assert_eq!(retained&PROFILE_MASK,active&desired);
                 assert_eq!(missing,desired&!active);
@@ -552,6 +558,19 @@ mod tests{
         assert_eq!(restore.plan(mask,Some(p),now+ms(1100),false),Some((p,Mode::Ammo)));
         restore.completed(now+ms(1100));
         assert_eq!(restore.plan(mask,Some(p),now+ms(2000),false),None);
+    }
+    #[test] fn launch_restore_only_accepts_supported_vehicle_preferences(){
+        let now=Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:1};
+        let all=MODES.into_iter().filter(|m|m.index()>=Mode::VehicleRepair.index()).fold(0,|mask,m|mask|m.bit());
+        let mut restore=Restore::new();
+        assert_eq!(restore.plan(all,Some(p),now,false),None);
+        for (i,mode) in [Mode::VehicleUnlock,Mode::VehicleAlarm,Mode::VehicleStart].into_iter().enumerate(){
+            let at=now+ms(600+i as u64*250);
+            assert_eq!(restore.plan(all,Some(p),at,false),Some((p,mode)));
+            restore.completed(at);
+        }
+        assert_eq!(restore.plan(all,Some(p),now+ms(2000),false),None);
     }
     #[test] fn restoration_respects_shared_native_slot_and_stall(){
         let now=Instant::now();
@@ -656,7 +675,7 @@ mod tests{
         assert_eq!(active.entry.driver,trainer::EngineAttempt::observed(Some(Guid([9,10]))));
         assert_eq!(active.mask,Mode::VehicleRepair.bit());
         assert_eq!(active.vehicle,Some(Guid([5,6])));
-        assert_eq!(reconcile_profile(Mode::VehicleUnlock.bit(),0),(Mode::VehicleUnlock.bit(),0));
+        assert_eq!(reconcile_profile(Mode::VehicleUnlock.bit(),0),(0,0));
         active.disable(Mode::VehicleAlarm);
         assert_eq!(active.entry.alarm,trainer::AlarmAttempt::default());
         assert_eq!(active.entry.driver,trainer::EngineAttempt::observed(Some(Guid([9,10]))));
@@ -676,7 +695,7 @@ mod tests{
         assert_eq!(entry_prerequisites(Work::Maintain(Mode::VehicleStart),start),[None,None]);
         assert_eq!(entry_prerequisites(Work::Maintain(Mode::VehicleKeys),keys|hotwire),[None,None]);
         assert_eq!(entry_prerequisites(Work::Watchdog,keys|hotwire),[None,None]);
-        assert_eq!(profile_bits(keys|hotwire|start),0);
+        assert_eq!(profile_bits(keys|hotwire|start),start);
         let p=Player{ped:Guid([1,2]),index:0,character:1};
         let mut active=Active::new(p,Instant::now());
         active.mask=keys|hotwire|start;
