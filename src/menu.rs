@@ -75,6 +75,7 @@ impl Page {
         match self{
             Self::Player=>Some(trainer::ProtectionScope::Player),
             Self::VehicleProtection=>Some(trainer::ProtectionScope::Vehicle),
+            Self::VehicleSeats=>Some(trainer::ProtectionScope::VehicleSeats),
             _=>None,
         }
     }
@@ -174,7 +175,8 @@ const VEHICLE_PROTECTION:&[Item]=&[Item::Action(Action::ToggleVehicleDamageProte
 const VEHICLE_STATUS:&[Item]=&[Item::Action(Action::InspectVehicleStatus),Item::VehicleModelInfo,
     Item::VehicleHealthInfo(0),Item::VehicleHealthInfo(1),Item::VehicleHealthInfo(2),Item::VehicleSpeedInfo,
     Item::VehicleLockInfo,Item::VehicleDamageInfo,Item::Back];
-const VEHICLE_SEATS:&[Item]=&[Item::Action(Action::InspectSeats),Item::SeatCurrent,Item::SeatChoice,Item::SeatInfo,Item::ApplySeat,Item::Back];
+const VEHICLE_SEATS:&[Item]=&[Item::Action(Action::SelectVehicleAhead),Item::Action(Action::ClearVehicleSelection),
+    Item::Action(Action::InspectSeats),Item::SeatCurrent,Item::SeatChoice,Item::SeatInfo,Item::ApplySeat,Item::Back];
 const TELEPORT:&[Item]=&[Item::Action(Action::Waypoint),Item::Action(Action::ToCompanion),Item::Action(Action::Forward),Item::Page(Page::Locations),Item::Page(Page::Coordinates),
     Item::Action(Action::PreviousPosition),Item::Page(Page::WaypointManager),Item::Action(Action::CancelTeleport),Item::Back];
 const WAYPOINT_MANAGER:&[Item]=&[Item::Action(Action::InspectWaypoint),Item::WaypointInfo,Item::WaypointDistance,
@@ -457,7 +459,9 @@ impl Nav {
             },
             Item::Back=>self.back(),
             Item::Action(a @ (Action::SelectVehicleAhead|Action::ClearVehicleSelection))=>{
-                if let Some(p)=self.player{self.lock_shown=None;native::submit_for_player(a,p);}
+                if self.row(Item::Action(a)).1{
+                    if let Some(p)=self.player{self.lock_shown=None;self.seats=SeatSelection::new();native::submit_for_player(a,p);}
+                }
             },
             Item::Action(a @ (Action::VehicleLock(..)|Action::SuppressVehicleAlarm(_)))=>{
                 // Only act on the target actually painted, not a new nearest
@@ -648,7 +652,8 @@ impl Nav {
                 } else {
                     self.player.is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy()
                         && (a!=Action::PreviousPosition || self.player.is_some_and(teleport::has_previous))
-                        && match a {Action::InspectCash=>cash::available(),Action::GrantCash(amount)=>cash::valid_amount(amount)&&cash::can_grant(),
+                        && match a {Action::SelectVehicleAhead|Action::ClearVehicleSelection if self.page==Page::VehicleSeats=>config::get().nearby_vehicle_entry,
+                            Action::InspectCash=>cash::available(),Action::GrantCash(amount)=>cash::valid_amount(amount)&&cash::can_grant(),
                             Action::AcquireWeapon(index)=>acquisition::can_acquire(self.player,index),
                             Action::SpawnVehicle(..)=>spawn::available(),
                             Action::RecheckSpawn=>spawn::can_recheck(self.player),
@@ -702,7 +707,11 @@ impl Nav {
             Item::VehicleSpeedInfo=>(trainer::sampled_vehicle_status(self.player).and_then(|v|v.speed_kmh).map_or("Speed: unavailable".into(),|v|format!("Sample speed: {v:.1} km/h")),false),
             Item::VehicleLockInfo=>(trainer::sampled_vehicle_status(self.player).map_or("Doors: unavailable".into(),|v|format!("Doors: {}",trainer::lock_label(v.lock))),false),
             Item::VehicleDamageInfo=>(trainer::sampled_vehicle_status(self.player).map_or("Damage flag: unavailable".into(),|v|format!("Can take damage: {}",if v.can_damage{"Yes"}else{"No"})),false),
-            Item::SeatCurrent=>(self.seats.shown.map_or_else(||if trainer::nearby_entry_available(){"Current / nearby: waiting for vehicle".into()}else{"Current seat: waiting for vehicle".into()},|v|v.target_label()),false),
+            Item::SeatCurrent=>(self.seats.shown.map_or_else(||{
+                if let Some(reason)=trainer::manual_vehicle_error(self.player){reason.into()}
+                else if trainer::nearby_entry_available(){"Current / nearby: waiting for vehicle".into()}
+                else{"Current seat: waiting for vehicle".into()}
+            },|v|v.target_label()),false),
             Item::SeatChoice=>(self.seats.shown.map_or("Select seat: waiting for sample".into(),|v|format!("{} / {}: {}  < >{}",self.seats.slot+1,v.count,trainer::seat_label(self.seats.slot),if self.seats.chosen.is_none(){" / OK select"}else{""})),self.seats.shown.is_some()),
             Item::SeatInfo=>(self.seats.shown.map_or("Seat state: unavailable".into(),|v|format!("Sampled state: {}",v.state(self.seats.slot).label())),false),
             Item::ApplySeat=>{

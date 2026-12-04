@@ -184,7 +184,8 @@ impl Action {
             Self::TestInfiniteClip(_)=>cfg.infinite_clip,
             Self::AcquireWeapon(_)=>cfg.weapon_acquisition,
             Self::EnterSeat(..)=>cfg.nearby_vehicle_entry,
-            Self::SelectVehicleAhead|Self::ClearVehicleSelection|Self::ToggleAssist(assist::Mode::VehicleUnlock)=>cfg.nearby_vehicle_lock,
+            Self::SelectVehicleAhead|Self::ClearVehicleSelection=>cfg.nearby_vehicle_lock||cfg.nearby_vehicle_entry,
+            Self::ToggleAssist(assist::Mode::VehicleUnlock)=>cfg.nearby_vehicle_lock,
             Self::SpawnVehicle(..)|Self::CancelSpawn|Self::RecheckSpawn=>cfg.vehicle_spawn,
             _=>true,
         }
@@ -461,12 +462,17 @@ fn check_nearby_target(s:&Session<'_>,p:Player,v:Guid,radius:u8)->Result<(),&'st
 fn lock_target(s:&Session<'_>,p:Player,cfg:config::Settings)->Result<VehicleTarget,&'static str>{
     if let Some(target)=occupied_target(s,p)?{return Ok(target);}
     if !cfg.nearby_vehicle_lock{return Err("Enter a current vehicle; nearby lookup disabled in INI.");}
+    selected_or_nearby_vehicle(s,p,cfg.nearby_vehicle_radius_m)
+}
+// A failed, stale or out-of-range explicit selection is authoritative until
+// cleared; neither lock nor seat actions may substitute a different vehicle.
+fn selected_or_nearby_vehicle(s:&Session<'_>,p:Player,radius:u8)->Result<VehicleTarget,&'static str>{
     if let Some(selected)=manual_vehicle_result(p,std::time::Instant::now()){
         let v=selected?;
-        check_nearby_target(s,p,v,cfg.nearby_vehicle_radius_m)?;
+        check_nearby_target(s,p,v,radius)?;
         return Ok(VehicleTarget{vehicle:v,nearby:true});
     }
-    find_nearby_vehicle(s,p,cfg.nearby_vehicle_radius_m)
+    find_nearby_vehicle(s,p,radius)
 }
 fn find_nearby_vehicle(s:&Session<'_>,p:Player,radius:u8)->Result<VehicleTarget,&'static str>{
     s.preflight(NEARBY_VEHICLE_REQUIRED).map_err(|_|"Nearby vehicle lookup unavailable.")?;
@@ -493,13 +499,13 @@ fn find_nearby_vehicle(s:&Session<'_>,p:Player,radius:u8)->Result<VehicleTarget,
     Ok(VehicleTarget{vehicle:v,nearby:true})
 }
 pub(crate) fn nearby_entry_available()->bool{
-    config::get().nearby_vehicle_entry&&crate::native::has_all(NEARBY_VEHICLE_REQUIRED)
+    config::get().nearby_vehicle_entry&&(crate::native::has_all(NEARBY_VEHICLE_REQUIRED)||crate::native::has_all(VEHICLE_RAY_REQUIRED))
 }
 fn seat_target(s:&Session<'_>,p:Player)->Result<VehicleTarget,&'static str>{
     if let Some(target)=occupied_target(s,p)?{return Ok(target);}
     let cfg=config::get();
     if !cfg.nearby_vehicle_entry{return Err("Enter a current vehicle; nearby entry disabled in INI.");}
-    find_nearby_vehicle(s,p,cfg.nearby_vehicle_radius_m)
+    selected_or_nearby_vehicle(s,p,cfg.nearby_vehicle_radius_m)
 }
 // A single short synchronous ray, ONLY on explicit selection. No physics
 // probes in automatic previews, no raw pool traversal or internal converter.
@@ -565,34 +571,47 @@ impl ManualVehicleSelection{
 }
 fn manual_vehicle_result(p:Player,now:std::time::Instant)->Option<Result<Guid,&'static str>>{
     let view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
-    if view.current_scope(now)!=Some(ProtectionScope::Vehicle){return None;}
+    if !view.current_scope(now).is_some_and(ProtectionScope::vehicle_selection){return None;}
     view.manual.map(|m|m.checked(p,now))
+}
+pub(crate) fn manual_vehicle_error(player:Option<Player>)->Option<&'static str>{
+    manual_vehicle_result(player?,std::time::Instant::now())?.err()
 }
 fn select_vehicle_ahead(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
     let now=std::time::Instant::now();
     let generation={
         let mut view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
-        if view.current_scope(now)!=Some(ProtectionScope::Vehicle){return Err("Open Vehicle access / protection first.");}
+        let scope=view.current_scope(now).ok_or("Open Vehicle access / protection or Vehicle seats first.")?;
+        if !scope.vehicle_selection(){return Err("Open Vehicle access / protection or Vehicle seats first.");}
+        if scope==ProtectionScope::VehicleSeats&&!config::get().nearby_vehicle_entry{
+            return Err("Nearby entry disabled in INI.");
+        }
         // A failed manual pick must not silently fall back to another car.
         view.manual=Some(ManualVehicleSelection{player:p,at:now,result:Err("Vehicle selection pending.")});
         view.sample=None;view.last_probe=None;view.generation=view.generation.wrapping_add(1);
         view.generation
     };
+    invalidate_seats();
     let result=ray_vehicle(s,p,config::get().nearby_vehicle_radius_m);
     let now=std::time::Instant::now();
     let mut view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
-    if view.generation!=generation||view.current_scope(now)!=Some(ProtectionScope::Vehicle){
+    if view.generation!=generation||!view.current_scope(now).is_some_and(ProtectionScope::vehicle_selection){
         return Err("Vehicle selection cancelled: menu changed.");
     }
     view.manual=Some(ManualVehicleSelection{player:p,at:now,result});
     view.sample=None;view.last_probe=None;
     drop(view);
     crate::experiments::note(format!("Explicit vehicle ray selection: {} {:?}",p.name(),result));
-    result.map(|_|"Vehicle selected; check preview, then Lock/Unlock.")
+    result.map(|_|"Vehicle selected; check preview before lock, alarm or seat actions.")
 }
 fn clear_vehicle_selection()->Result<&'static str,&'static str>{
     let mut view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    if !view.current_scope(std::time::Instant::now()).is_some_and(ProtectionScope::vehicle_selection){
+        return Err("Open Vehicle access / protection or Vehicle seats first.");
+    }
     view.manual=None;view.sample=None;view.last_probe=None;view.generation=view.generation.wrapping_add(1);
+    drop(view);
+    invalidate_seats();
     Ok("Automatic vehicle lookup restored.")
 }
 fn set_vehicle_lock(s:&Session<'_>,p:Player,lock:bool,expected:Option<VehicleTarget>)->Result<&'static str,&'static str>{
@@ -857,7 +876,10 @@ fn set_all_buffs(s:&Session<'_>,p:Player,enable:bool)->Result<&'static str,&'sta
 // The UI only publishes interest; the serialized script dispatcher owns
 // every native read. No continuous enforcement of damage/tyre flags.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum ProtectionScope { Player,Vehicle }
+pub(crate) enum ProtectionScope { Player,Vehicle,VehicleSeats }
+impl ProtectionScope{
+    fn vehicle_selection(self)->bool{matches!(self,Self::Vehicle|Self::VehicleSeats)}
+}
 #[derive(Clone,Copy)]
 pub(crate) struct ProtectionSample{
     player:Player,scope:ProtectionScope,at:std::time::Instant,
@@ -901,7 +923,12 @@ impl ProtectionView{
         if previous!=scope||scope.is_none()&&self.interest.is_some(){
             self.generation=self.generation.wrapping_add(1);
             self.sample=None;
-            self.manual=None;
+            // Keep the explicit selection only across the two vehicle access
+            // pages while the original UI lease is still alive.
+            if !(previous.is_some_and(ProtectionScope::vehicle_selection)
+                &&scope.is_some_and(ProtectionScope::vehicle_selection)){
+                self.manual=None;
+            }
             self.last_probe=None;
         }
         self.interest=scope.map(|scope|(scope,now));
@@ -916,7 +943,14 @@ impl ProtectionView{
     }
 }
 pub(crate) fn protection_interest(scope:Option<ProtectionScope>){
-    PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner()).interest(scope,std::time::Instant::now());
+    let now=std::time::Instant::now();
+    let mut view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
+    let previous=view.current_scope(now);
+    let seats_changed=previous!=scope&&(previous==Some(ProtectionScope::VehicleSeats)
+        ||scope==Some(ProtectionScope::VehicleSeats));
+    view.interest(scope,now);
+    drop(view);
+    if seats_changed{invalidate_seats();}
 }
 pub(crate) fn sampled_protection(player:Option<Player>,scope:ProtectionScope)->Option<ProtectionSample>{
     PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner()).sampled(player,scope,std::time::Instant::now())
@@ -979,6 +1013,9 @@ pub(crate) fn tick_protection(s:&Session<'_>,paused:bool){
     let (scope,generation)={
         let mut view=PROTECTION_VIEW.lock().unwrap_or_else(|e|e.into_inner());
         let Some(scope)=view.current_scope(now) else{view.sample=None;return;};
+        // Seat sampling has its own existing read lease. This scope only
+        // preserves selection; do not perform extra lock/protection reads.
+        if scope==ProtectionScope::VehicleSeats{return;}
         if view.last_probe.is_some_and(|at|now.saturating_duration_since(at)<PROTECTION_INTERVAL){return;}
         view.last_probe=Some(now);
         (scope,view.generation)
@@ -1008,7 +1045,7 @@ pub(crate) struct SeatBinding{
 #[derive(Clone,Copy)]
 pub(crate) struct SeatSample{
     player:Player,pub vehicle:Guid,model:u64,pub count:u8,pub current:Option<u8>,
-    states:[SeatState;SEAT_LIMIT],at:std::time::Instant,
+    states:[SeatState;SEAT_LIMIT],at:std::time::Instant,manual:bool,
 }
 impl SeatSample{
     pub(crate) fn state(self,slot:u8)->SeatState{
@@ -1019,7 +1056,7 @@ impl SeatSample{
         let name=crate::vehicle_catalog::name_for_model(self.model);
         match self.current{
             Some(slot)=>format!("Current: {} ({} seats)",seat_label(slot),self.count),
-            None=>format!("Nearby: {} ({} seats)",name.unwrap_or("Road vehicle"),self.count),
+            None=>format!("{}: {} ({} seats)",if self.manual{"Selected"}else{"Nearby"},name.unwrap_or("Road vehicle"),self.count),
         }
     }
     pub(crate) fn binding(self)->SeatBinding{
@@ -1110,7 +1147,9 @@ fn read_seats(s:&Session<'_>,p:Player,target:VehicleTarget)->Result<SeatSample,&
             return Err("Player seat changed during sample.");
         }
     }
-    Ok(SeatSample{player:p,vehicle:v,model,count,current,states,at:std::time::Instant::now()})
+    let at=std::time::Instant::now();
+    let manual=target.nearby&&manual_vehicle_result(p,at)==Some(Ok(v));
+    Ok(SeatSample{player:p,vehicle:v,model,count,current,states,at,manual})
 }
 pub(crate) fn seat_values(s:&Session<'_>,p:Player)->Result<SeatSample,&'static str>{
     let target=seat_target(s,p)?;
@@ -1153,8 +1192,8 @@ fn move_seat(s:&Session<'_>,p:Player,binding:SeatBinding,slot:u8,nearby:bool)->R
         check_vehicle(s,p,v)?;
         if s.optional_guid(SEAT_PED,&origin)?!=Some(p.ped){return Err("Player left the sampled seat.");}
     }
-    // Re-resolve the exact nearest GUID immediately before an entry. Never
-    // select a replacement car if another vehicle has moved closer.
+    // Re-resolve the exact selected/nearest GUID immediately before entry.
+    // Never select a replacement car if the original target changes.
     if seat_target(s,p)?!=target{return Err("Selected vehicle changed; refresh seats.");}
     if s.optional_guid(SEAT_PED,&destination)?.is_some()||!s.flag(SEAT_FREE,&destination)?{
         return Err("Selected seat no longer free.");
@@ -1982,9 +2021,19 @@ mod tests{
         view.manual=Some(pick);
         view.interest(Some(ProtectionScope::Vehicle),now);
         assert!(view.manual.is_some());
-        view.interest(None,now);
+        view.interest(Some(ProtectionScope::VehicleSeats),now);
+        assert_eq!(view.manual.unwrap().checked(p,now),Ok(Guid([3,4])));
+        view.interest(Some(ProtectionScope::Vehicle),now);
+        assert!(view.manual.is_some());
+        view.interest(Some(ProtectionScope::VehicleSeats),now+PROTECTION_LEASE);
         assert!(view.manual.is_none());
-        let off=config::Settings{nearby_vehicle_lock:false,..config::Settings::default()};
+        view.manual=Some(failed);
+        view.interest(None,now+PROTECTION_LEASE);
+        assert!(view.manual.is_none());
+        let entry_only=config::Settings{nearby_vehicle_lock:false,..config::Settings::default()};
+        assert!(Action::SelectVehicleAhead.allowed(entry_only));
+        assert!(Action::ClearVehicleSelection.allowed(entry_only));
+        let off=config::Settings{nearby_vehicle_entry:false,..entry_only};
         assert!(!Action::SelectVehicleAhead.allowed(off));
         assert!(!Action::ClearVehicleSelection.allowed(off));
     }
@@ -2036,9 +2085,10 @@ mod tests{
     #[test] fn seat_samples_keep_entry_and_current_move_distinct(){
         let mut sample=SeatSample{player:Player{ped:Guid([1,2]),index:0,character:0x2FE5AF54},
             vehicle:Guid([3,4]),model:crate::vehicle_catalog::get(0).unwrap().model,count:4,current:None,
-            states:[SeatState::Free;SEAT_LIMIT],at:std::time::Instant::now()};
+            states:[SeatState::Free;SEAT_LIMIT],at:std::time::Instant::now(),manual:false};
         assert!(sample.nearby());
         assert!(sample.target_label().starts_with("Nearby:"));
+        assert!(SeatSample{manual:true,..sample}.target_label().starts_with("Selected:"));
         let entry=sample.action(0);
         assert_eq!(entry,Action::EnterSeat(sample.binding(),0));
         assert!(sample.accepts(entry));
