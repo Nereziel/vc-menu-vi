@@ -337,6 +337,28 @@ fn read_level(s:&Session<'_>,scope:u32,i:usize)->Result<u8,&'static str>{
     if (0..=i32::from(LEVEL_MAX[i])).contains(&v) {Ok(v as u8)}
     else {Err("Saved fitness level outside its documented range.")}
 }
+// Sample only the known Focus capacity pair and saved Focus level for
+// explicit ability diagnostics. Optional unavailable fields stay missing;
+// no stat write, unidentified character index or cache mutation.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) struct FocusContext{
+    pub live_capacity:Option<[u8;2]>,
+    pub saved_capacity:Option<[u8;2]>,
+    pub saved_level:Option<u8>,
+}
+pub(crate) fn focus_context(s:&Session<'_>,p:Player)->Result<FocusContext,&'static str>{
+    s.check_player(p)?;
+    let owner=scope(p)?;
+    let live_capacity=if s.preflight(&[RANK_GET]).is_ok(){pair(s,p,3).ok()}else{None};
+    s.check_player(p)?;
+    let (saved_capacity,saved_level)=if s.preflight(FITNESS_READ).is_ok(){
+        let capacity=saved_pair(s,owner,3).ok();
+        s.check_player(p)?;
+        (capacity,read_level(s,owner,2).ok())
+    }else{(None,None)};
+    s.check_player(p)?;
+    Ok(FocusContext{live_capacity,saved_capacity,saved_level})
+}
 pub(crate) fn collect_fitness(s:&Session<'_>,p:Player)->Result<FitnessSnapshot,&'static str>{
     s.preflight(FITNESS_READ)?;
     s.check_player(p)?;

@@ -500,6 +500,7 @@ extern "system" fn update_detour(collection:*mut c_void) {
             let current=session.player().ok().map(|p|(p,now));
             *PLAYER.lock().unwrap_or_else(|e|e.into_inner())=current;
             crate::armor_parts::observe_player(current.map(|(p,_)|p));
+            trainer::observe_focus_player(current.map(|(p,_)|p));
             *last=Some(now);
         }
     }

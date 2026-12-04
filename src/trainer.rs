@@ -161,7 +161,7 @@ impl ExtraWeather{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Action {
-    Health,Stamina,Vitals,InspectVitalParts,CaptureArmorBaseline,CompareArmorBaseline,GrantBodyArmor,InspectBodyArmor,InspectFocus,ClearWanted,RefillAmmo,MaxOwnedAmmo,
+    Health,Stamina,Vitals,InspectVitalParts,CaptureArmorBaseline,CompareArmorBaseline,GrantBodyArmor,InspectBodyArmor,InspectFocus,CaptureFocusBaseline,CompareFocusBaseline,ClearWanted,RefillAmmo,MaxOwnedAmmo,
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
@@ -177,7 +177,7 @@ impl Action {
         match self {
             Self::InspectFitness|Self::CaptureFitnessProgress|Self::CompareFitnessProgress=>cfg.fitness_saved,
             Self::SetFitness(..)|Self::MaxFitness(..)=>cfg.fitness_saved,
-            Self::InspectFocus=>cfg.focus,
+            Self::InspectFocus|Self::CaptureFocusBaseline|Self::CompareFocusBaseline=>cfg.focus,
             Self::TestAllBuffs(_)=>cfg.buffs,
             Self::GrantBodyArmor|Self::InspectBodyArmor|Self::ToggleAssist(assist::Mode::ArmorStock)=>cfg.armor_items,
             Self::TestWeather(_)=>cfg.weather_extra,
@@ -221,6 +221,8 @@ impl Action {
             Self::TestInfiniteClip(true)=>"No reload ON (test)",
             Self::TestInfiniteClip(false)=>"No reload OFF (test)",
             Self::InspectFocus=>"Read special ability state",
+            Self::CaptureFocusBaseline=>"Capture Focus baseline",
+            Self::CompareFocusBaseline=>"Compare Focus baseline",
             Self::InspectWeapons=>"Refresh full catalog (optional)",
             Self::InspectAmmoPools=>"Refresh ammo types (optional)",
             Self::RaiseAmmoPool(..)=>"Raise shared ammo reserve",
@@ -300,7 +302,7 @@ impl Action {
             Self::Vitals=>&[HEALTH_GET,VITAL_GET,VITAL_MAX,VITAL_SET],
             Self::InspectVitalParts|Self::CaptureArmorBaseline|Self::CompareArmorBaseline=>&[HEALTH_GET,VITAL_GET,VITAL_MAX],
             Self::TestAllBuffs(_)=>BUFF_REQUIRED,
-            Self::InspectFocus=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET],
+            Self::InspectFocus|Self::CaptureFocusBaseline|Self::CompareFocusBaseline=>&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET],
             Self::InspectWeapons|Self::InspectAmmoPools=>equipment::INSPECT_REQUIRED,
             Self::RaiseAmmoPool(..)=>equipment::REQUIRED,
             Self::AcquireWeapon(_)=>acquisition::REQUIRED,
@@ -361,15 +363,49 @@ impl Action {
     }
 }
 
-#[derive(Clone,Copy,Debug)]
+const FOCUS_SAMPLE_AGE:Duration=Duration::from_secs(10);
+const FOCUS_COMPARE_AGE:Duration=Duration::from_secs(30*60);
+#[derive(Clone,Copy,Debug,PartialEq)]
 struct FocusSlot {enabled:bool,active:bool,amount:f32}
+impl FocusSlot{
+    fn state(self)->&'static str{
+        if self.active{"active"}else if self.enabled{"enabled"}else{"disabled"}
+    }
+}
+#[derive(Clone,Copy,Debug)]
+struct FocusView {player:Player,slots:[FocusSlot;2],context:stats::FocusContext,at:Instant}
 #[derive(Clone,Copy)]
-struct FocusView {player:Player,slots:[FocusSlot;2]}
-static FOCUS_VIEW:std::sync::Mutex<Option<FocusView>>=std::sync::Mutex::new(None);
-fn read_focus(s:&Session<'_>,p:Player)->Result<[FocusSlot;2],&'static str>{
+struct FocusComparison {before:FocusView,after:Option<FocusView>}
+impl FocusComparison{
+    fn pending(self,p:Player,now:Instant)->bool{
+        self.before.player==p&&self.after.is_none()&&now.saturating_duration_since(self.before.at)<FOCUS_COMPARE_AGE
+    }
+}
+#[derive(Default)]
+struct FocusDiagnostics {view:Option<FocusView>,comparison:Option<FocusComparison>}
+impl FocusDiagnostics{
+    fn observe_player(&mut self,p:Option<Player>){
+        if self.view.is_some_and(|v|Some(v.player)!=p){self.view=None;}
+        if self.comparison.is_some_and(|c|Some(c.before.player)!=p){self.comparison=None;}
+    }
+    fn pending(&self,p:Option<Player>,now:Instant)->Option<FocusView>{
+        let p=p?;
+        self.comparison.filter(|c|c.pending(p,now)).map(|c|c.before)
+    }
+}
+static FOCUS_DIAGNOSTICS:std::sync::Mutex<FocusDiagnostics>=std::sync::Mutex::new(FocusDiagnostics{view:None,comparison:None});
+pub(crate) fn observe_focus_player(player:Option<Player>){
+    if config::get().focus{
+        FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner()).observe_player(player);
+    }
+}
+fn read_focus(s:&Session<'_>,p:Player)->Result<FocusView,&'static str>{
+    s.check_player(p)?;
+    let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
+    if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
     let [a,b]=p.ped.0;
-    let mut result=[FocusSlot{enabled:false,active:false,amount:0.0};2];
-    for (i,v) in result.iter_mut().enumerate(){
+    let mut slots=[FocusSlot{enabled:false,active:false,amount:0.0};2];
+    for (i,v) in slots.iter_mut().enumerate(){
         s.check_player(p)?;
         let args=[a,b,i as u64];
         let enabled=s.flag(FOCUS_ENABLED,&args)?;
@@ -378,19 +414,108 @@ fn read_focus(s:&Session<'_>,p:Player)->Result<[FocusSlot;2],&'static str>{
         if !(0.0..=1_000_000.0).contains(&amount){return Err("Invalid raw ability amount.");}
         *v=FocusSlot{enabled,active,amount};
     }
+    let context=stats::focus_context(s,p)?;
     s.check_player(p)?;
-    Ok(result)
+    Ok(FocusView{player:p,slots,context,at:Instant::now()})
+}
+fn focus_change(before:FocusSlot,after:FocusSlot)->bool{
+    before.enabled!=after.enabled||before.active!=after.active||(before.amount-after.amount).abs()>0.01
+}
+fn focus_delta_label(slot:usize,before:FocusSlot,after:FocusSlot)->String{
+    let delta=if (after.amount-before.amount).abs()<=0.01{0.0}else{after.amount-before.amount};
+    if before.state()!=after.state(){format!("Ability {slot}: {delta:+.2} {}>{}",before.state(),after.state())}
+    else{format!("Ability {slot}: {delta:+.2} ({})",after.state())}
+}
+pub(crate) fn focus_compare_ready(player:Option<Player>)->bool{
+    FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner()).pending(player,Instant::now()).is_some()
+}
+pub(crate) fn focus_compare_status(player:Option<Player>)->&'static str{
+    if player.is_none(){return "no player";}
+    let state=FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner());
+    match state.comparison.filter(|c|Some(c.before.player)==player){
+        Some(c) if c.after.is_some()=>"completed",
+        Some(c) if c.before.at.elapsed()>=FOCUS_COMPARE_AGE=>"expired",
+        Some(_)=>"ready",
+        None=>"capture first",
+    }
 }
 // Read-only diagnostics; the old charge native did not refill the HUD.
-fn store_focus(player:Player,slots:[FocusSlot;2]){
-    *FOCUS_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(FocusView{player,slots});
+fn focus_sample(s:&Session<'_>,p:Player,action:Action)->Result<&'static str,&'static str>{
+    let before={
+        let mut state=FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner());
+        state.view=None;
+        match action{
+            Action::CaptureFocusBaseline|Action::InspectFocus=>{state.comparison=None;None},
+            Action::CompareFocusBaseline=>Some(state.pending(Some(p),Instant::now()).ok_or("Capture a fresh Focus baseline first.")?),
+            _=>return Err("Invalid Focus diagnostic action."),
+        }
+    };
+    let view=match read_focus(s,p){
+        Ok(view)=>view,
+        Err(e)=>{
+            FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner()).comparison=None;
+            return Err(e);
+        },
+    };
+    let mut state=FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner());
+    state.view=Some(view);
+    match action{
+        Action::CaptureFocusBaseline=>{
+            state.comparison=Some(FocusComparison{before:view,after:None});
+            drop(state);
+            experiments::note(format!("{} Focus baseline (read-only): slots={:?}; context={:?}",p.name(),view.slots,view.context));
+            Ok("Focus baseline captured; use ability normally, then compare.")
+        },
+        Action::CompareFocusBaseline=>{
+            let before=before.ok_or("Focus baseline unavailable.")?;
+            if !state.comparison.is_some_and(|c|c.pending(p,view.at)){
+                state.comparison=None;
+                return Err("Focus baseline expired; capture again.");
+            }
+            state.comparison=Some(FocusComparison{before,after:Some(view)});
+            drop(state);
+            let changed:Vec<_>=(0..view.slots.len()).filter(|&i|focus_change(before.slots[i],view.slots[i])).collect();
+            experiments::note(format!("{} Focus comparison: elapsed_ms={} changed_slots={changed:?}; before={:?} context={:?}; after={:?} context={:?}; correlation only, units and maximum unconfirmed",
+                p.name(),view.at.saturating_duration_since(before.at).as_millis(),before.slots,before.context,view.slots,view.context));
+            Ok(if changed.is_empty(){"No ability slot change observed above tolerance."}else{"Ability slot changes observed; export log. HUD mapping unconfirmed."})
+        },
+        Action::InspectFocus=>{
+            drop(state);
+            experiments::note(format!("{} raw ability slots (read-only): {:?}; context={:?}",p.name(),view.slots,view.context));
+            Ok("Raw ability values sampled; units and maximum unconfirmed.")
+        },
+        _=>Err("Invalid Focus diagnostic action."),
+    }
 }
 pub(crate) fn focus_label(player:Option<Player>,slot:usize)->String{
-    let view=(*FOCUS_VIEW.lock().unwrap_or_else(|e|e.into_inner())).filter(|v|Some(v.player)==player);
-    let Some(v)=view else{return format!("Ability {slot}: sample first");};
-    let Some(b)=v.slots.get(slot) else{return "Invalid ability slot".into();};
-    let state=if b.active{"active"}else if b.enabled{"enabled"}else{"disabled"};
-    format!("Ability {slot} ({state}): {:.2}",b.amount)
+    let state=FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(c)=state.comparison.filter(|c|Some(c.before.player)==player){
+        if let Some(after)=c.after{
+            let (Some(&a),Some(&b))=(c.before.slots.get(slot),after.slots.get(slot))else{return "Invalid ability slot".into();};
+            return focus_delta_label(slot,a,b);
+        }
+    }
+    let Some(v)=state.view.filter(|v|Some(v.player)==player)else{return format!("Ability {slot}: sample first");};
+    let Some(b)=v.slots.get(slot)else{return "Invalid ability slot".into();};
+    let prefix=if state.pending(player,Instant::now()).is_some(){"base "}else{""};
+    let stale=if v.at.elapsed()>=FOCUS_SAMPLE_AGE{" (stale)"}else{""};
+    format!("Ability {slot} ({}): {prefix}{:.2}{stale}",b.state(),b.amount)
+}
+pub(crate) fn focus_context_label(player:Option<Player>,level:bool)->String{
+    let state=FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner());
+    let Some(v)=state.view.filter(|v|Some(v.player)==player)else{
+        return if level{"Focus level (saved): sample first"}else{"Focus capacity: sample first"}.into();
+    };
+    let historical=state.comparison.is_some_and(|c|c.after.is_some()&&Some(c.before.player)==player);
+    let stale=if historical{" (after)"}else if v.at.elapsed()>=FOCUS_SAMPLE_AGE{" (stale)"}else{""};
+    if level{
+        // The saved level is zero-based; display matches the fitness editor.
+        let value=v.context.saved_level.map_or("?".into(),|x|(x+1).to_string());
+        format!("Focus level (saved): {value}{stale}")
+    }else{
+        let pair=|v:Option<[u8;2]>|v.map_or("?".into(),|[a,b]|if a==b{a.to_string()}else{format!("{a}/{b}")});
+        format!("Focus capacity: L {} S {}{stale}",pair(v.context.live_capacity),pair(v.context.saved_capacity))
+    }
 }
 
 pub(crate) fn vehicle(s:&Session<'_>,p:Player)->Result<Guid,&'static str> {
@@ -1785,15 +1910,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
             if enable {Ok("No reload requested (unverified). Turn OFF before switching player.")}
             else {Ok("No reload OFF requested (unverified). Restart if necessary.")}
         },
-        Action::InspectFocus=>{
-            *FOCUS_VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
-            let health=s.scalar(HEALTH_GET,&p.ped.0)? as i32;
-            if !(1..=1_000_000).contains(&health){return Err("Player dead or health unavailable.");}
-            let slots=read_focus(s,p)?;
-            experiments::note(format!("{} raw ability slots (read-only): {:?}",p.name(),slots));
-            store_focus(p,slots);
-            Ok("Raw ability values sampled; units and maximum unconfirmed.")
-        },
+        Action::InspectFocus|Action::CaptureFocusBaseline|Action::CompareFocusBaseline=>focus_sample(s,p,action),
         Action::ClearWanted=>{
             let current=s.scalar(WANTED_GET,&p.ped.0)?;
             if current>6{return Err("Wanted level outside documented range.");}
@@ -1956,9 +2073,39 @@ mod tests{
     }
     #[test] fn focus_diagnostics_are_read_only_and_opt_in(){
         let cfg=config::Settings{focus:true,..config::Settings::experiments_off()};
-        assert!(Action::InspectFocus.allowed(cfg));
-        assert!(!Action::InspectFocus.allowed(config::Settings::default()));
-        assert_eq!(Action::InspectFocus.required(),&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET]);
+        for action in [Action::InspectFocus,Action::CaptureFocusBaseline,Action::CompareFocusBaseline]{
+            assert!(action.allowed(cfg));
+            assert!(!action.allowed(config::Settings::default()));
+            assert_eq!(action.required(),&[HEALTH_GET,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET]);
+        }
+    }
+    #[test] fn focus_comparison_expires_and_cannot_follow_a_changed_player(){
+        let now=Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:1};
+        let other=Player{character:2,..p};
+        let slot=FocusSlot{enabled:true,active:false,amount:10.0};
+        let before=FocusView{player:p,slots:[slot;2],context:stats::FocusContext::default(),at:now};
+        let mut state=FocusDiagnostics{view:Some(before),comparison:Some(FocusComparison{before,after:None})};
+        assert!(state.pending(Some(p),now).is_some());
+        assert!(state.pending(Some(other),now).is_none());
+        assert!(state.pending(Some(p),now+FOCUS_COMPARE_AGE).is_none());
+        state.observe_player(Some(p));
+        assert!(state.pending(Some(p),now).is_some());
+        state.observe_player(Some(other));
+        assert!(state.view.is_none()&&state.comparison.is_none());
+        state.comparison=Some(FocusComparison{before,after:Some(before)});
+        assert!(state.pending(Some(p),now).is_none());
+        state.observe_player(None);
+        assert!(state.comparison.is_none());
+    }
+    #[test] fn focus_delta_uses_raw_amount_not_a_percent_or_level(){
+        let before=FocusSlot{enabled:true,active:false,amount:10.0};
+        let after=FocusSlot{active:true,amount:6.5,..before};
+        assert!(focus_change(before,after));
+        assert!(focus_change(before,FocusSlot{active:true,..before}));
+        assert!(!focus_change(before,FocusSlot{amount:10.001,..before}));
+        assert_eq!(focus_delta_label(0,before,after),"Ability 0: -3.50 enabled>active");
+        assert_eq!(focus_delta_label(1,before,before),"Ability 1: +0.00 (enabled)");
     }
     #[test] fn closest_vehicle_abi_and_nearby_distance_guard(){
         let p=teleport::Vec3::new(1.0,2.0,3.0);

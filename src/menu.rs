@@ -123,7 +123,7 @@ impl Page {
 #[derive(Clone,Copy)]
 enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,WeatherMetrics,WeatherRaw,HealthInfo,HealthTarget,ApplyHealth,SeatCurrent,SeatChoice,SeatInfo,ApplySeat,VehicleModelInfo,VehicleHealthInfo(u8),VehicleSpeedInfo,VehicleLockInfo,VehicleDamageInfo,
     Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,WaypointInfo,WaypointDistance,GoWaypoint,ClearWaypoint,
-    FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,AmmoPoolChoice,AmmoPoolInfo,ReserveTarget,ApplyReserve,MaxSelectedPool,AcquireWeapon,EquipWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
+    FocusInfo(u8),FocusContext(bool),FirearmCategory,FirearmChoice,FirearmInfo,AmmoPoolChoice,AmmoPoolInfo,ReserveTarget,ApplyReserve,MaxSelectedPool,AcquireWeapon,EquipWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
     AssistPreference(assist::Mode),AssistInterval(assist::Mode),ArmorStatus,ArmorCount,VitalProfile,VitalPart(u8),ArmorDelta(u8),ApplyAssistProfile,SaveToggles,AutoSync,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
@@ -176,7 +176,9 @@ const CLIP_TEST:&[Item]=&[Item::Action(Action::TestInfiniteClip(true)),Item::Act
 const VEHICLE_SPAWN:&[Item]=&[Item::SpawnState,Item::VehicleCategory,Item::VehicleChoice,Item::SpawnDistance,Item::SpawnVehicle,Item::Action(Action::CancelSpawn),Item::Action(Action::RecheckSpawn),Item::ExportLog,Item::Back];
 const WEAPON_CATALOG:&[Item]=&[Item::InventoryState,Item::Action(Action::InspectWeapons),Item::FirearmCategory,Item::FirearmChoice,Item::FirearmInfo,
     Item::AcquireWeapon,Item::EquipWeapon,Item::ExportLog,Item::Back];
-const FOCUS_TEST:&[Item]=&[Item::Action(Action::InspectFocus),Item::FocusInfo(0),Item::FocusInfo(1),Item::ExportLog,Item::Back];
+const FOCUS_TEST:&[Item]=&[
+    Item::Action(Action::InspectFocus),Item::Action(Action::CaptureFocusBaseline),Item::Action(Action::CompareFocusBaseline),
+    Item::FocusInfo(0),Item::FocusInfo(1),Item::FocusContext(true),Item::FocusContext(false),Item::ExportLog,Item::Back];
 const FITNESS:&[Item]=&[Item::Action(Action::InspectFitness),Item::Level(0),Item::Level(1),Item::Level(2),
     Item::MaxFitness,Item::FitnessWarning,Item::Page(Page::FitnessProgress),Item::Back];
 const FITNESS_PROGRESS:&[Item]=&[Item::Action(Action::CaptureFitnessProgress),Item::Action(Action::CompareFitnessProgress),Item::ExportLog,Item::Back];
@@ -495,7 +497,7 @@ impl Nav {
                 if p==Page::World {self.clock_draft=None;}
             },
             Item::Back=>self.back(),
-            Item::Action(a @ (Action::GrantBodyArmor|Action::InspectBodyArmor|Action::InspectVitalParts|Action::CaptureArmorBaseline|Action::CompareArmorBaseline|Action::ToggleAssist(assist::Mode::ArmorStock)))=>{
+            Item::Action(a @ (Action::GrantBodyArmor|Action::InspectBodyArmor|Action::InspectVitalParts|Action::CaptureArmorBaseline|Action::CompareArmorBaseline|Action::InspectFocus|Action::CaptureFocusBaseline|Action::CompareFocusBaseline|Action::ToggleAssist(assist::Mode::ArmorStock)))=>{
                 if self.row(Item::Action(a)).1{
                     if let Some(p)=self.player{native::submit_for_player(a,p);}
                 }
@@ -664,7 +666,7 @@ impl Nav {
                 }
             },
             Item::Slot|Item::SlotInfo|Item::StorageInfo|Item::CoordStep|Item::CoordAxis(_)|Item::PositionInfo|Item::WaypointInfo|Item::WaypointDistance|
-            Item::FocusInfo(_)|Item::FirearmCategory|Item::FirearmChoice|Item::FirearmInfo=>{},
+            Item::FocusInfo(_)|Item::FocusContext(_)|Item::FirearmCategory|Item::FirearmChoice|Item::FirearmInfo=>{},
             Item::AssistPreference(mode)=>native::status(assist::edit_preference(mode)),
             Item::AssistInterval(mode)=>{
                 config::reset_assist_interval(mode.index());
@@ -705,6 +707,7 @@ impl Nav {
                             Action::InspectBodyArmor=>acquisition::armor::can_inspect(),
                             Action::CaptureArmorBaseline=>crate::armor_parts::can_capture(self.player),
                             Action::CompareArmorBaseline=>crate::armor_parts::can_compare(self.player),
+                            Action::CompareFocusBaseline=>trainer::focus_compare_ready(self.player),
                             Action::ToggleAssist(assist::Mode::ArmorStock)=>!native::assist_stop_pending()
                                 &&(assist::enabled(self.player,assist::Mode::ArmorStock)||acquisition::armor::stock_available(self.player)),
                             Action::SpawnVehicle(..)=>spawn::available(),
@@ -717,6 +720,7 @@ impl Nav {
                     Action::StopAssists if native::assist_stop_pending()=>"Stopping automatic assists...".into(),
                     Action::CaptureArmorBaseline if self.player.is_some()&&!crate::armor_parts::can_capture(self.player)=>"Capture baseline [regen ON]".into(),
                     Action::CompareArmorBaseline=>format!("Compare baseline [{}]",crate::armor_parts::comparison_status(self.player)),
+                    Action::CompareFocusBaseline=>format!("Compare Focus baseline [{}]",trainer::focus_compare_status(self.player)),
                     Action::ToggleAssist(mode)=>format!("{}: {}",mode.label(),if assist::enabled(self.player,mode){"ON"}
                         else if assist::preferred(mode){"OFF / pref ON"}else{"OFF"}),
                     Action::TogglePlayerDamageProtection=>format!("Player damage protection: {}",trainer::protection_label(
@@ -780,6 +784,7 @@ impl Nav {
             Item::SlotInfo=>(teleport::saved_label(self.player,self.slot),false),
             Item::StorageInfo=>(teleport::storage_label().into(),false),
             Item::FocusInfo(i)=>(trainer::focus_label(self.player,usize::from(i)),false),
+            Item::FocusContext(level)=>(trainer::focus_context_label(self.player,level),false),
             Item::FirearmCategory=>(format!("Category: {}  < >",equipment::CATEGORIES[usize::from(self.weapon_category)]),true),
             Item::FirearmChoice=>(format!("{} / {}: {}  < >",self.weapon_ordinal+1,equipment::category_len(self.weapon_category),self.selected_weapon().map_or("None",equipment::weapon_name)),true),
             Item::FirearmInfo=>(self.selected_weapon().map_or("No firearm selected".into(),|i|
@@ -1003,7 +1008,7 @@ fn row_kind(item:Item)->RowKind{
         Item::WeatherMetrics|Item::WeatherRaw|Item::HealthInfo|Item::SeatCurrent|Item::SeatInfo|
         Item::VehicleModelInfo|Item::VehicleHealthInfo(_)|Item::VehicleSpeedInfo|Item::VehicleLockInfo|
         Item::VehicleDamageInfo|Item::SlotInfo|Item::StorageInfo|Item::PositionInfo|
-        Item::WaypointInfo|Item::WaypointDistance|Item::FocusInfo(_)|Item::FirearmInfo|
+        Item::WaypointInfo|Item::WaypointDistance|Item::FocusInfo(_)|Item::FocusContext(_)|Item::FirearmInfo|
         Item::AmmoPoolInfo|Item::InventoryState|Item::SpawnState|Item::ArmorStatus|Item::ArmorCount|Item::VitalProfile|Item::VitalPart(_)|Item::ArmorDelta(_)=>RowKind::Info,
         _=>RowKind::Action,
     }
@@ -1679,7 +1684,11 @@ mod config_menu_tests{
         let focus=config::Settings{focus:true,..off};
         assert!(!config::Settings::default().focus);
         assert!(!page_allowed(Page::FocusTest,off)&&page_allowed(Page::FocusTest,focus));
-        assert!(FOCUS_TEST.iter().any(|i|matches!(i,Item::Action(Action::InspectFocus))));
+        for action in [Action::InspectFocus,Action::CaptureFocusBaseline,Action::CompareFocusBaseline]{
+            assert_eq!(FOCUS_TEST.iter().filter(|i|matches!(i,Item::Action(a) if *a==action)).count(),1);
+        }
+        assert_eq!(FOCUS_TEST.iter().filter(|i|matches!(i,Item::FocusContext(_))).count(),2);
+        assert_eq!(row_kind(Item::FocusContext(true)),RowKind::Info);
         assert!(!PLAYER.iter().any(|i|matches!(i,Item::Action(Action::InspectFocus))));
         assert!(HEALTH_EDITOR.iter().any(|i|matches!(i,Item::Action(Action::Vitals))));
         let rows:Vec<_>=PLAYER.iter().copied().filter(|&i|visible(i,off)).collect();
