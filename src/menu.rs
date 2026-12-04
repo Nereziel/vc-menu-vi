@@ -735,7 +735,7 @@ impl Nav {
                     Action::CompareArmorBaseline=>format!("Compare baseline [{}]",crate::armor_parts::comparison_status(self.player)),
                     Action::CompareFocusBaseline=>format!("Compare Focus baseline [{}]",trainer::focus_compare_status(self.player)),
                     Action::ToggleAssist(mode)=>format!("{}: {}",mode.label(),
-                        if mode==assist::Mode::VehicleUnlock&&assist::unlock_pending(self.player){"VERIFY"}
+                        if assist::verification_pending(self.player,mode){"VERIFY"}
                         else if assist::enabled(self.player,mode){"ON"}
                         else if assist::queued(self.player,mode){"QUEUED"}
                         else if assist::preferred(mode){"OFF / pref ON"}else{"OFF"}),
