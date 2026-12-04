@@ -3,7 +3,7 @@
 //! Independent request/validation implementation; no VIper code linked or copied.
 use super::{alive,checked_owner,Owner,RESOLVE_PED,GET_INVENTORY,INVALID_TRANSACTION,BUSY,POLL_INTERVAL,POLL_LIMIT};
 use crate::{config,experiments,native::{InternalCode,Player,Session,read}};
-use std::{sync::{Mutex,OnceLock,atomic::{AtomicBool,Ordering}},time::Instant};
+use std::{sync::{Mutex,OnceLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 
 const BODY_ARMOR:u32=0xA4D3_299C;
 const MAX_STOCK:i32=5;
@@ -39,6 +39,29 @@ struct Job{player:Player,owner:Owner,before:i32,transaction:u32,issued:Instant,l
 // process. A successful CI build is not permission to automate a new owner.
 static MANUAL_PROOF:Mutex<Option<(Player,Owner)>>=Mutex::new(None);
 static JOB:Mutex<Option<Job>>=Mutex::new(None);
+
+// A display-only sample, never an authorization for a grant. The dispatcher
+// is the sole publisher; rendering reads only this cached observation.
+const SAMPLE_AGE:Duration=Duration::from_secs(10);
+#[derive(Clone,Copy)]
+struct StockSample{player:Player,count:i32,at:Instant}
+static STOCK_VIEW:Mutex<Option<StockSample>>=Mutex::new(None);
+fn publish_count(player:Player,count:i32){
+    *STOCK_VIEW.lock().unwrap_or_else(|e|e.into_inner())=Some(StockSample{player,count,at:Instant::now()});
+}
+fn invalidate_count(){
+    *STOCK_VIEW.lock().unwrap_or_else(|e|e.into_inner())=None;
+}
+fn count_label(sample:Option<StockSample>,player:Option<Player>,now:Instant)->String{
+    match sample.filter(|v|Some(v.player)==player){
+        Some(v) if now.saturating_duration_since(v.at)<SAMPLE_AGE=>format!("Armor stock: {} (last read)",v.count),
+        Some(v)=>format!("Armor stock: {} (stale)",v.count),
+        None=>"Armor stock: refresh first".into(),
+    }
+}
+pub(crate) fn stock_count_label(player:Option<Player>)->String{
+    count_label(*STOCK_VIEW.lock().unwrap_or_else(|e|e.into_inner()),player,Instant::now())
+}
 
 fn checked_entry(s:&Session<'_>,rva:u32,bytes:[u8;16],allow_leaf:bool)->Result<InternalCode,&'static str>{
     let entry=s.internal_entry(rva,allow_leaf)?;
@@ -112,8 +135,27 @@ impl Workers{
         Ok(count)
     }
 }
+pub(crate) fn can_inspect()->bool{
+    config::get().armor_items&&workers().is_ok()&&!super::busy()
+}
 pub(crate) fn available()->bool{
-    config::get().armor_items&&workers().is_ok()&&!super::busy()&&!UNCERTAIN.load(Ordering::Acquire)
+    can_inspect()&&!UNCERTAIN.load(Ordering::Acquire)
+}
+// Reading after an uncertain receipt is useful for diagnosis but must
+// never clear UNCERTAIN, establish manual proof, or retry a transaction.
+pub(crate) fn inspect(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    invalidate_count();
+    if !config::get().armor_items{return Err("Armor item test disabled in INI.");}
+    if super::busy(){return Err("Inventory request pending.");}
+    let w=workers()?;
+    let owner=w.owner(s,p)?;
+    w.check_definition(s)?;
+    let count=w.count(s,owner)?;
+    if w.owner(s,p)?!=owner{return Err("Armor inventory owner changed.");}
+    s.check_player(p)?;
+    publish_count(p,count);
+    experiments::note(format!("Armor stock inspection: {} count={count}; no transaction issued",p.name()));
+    Ok("Armor stock sampled; count does not measure equipped protection.")
 }
 pub(crate) fn stock_available(player:Option<Player>)->bool{
     available()&&MANUAL_PROOF.lock().unwrap_or_else(|e|e.into_inner())
@@ -122,7 +164,9 @@ pub(crate) fn stock_available(player:Option<Player>)->bool{
 pub(crate) fn stock_status(player:Option<Player>)->&'static str{
     if UNCERTAIN.load(Ordering::Acquire){"Armor request uncertain; restart required"}
     else if pending(){"Armor transaction pending"}
-    else if workers().is_err(){"Armor item workers unavailable"}
+    else if let Err(reason)=workers(){reason}
+    else if super::busy(){"Another inventory transaction pending"}
+    else if player.is_none(){"Waiting for Story Mode player"}
     else if stock_available(player){"Manual grant verified; stock target: 1"}
     else{"Confirm one manual armor grant first"}
 }
@@ -143,8 +187,9 @@ pub(crate) fn check_stock_ready(s:&Session<'_>,p:Player)->Result<(),&'static str
     let owner=w.owner(s,p)?;
     require_manual_proof(p,owner)?;
     w.check_definition(s)?;
-    w.count(s,owner)?;
+    let count=w.count(s,owner)?;
     s.check_player(p)?;
+    publish_count(p,count);
     Ok(())
 }
 pub(crate) fn grant(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
@@ -154,11 +199,14 @@ pub(crate) fn maintain_stock(s:&Session<'_>,p:Player)->Result<(),&'static str>{
     request(s,p,Origin::Stock).map(|_|())
 }
 fn request(s:&Session<'_>,p:Player,origin:Origin)->Result<&'static str,&'static str>{
+    invalidate_count();
     let w=check_ready()?;
     let owner=w.owner(s,p)?;
     if origin==Origin::Stock{require_manual_proof(p,owner)?;}
     let before=w.count(s,owner)?;
     if !origin.needs_item(before){
+        s.check_player(p)?;
+        publish_count(p,before);
         return Ok(if origin==Origin::Stock{"Body Armor spare already available."}
             else{"Already carrying at least five Body Armor items."});
     }
@@ -211,12 +259,14 @@ pub(super) fn tick(s:&Session<'_>)->Option<String>{
     let message=match result{
         Ok(None)=>return None,
         Ok(Some(after))=>{
+            publish_count(job.player,after);
             if job.origin==Origin::Manual{
                 *MANUAL_PROOF.lock().unwrap_or_else(|e|e.into_inner())=Some((job.player,job.owner));
             }
             format!("Body Armor {:?} count {} -> {after}; equip manually. Transaction {:08X}.",job.origin,job.before,job.transaction)
         },
         Err(e)=>{
+            invalidate_count();
             UNCERTAIN.store(true,Ordering::Release);
             *MANUAL_PROOF.lock().unwrap_or_else(|e|e.into_inner())=None;
             crate::assist::stop_armor_stock(job.player);
@@ -231,6 +281,17 @@ pub(super) fn tick(s:&Session<'_>)->Option<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn cached_stock_is_player_bound_and_marked_stale(){
+        let now=Instant::now();
+        let p=Player{ped:crate::native::Guid([1,2]),index:0,character:1};
+        let other=Player{character:2,..p};
+        let sample=Some(StockSample{player:p,count:0,at:now});
+        assert_eq!(count_label(sample,Some(p),now),"Armor stock: 0 (last read)");
+        assert_eq!(count_label(sample,Some(p),now+SAMPLE_AGE),"Armor stock: 0 (stale)");
+        assert_eq!(count_label(sample,Some(other),now),"Armor stock: refresh first");
+        assert_eq!(count_label(sample,None,now),"Armor stock: refresh first");
+        assert_eq!(count_label(None,Some(p),now),"Armor stock: refresh first");
+    }
     #[test] fn automatic_stock_only_fills_a_missing_spare(){
         assert!(Origin::Stock.needs_item(0));
         for count in [-1,1,2,5,10_000]{assert!(!Origin::Stock.needs_item(count));}

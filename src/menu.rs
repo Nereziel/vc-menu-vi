@@ -123,7 +123,7 @@ impl Page {
 enum Item { Page(Page),Action(Action),Rank(u8),ApplyRanks,RankStep,Level(u8),MaxFitness,FitnessWarning,CashBalance,CashState,CashStep,CashAmount,GrantCashDraft,ClockInfo,ClockHour,ClockMinute,ApplyClock,WeatherInfo,WeatherMetrics,WeatherRaw,HealthInfo,HealthTarget,ApplyHealth,SeatCurrent,SeatChoice,SeatInfo,ApplySeat,VehicleModelInfo,VehicleHealthInfo(u8),VehicleSpeedInfo,VehicleLockInfo,VehicleDamageInfo,
     Slot,SlotInfo,StorageInfo,SaveSlot,LoadSlot,ClearSlot,CoordStep,CoordAxis(u8),PositionInfo,GoCoordinates,WaypointInfo,WaypointDistance,GoWaypoint,ClearWaypoint,
     FocusInfo(u8),FirearmCategory,FirearmChoice,FirearmInfo,AmmoPoolChoice,AmmoPoolInfo,ReserveTarget,ApplyReserve,MaxSelectedPool,AcquireWeapon,EquipWeapon,InventoryState,SpawnState,VehicleCategory,VehicleChoice,SpawnDistance,SpawnVehicle,
-    AssistPreference(assist::Mode),AssistInterval(assist::Mode),ArmorStatus,ApplyAssistProfile,SaveToggles,AutoSync,ExportLog,Back }
+    AssistPreference(assist::Mode),AssistInterval(assist::Mode),ArmorStatus,ArmorCount,ApplyAssistProfile,SaveToggles,AutoSync,ExportLog,Back }
 const HOME:&[Item]=&[Item::Page(Page::Player),Item::Page(Page::Statistics),Item::Page(Page::Vehicle),
     Item::Page(Page::Teleport),Item::Page(Page::Equipment),Item::Page(Page::World),Item::Page(Page::Experiments)];
 const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),
@@ -132,7 +132,8 @@ const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),
     Item::Page(Page::BodyArmor),Item::Page(Page::HealthEditor),Item::Page(Page::Assists),Item::Back];
 const BODY_ARMOR:&[Item]=&[
     Item::Action(Action::GrantBodyArmor),Item::Action(Action::ToggleAssist(assist::Mode::ArmorStock)),
-    Item::ArmorStatus,Item::Action(Action::StopAssists),Item::ExportLog,Item::Back];
+    Item::ArmorCount,Item::Action(Action::InspectBodyArmor),Item::ArmorStatus,
+    Item::Action(Action::StopAssists),Item::ExportLog,Item::Back];
 const HEALTH_EDITOR:&[Item]=&[Item::Action(Action::Health),Item::Action(Action::Stamina),
     Item::Action(Action::InspectHealth),Item::HealthInfo,Item::HealthTarget,
     Item::ApplyHealth,Item::Action(Action::Vitals),Item::Action(Action::CleanPlayer),Item::Back];
@@ -482,7 +483,7 @@ impl Nav {
                 if p==Page::World {self.clock_draft=None;}
             },
             Item::Back=>self.back(),
-            Item::Action(a @ (Action::GrantBodyArmor|Action::ToggleAssist(assist::Mode::ArmorStock)))=>{
+            Item::Action(a @ (Action::GrantBodyArmor|Action::InspectBodyArmor|Action::ToggleAssist(assist::Mode::ArmorStock)))=>{
                 if self.row(Item::Action(a)).1{
                     if let Some(p)=self.player{native::submit_for_player(a,p);}
                 }
@@ -668,7 +669,7 @@ impl Nav {
             Item::ExportLog=>{
                 native::status(match experiments::export(){Ok(p)=>format!("Diagnostics saved: {}",p.display()),Err(e)=>e});
             },
-            Item::FitnessWarning|Item::CashBalance|Item::CashState|Item::ArmorStatus=>{},
+            Item::FitnessWarning|Item::CashBalance|Item::CashState|Item::ArmorStatus|Item::ArmorCount=>{},
         }
     }
     fn row(&self,item:Item)->(String,bool) {
@@ -689,6 +690,7 @@ impl Nav {
                             Action::InspectCash=>cash::available(),Action::GrantCash(amount)=>cash::valid_amount(amount)&&cash::can_grant(),
                             Action::AcquireWeapon(index)=>acquisition::can_acquire(self.player,index),
                             Action::GrantBodyArmor=>acquisition::armor::available(),
+                            Action::InspectBodyArmor=>acquisition::armor::can_inspect(),
                             Action::ToggleAssist(assist::Mode::ArmorStock)=>!native::assist_stop_pending()
                                 &&(assist::enabled(self.player,assist::Mode::ArmorStock)||acquisition::armor::stock_available(self.player)),
                             Action::SpawnVehicle(..)=>spawn::available(),
@@ -849,6 +851,7 @@ impl Nav {
             Item::AssistPreference(mode)=>(format!("{}: {}",mode.label(),if assist::preferred(mode){"ON"}else{"OFF"}),true),
             Item::AssistInterval(mode)=>(format!("{}: {} ms  < >",mode.interval_label(),config::assist_intervals()[mode.index()]),true),
             Item::ArmorStatus=>(acquisition::armor::stock_status(self.player).into(),false),
+            Item::ArmorCount=>(acquisition::armor::stock_count_label(self.player),false),
             Item::ApplyAssistProfile=>{
                 let mask=config::selected_assists();
                 (format!("Apply all preferences [{}/{}]",mask.count_ones(),config::ASSIST_KEYS.len()),
@@ -982,7 +985,7 @@ fn row_kind(item:Item)->RowKind{
         Item::VehicleModelInfo|Item::VehicleHealthInfo(_)|Item::VehicleSpeedInfo|Item::VehicleLockInfo|
         Item::VehicleDamageInfo|Item::SlotInfo|Item::StorageInfo|Item::PositionInfo|
         Item::WaypointInfo|Item::WaypointDistance|Item::FocusInfo(_)|Item::FirearmInfo|
-        Item::AmmoPoolInfo|Item::InventoryState|Item::SpawnState|Item::ArmorStatus=>RowKind::Info,
+        Item::AmmoPoolInfo|Item::InventoryState|Item::SpawnState|Item::ArmorStatus|Item::ArmorCount=>RowKind::Info,
         _=>RowKind::Action,
     }
 }
@@ -1696,13 +1699,15 @@ mod config_menu_tests{
     #[test] fn armor_item_is_only_visible_with_explicit_opt_in(){
         let off=config::Settings::experiments_off();
         let on=config::Settings{armor_items:true,..off};
-        for row in [Item::Page(Page::BodyArmor),Item::Action(Action::GrantBodyArmor),
+        for row in [Item::Page(Page::BodyArmor),Item::Action(Action::GrantBodyArmor),Item::Action(Action::InspectBodyArmor),
             Item::Action(Action::ToggleAssist(assist::Mode::ArmorStock)),Item::AssistInterval(assist::Mode::ArmorStock)]{
             assert!(!visible(row,off));
             assert!(visible(row,on));
         }
         assert_eq!(PLAYER.iter().filter(|i|matches!(i,Item::Page(Page::BodyArmor))).count(),1);
         assert_eq!(BODY_ARMOR.iter().filter(|i|matches!(i,Item::Action(Action::GrantBodyArmor))).count(),1);
+        assert_eq!(BODY_ARMOR.iter().filter(|i|matches!(i,Item::Action(Action::InspectBodyArmor))).count(),1);
+        assert_eq!(row_kind(Item::ArmorCount),RowKind::Info);
         assert_eq!(BODY_ARMOR.iter().filter(|i|matches!(i,Item::Action(Action::ToggleAssist(assist::Mode::ArmorStock)))).count(),1);
     }
     #[test] fn user_tested_features_are_normal_and_independently_configurable(){
