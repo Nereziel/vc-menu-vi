@@ -161,7 +161,7 @@ const STOP_CLEAR:u8=2;
 static STOP_ASSISTS:AtomicU8=AtomicU8::new(STOP_NONE);
 struct Request { action:Action,target:Option<Player>,queued:Instant }
 fn is_assist_change(action:Action)->bool{
-    matches!(action,Action::ToggleAssist(_)|Action::EnableSurvivalAssists|Action::ApplyAssistProfile(_))
+    matches!(action,Action::ToggleAssist(_)|Action::EnableSurvivalAssists|Action::ApplyAssistProfile(_)|Action::SaveCurrentAssistPreset)
 }
 fn discard_queued_assist(pending:&mut Option<Request>){
     if pending.as_ref().is_some_and(|r|is_assist_change(r.action)){*pending=None;}

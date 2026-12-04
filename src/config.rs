@@ -306,6 +306,14 @@ impl ProfileState{
         self.selected.set(mask,on);
         if self.selected!=old&&self.selected.auto_sync{self.queue();}
     }
+    // Explicit live snapshot replaces only restorable bits, preserving
+    // timing, switch-resume, auto-sync and unrelated configuration.
+    fn capture_live(&mut self,mask:u16)->bool{
+        if !self.writable{return false;}
+        self.selected.mask=mask&ASSIST_MASK;
+        self.queue();
+        true
+    }
     fn interval(&mut self,index:usize,value:u16){
         if !valid_interval(index,value){return;}
         let Some(current)=self.selected.intervals.get_mut(index)else{return;};
@@ -366,6 +374,11 @@ pub(crate) fn save_toggles()->&'static str{
     if !state.writable{return "Toggle storage unavailable; check INI.";}
     state.queue();
     "Saving assist preferences and intervals to INI..."
+}
+pub(crate) fn save_live_toggles(mask:u16)->Result<&'static str,&'static str>{
+    let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
+    if !state.capture_live(mask){return Err("Toggle storage unavailable; check INI.");}
+    Ok("Saving current live assists as startup preferences...")
 }
 pub(crate) fn toggle_auto_sync()->&'static str{
     let mut state=profile().lock().unwrap_or_else(|e|e.into_inner());
@@ -660,6 +673,23 @@ mod tests{
         state.change(32,true); // vehicle repair is not persisted.
         assert_eq!(state.selected.mask,9);
         state.change(ASSIST_MASK,false);
+        assert_eq!(state.pending.unwrap().mask,0);
+    }
+    #[test] fn capture_live_preset_excludes_session_modes_and_preserves_settings(){
+        let original=AssistProfile{mask:1,auto_sync:false,resume_on_switch:true,..AssistProfile::default()};
+        let mut state=ProfileState::new(original);
+        assert!(!state.capture_live(u16::MAX));
+        assert_eq!(state.selected,original);
+        assert!(state.pending.is_none());
+        state.writable=true;
+        assert!(state.capture_live(8|32|512|1024|2048));
+        assert_eq!(state.selected.mask,8);
+        assert_eq!(state.selected.intervals,original.intervals);
+        assert_eq!(state.selected.auto_sync,original.auto_sync);
+        assert_eq!(state.selected.resume_on_switch,original.resume_on_switch);
+        assert_eq!(state.saved,original);
+        assert_eq!(state.pending,Some(state.selected));
+        assert!(state.capture_live(0));
         assert_eq!(state.pending.unwrap().mask,0);
     }
     #[test] fn preference_edit_only_changes_the_selected_profile(){

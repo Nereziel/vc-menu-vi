@@ -74,7 +74,7 @@ impl Page {
     fn protection_scope(self)->Option<trainer::ProtectionScope>{
         match self{
             Self::Player=>Some(trainer::ProtectionScope::Player),
-            Self::VehicleProtection=>Some(trainer::ProtectionScope::Vehicle),
+            Self::VehicleProtection|Self::VehicleMaintenance=>Some(trainer::ProtectionScope::Vehicle),
             Self::VehicleSeats=>Some(trainer::ProtectionScope::VehicleSeats),
             _=>None,
         }
@@ -119,7 +119,7 @@ impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Statistics=>"Statistics",Self::CapacityTools=>"Capacity shortcuts",
             Self::HealthEditor=>"Health / appearance",Self::BodyArmor=>"Armor / vitals",Self::ArmorParts=>"Armor / vital parts",Self::ArmorComparison=>"Armor comparison",Self::ArmorInventory=>"Armor inventory (test)",Self::Assists=>"Automatic assists",Self::AssistProfile=>"Assist preferences",Self::AssistSession|Self::VehicleAssistSession=>"Session controls",Self::AssistIntervals=>"Loop intervals",Self::VehicleIntervals=>"Vehicle loop intervals",Self::Experiments=>"Experiments / Diagnostics",Self::FocusTest=>"Special ability diagnostics",Self::WeaponCatalog=>"Weapon catalog",Self::VehicleSpawn=>"Spawn vehicle",Self::ClipTest=>"No reload test",
-            Self::Fitness=>"Fitness levels (saved)",Self::FitnessProgress=>"Fitness progress research",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance",Self::VehicleAssists=>"Automatic assists",Self::VehicleAssistProfile=>"Vehicle assist preferences",Self::VehicleProtection=>"Vehicle access / protection",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport & waypoints",Self::WaypointManager=>"Waypoint manager",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather",Self::WeatherTest=>"Extra weather (test)"}
+            Self::Fitness=>"Fitness levels (saved)",Self::FitnessProgress=>"Fitness progress research",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance / protection",Self::VehicleAssists=>"Automatic assists",Self::VehicleAssistProfile=>"Vehicle assist preferences",Self::VehicleProtection=>"Vehicle access",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport & waypoints",Self::WaypointManager=>"Waypoint manager",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather",Self::WeatherTest=>"Extra weather (test)"}
     }
 }
 #[derive(Clone,Copy)]
@@ -171,7 +171,7 @@ const ASSIST_PROFILE:&[Item]=&[
     Item::SaveToggles,Item::AutoSync,Item::Back];
 const ASSIST_SESSION:&[Item]=&[
     Item::AssistSessionInfo,Item::ApplyAssistProfile,Item::Action(Action::PauseAssists),
-    Item::ResumeOnSwitch,Item::AssistTimingInfo,Item::SaveToggles,Item::ExportLog,Item::Back];
+    Item::ResumeOnSwitch,Item::AssistTimingInfo,Item::Action(Action::SaveCurrentAssistPreset),Item::SaveToggles,Item::ExportLog,Item::Back];
 const STATS:&[Item]=&[Item::Rank(0),Item::Rank(1),Item::Rank(2),Item::Rank(3),
     Item::ApplyRanks,Item::Page(Page::CapacityTools),Item::Page(Page::Fitness),Item::Page(Page::Cash),Item::Back];
 const CAPACITY_TOOLS:&[Item]=&[Item::RankStep,Item::Action(Action::BoostCapacities(false)),Item::Action(Action::BoostCapacities(true)),
@@ -194,7 +194,8 @@ const VEHICLE:&[Item]=&[Item::Action(Action::ServiceVehicle),Item::Page(Page::Ve
     Item::Page(Page::VehicleAssists),Item::Page(Page::VehicleProtection),
     Item::Page(Page::VehicleSpawn),Item::Page(Page::VehicleStatus),Item::Back];
 const VEHICLE_MAINTENANCE:&[Item]=&[Item::Action(Action::RepairVehicle),Item::Action(Action::CleanVehicle),
-    Item::Action(Action::RefillFuel),Item::Action(Action::StopEngine),Item::Action(Action::CloseVehicleDoors),Item::Back];
+    Item::Action(Action::RefillFuel),Item::Action(Action::StopEngine),Item::Action(Action::CloseVehicleDoors),
+    Item::Action(Action::ToggleVehicleDamageProtection),Item::Action(Action::ToggleTyreProtection),Item::Back];
 const VEHICLE_ASSISTS:&[Item]=&[
     Item::Action(Action::ToggleAssist(assist::Mode::VehicleUnlock)),
     Item::Action(Action::ToggleAssist(assist::Mode::VehicleAlarm)),
@@ -207,10 +208,10 @@ const VEHICLE_ASSIST_PROFILE:&[Item]=&[
     Item::AssistPreference(assist::Mode::VehicleUnlock),Item::AssistPreference(assist::Mode::VehicleAlarm),
     Item::AssistPreference(assist::Mode::VehicleStart),Item::Page(Page::VehicleAssistSession),
     Item::SaveToggles,Item::AutoSync,Item::ExportLog,Item::Back];
-const VEHICLE_PROTECTION:&[Item]=&[Item::Action(Action::ToggleVehicleDamageProtection),Item::Action(Action::ToggleTyreProtection),
-    Item::Action(Action::SelectVehicleAhead),Item::Action(Action::ClearVehicleSelection),
+const VEHICLE_PROTECTION:&[Item]=&[Item::Action(Action::SelectVehicleAhead),Item::Action(Action::ClearVehicleSelection),
     Item::Action(Action::VehicleLock(false,None)),Item::Action(Action::VehicleLock(true,None)),
-    Item::Action(Action::SuppressVehicleAlarm(None)),Item::Page(Page::VehicleSeats),Item::Back];
+    Item::Action(Action::SuppressVehicleAlarm(None)),Item::Action(Action::BypassVehicleAccess(false,None)),
+    Item::Action(Action::BypassVehicleAccess(true,None)),Item::Page(Page::VehicleSeats),Item::Back];
 const VEHICLE_STATUS:&[Item]=&[Item::Action(Action::InspectVehicleStatus),Item::VehicleModelInfo,
     Item::VehicleHealthInfo(0),Item::VehicleHealthInfo(1),Item::VehicleHealthInfo(2),Item::VehicleSpeedInfo,
     Item::VehicleLockInfo,Item::VehicleDamageInfo,Item::Back];
@@ -506,7 +507,7 @@ impl Nav {
             Item::Action(a @ (Action::StopAssists|Action::PauseAssists))=>{
                 if self.row(Item::Action(a)).1{native::submit(a);}
             },
-            Item::Action(a @ (Action::GrantBodyArmor|Action::InspectBodyArmor|Action::InspectVitalParts|Action::CaptureArmorBaseline|Action::CompareArmorBaseline|Action::InspectFocus|Action::CaptureFocusBaseline|Action::CompareFocusBaseline|Action::ToggleAssist(assist::Mode::ArmorStock)))=>{
+            Item::Action(a @ (Action::SaveCurrentAssistPreset|Action::GrantBodyArmor|Action::InspectBodyArmor|Action::InspectVitalParts|Action::CaptureArmorBaseline|Action::CompareArmorBaseline|Action::InspectFocus|Action::CaptureFocusBaseline|Action::CompareFocusBaseline|Action::ToggleAssist(assist::Mode::ArmorStock)))=>{
                 if self.row(Item::Action(a)).1{
                     if let Some(p)=self.player{native::submit_for_player(a,p);}
                 }
@@ -516,7 +517,8 @@ impl Nav {
                     if let Some(p)=self.player{self.lock_shown=None;self.seats=SeatSelection::new();native::submit_for_player(a,p);}
                 }
             },
-            Item::Action(a @ (Action::VehicleLock(..)|Action::SuppressVehicleAlarm(_)))=>{
+            Item::Action(a @ (Action::VehicleLock(..)|Action::SuppressVehicleAlarm(_)|Action::BypassVehicleAccess(..)))=>{
+                if !self.row(Item::Action(a)).1{return;}
                 // Only act on the target actually painted, not a new nearest
                 // car which may have appeared since the user's last frame.
                 let current=trainer::sampled_protection(self.player,trainer::ProtectionScope::Vehicle);
@@ -533,6 +535,7 @@ impl Nav {
                     let action=match a{
                         Action::VehicleLock(lock,_)=>Action::VehicleLock(lock,Some(target)),
                         Action::SuppressVehicleAlarm(_)=>Action::SuppressVehicleAlarm(Some(target)),
+                        Action::BypassVehicleAccess(hotwire,_)=>Action::BypassVehicleAccess(hotwire,Some(target)),
                         _=>unreachable!(),
                     };
                     native::submit_for_player(action,p);
@@ -731,7 +734,8 @@ impl Nav {
                             Action::RecheckSpawn=>spawn::can_recheck(self.player),
                             Action::CompareFitnessProgress=>stats::progress_ready(self.player),
                             Action::ToggleAssist(_)|Action::EnableSurvivalAssists|Action::ApplyAssistProfile(_)=>!native::assist_stop_pending(),
-                            Action::VehicleLock(..)|Action::SuppressVehicleAlarm(_)=>self.lock_shown.is_some_and(|s|s.target.is_some()),_=>true}
+                            Action::SaveCurrentAssistPreset=>!native::assist_stop_pending()&&config::profile_writable()&&!assist::restore_pending(),
+                            Action::VehicleLock(..)|Action::SuppressVehicleAlarm(_)|Action::BypassVehicleAccess(..)=>self.lock_shown.is_some_and(|s|s.target.is_some()),_=>true}
                 }};
                 let label=match a {
                     Action::StopAssists|Action::PauseAssists if native::assist_stop_pending()=>"Stopping automatic assists...".into(),
@@ -1490,7 +1494,12 @@ mod config_menu_tests{
         assert_eq!(Page::Home.parent(),None);
         assert_eq!(return_selection(VEHICLE,Page::VehicleStatus),7);
         assert_eq!(return_selection(VEHICLE_PROTECTION,Page::VehicleSeats),7);
-        assert!(matches!(VEHICLE_PROTECTION[6],Item::Action(Action::SuppressVehicleAlarm(None))));
+        assert!(matches!(VEHICLE_PROTECTION[4],Item::Action(Action::SuppressVehicleAlarm(None))));
+        assert!(matches!(VEHICLE_PROTECTION[5],Item::Action(Action::BypassVehicleAccess(false,None))));
+        assert!(matches!(VEHICLE_PROTECTION[6],Item::Action(Action::BypassVehicleAccess(true,None))));
+        assert!(VEHICLE_MAINTENANCE.iter().any(|i|matches!(i,Item::Action(Action::ToggleVehicleDamageProtection))));
+        assert!(VEHICLE_MAINTENANCE.iter().any(|i|matches!(i,Item::Action(Action::ToggleTyreProtection))));
+        assert_eq!(Page::VehicleMaintenance.protection_scope(),Some(trainer::ProtectionScope::Vehicle));
         assert_eq!(VEHICLE.len(),MAX_ROWS);
         assert_eq!(return_selection(VEHICLE,Page::VehicleAssists),4);
         assert!(VEHICLE_ASSISTS.iter().any(|i|matches!(i,Item::Action(Action::StopAssists))));
@@ -1653,6 +1662,8 @@ mod config_menu_tests{
         assert_eq!(Page::AssistSession.parent(),Some(Page::AssistProfile));
         assert_eq!(Page::VehicleAssistSession.parent(),Some(Page::VehicleAssistProfile));
         assert_eq!(ASSIST_SESSION.iter().filter(|i|matches!(i,Item::ApplyAssistProfile)).count(),1);
+        assert_eq!(ASSIST_SESSION.iter().filter(|i|matches!(i,Item::Action(Action::SaveCurrentAssistPreset))).count(),1);
+        assert_eq!(ASSIST_SESSION.len(),MAX_ROWS);
         assert_eq!(ASSIST_SESSION.iter().filter(|i|matches!(i,Item::Action(Action::PauseAssists))).count(),1);
         assert_eq!(ASSIST_SESSION.iter().filter(|i|matches!(i,Item::ResumeOnSwitch)).count(),1);
         assert_eq!(row_kind(Item::ResumeOnSwitch),RowKind::Toggle);

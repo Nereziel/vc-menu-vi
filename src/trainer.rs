@@ -100,6 +100,12 @@ pub(crate) const AUTO_START_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,
 const VEHICLE_NEEDS_KEYS:u64=0xE0EF4FFB6A7C23C7;
 const VEHICLE_KEY_LOCKED:u64=0x4ED3FB8C7EAA94AF;
 const VEHICLE_NEEDS_HOTWIRE:u64=0xE645C63385285F13;
+// One-shot access tools use the already researched Scarlett native bindings,
+// not PC Menyoo RVAs or process-global immobilizer flags.
+const MANUAL_KEYS_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,crate::native::EXISTS,
+    IS_ENTITY_VEHICLE,SEAT_PED,VEHICLE_KEY_LOCKED,VEHICLE_NEEDS_KEYS];
+const MANUAL_HOTWIRE_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,crate::native::EXISTS,
+    IS_ENTITY_VEHICLE,SEAT_PED,VEHICLE_NEEDS_HOTWIRE];
 pub(crate) const AUTO_KEYS_REQUIRED:&[u64]=&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,crate::native::EXISTS,
     IS_ENTITY_VEHICLE,ENTITY_COORDS,TRY_LOCKED_VEHICLE,GETTING_INTO_VEHICLE,ENTERING_VEHICLE,SEAT_PED,
     VEHICLE_KEY_LOCKED,VEHICLE_NEEDS_KEYS];
@@ -168,12 +174,12 @@ pub(crate) enum Action {
     InspectHealth,SetMaxHealth(u32,u32),CleanPlayer,StopEngine,CloseVehicleDoors,
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,
-    VehicleLock(bool,Option<VehicleTarget>),SuppressVehicleAlarm(Option<VehicleTarget>),SelectVehicleAhead,ClearVehicleSelection,ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
+    VehicleLock(bool,Option<VehicleTarget>),SuppressVehicleAlarm(Option<VehicleTarget>),BypassVehicleAccess(bool,Option<VehicleTarget>),SelectVehicleAhead,ClearVehicleSelection,ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
     InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,CaptureFitnessProgress,CompareFitnessProgress,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,WaypointAt(teleport::WaypointKey),InspectWaypoint,ClearWaypoint(teleport::WaypointKey),ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
     InspectWeather,SetWeather(Weather),TestWeather(ExtraWeather),ClearWeather,
-    RefillAllVitals,TestAllBuffs(bool),BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,ApplyAssistProfile(u16),PauseAssists,StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
+    RefillAllVitals,TestAllBuffs(bool),BoostCapacities(bool),ToggleAssist(assist::Mode),EnableSurvivalAssists,ApplyAssistProfile(u16),SaveCurrentAssistPreset,PauseAssists,StopAssists,UprightVehicle,ServiceVehicle,TestInfiniteClip(bool),
 }
 impl Action {
     pub(crate) fn allowed(self,cfg:config::Settings)->bool{
@@ -218,6 +224,7 @@ impl Action {
             Self::ToggleAssist(mode)=>mode.label(),
             Self::EnableSurvivalAssists=>"Enable all survival assists",
             Self::ApplyAssistProfile(_)=>"Apply selected assist preferences",
+            Self::SaveCurrentAssistPreset=>"Save live assists as preset",
             Self::PauseAssists=>"Pause all (keep preferences)",
             Self::StopAssists=>"Disable all / clear preferences",
             Self::UprightVehicle=>"Upright stopped vehicle",
@@ -243,6 +250,8 @@ impl Action {
             Self::VehicleLock(false,_)=>"Unlock vehicle",
             Self::VehicleLock(true,_)=>"Lock vehicle",
             Self::SuppressVehicleAlarm(_)=>"Disable vehicle alarm",
+            Self::BypassVehicleAccess(false,_)=>"Clear key requirement (test)",
+            Self::BypassVehicleAccess(true,_)=>"Clear hotwire requirement (test)",
             Self::ToggleTyreProtection=>"Toggle tyre protection",
             Self::InspectSeats=>"Refresh vehicle seats",
             Self::MoveSeat(..)=>"Move to selected free seat",
@@ -319,7 +328,7 @@ impl Action {
             Self::BoostCapacities(_)=>stats::WRITE,
             Self::ToggleAssist(mode)=>mode.required(),
             Self::EnableSurvivalAssists=>Self::RefillAllVitals.required(),
-            Self::ApplyAssistProfile(_)=>&[HEALTH_GET],
+            Self::ApplyAssistProfile(_)|Self::SaveCurrentAssistPreset=>&[HEALTH_GET],
             Self::PauseAssists|Self::StopAssists=>&[],
             Self::UprightVehicle=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,ROTATION_GET,ROTATION_SET,UPRIGHT,SPEED,IN_AIR,MODEL_GET,MODEL_BOAT,MODEL_TRAIN],
             Self::ServiceVehicle=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,VEHICLE_REPAIR,ENGINE_HEALTH,BODY_HEALTH,TANK_HEALTH,
@@ -330,6 +339,8 @@ impl Action {
             Self::MaxOwnedAmmo=>equipment::REQUIRED,
             Self::VehicleLock(..)=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,LOCK_GET,LOCK_SET],
             Self::SuppressVehicleAlarm(_)=>ALARM_REQUIRED,
+            Self::BypassVehicleAccess(false,_)=>MANUAL_KEYS_REQUIRED,
+            Self::BypassVehicleAccess(true,_)=>MANUAL_HOTWIRE_REQUIRED,
             Self::SelectVehicleAhead=>VEHICLE_RAY_REQUIRED,
             Self::ClearVehicleSelection=>&[],
             Self::ToggleTyreProtection=>&[HEALTH_GET,VEHICLE_GET,IN_VEHICLE,TYRES_BURST_GET,TYRES_BURST_SET],
@@ -1201,6 +1212,54 @@ fn suppress_vehicle_alarm(s:&Session<'_>,p:Player,expected:Option<VehicleTarget>
     Ok(if before{"Vehicle alarm no longer active."}
         else{"Alarm disable requested; alarm inactive."})
 }
+// The manual tools bind the displayed vehicle and revalidate the same
+// GUID before and after the request. An occupied target requires the driver;
+// an on-foot target uses the existing range/explicit-ray selection checks.
+fn check_manual_access_target(s:&Session<'_>,p:Player,target:VehicleTarget,cfg:config::Settings)->Result<(),&'static str>{
+    let v=target.vehicle;
+    if target.nearby{
+        check_nearby_target(s,p,v,cfg.nearby_vehicle_radius_m)?;
+    }else{
+        check_vehicle(s,p,v)?;
+        let [a,b]=v.0;
+        if s.optional_guid(SEAT_PED,&[a,b,u64::MAX])?!=Some(p.ped){
+            return Err("Manual key/hotwire action requires the driver seat or an on-foot target.");
+        }
+    }
+    if !s.flag(crate::native::EXISTS,&v.0)?||!s.flag(IS_ENTITY_VEHICLE,&v.0)?{
+        return Err("Vehicle no longer valid.");
+    }
+    s.check_player(p)
+}
+fn bypass_vehicle_access(s:&Session<'_>,p:Player,hotwire:bool,expected:Option<VehicleTarget>)->Result<&'static str,&'static str>{
+    s.preflight(if hotwire{MANUAL_HOTWIRE_REQUIRED}else{MANUAL_KEYS_REQUIRED})?;
+    let cfg=config::get();
+    let expected=expected.ok_or("Wait for a vehicle preview before clearing its access requirement.")?;
+    let target=lock_target(s,p,cfg)?;
+    if target!=expected{return Err("Displayed vehicle changed; confirm the new target again.");}
+    check_manual_access_target(s,p,target,cfg)?;
+    let v=target.vehicle;
+    // The inferred combined key-lock predicate may test more than the bit
+    // this setter changes. Do not retry or use a different setter.
+    if !hotwire&&!s.flag(VEHICLE_KEY_LOCKED,&v.0)?{
+        check_manual_access_target(s,p,target,cfg)?;
+        return Ok("Key-lock predicate already clear; no request issued.");
+    }
+    if lock_target(s,p,cfg)?!=target{return Err("Access target changed; select again.");}
+    check_manual_access_target(s,p,target,cfg)?;
+    let setter=if hotwire{VEHICLE_NEEDS_HOTWIRE}else{VEHICLE_NEEDS_KEYS};
+    s.call(setter,&vehicle_false_args(v),0)?;
+    check_manual_access_target(s,p,target,cfg)
+        .map_err(|_|"Access clear requested; vehicle/player no longer confirmed.")?;
+    if hotwire{
+        crate::experiments::note(format!("Manual hotwire: {} target {:?} nearby={} requirement clear requested; effect unverified",p.name(),v,target.nearby));
+        return Ok("Hotwire clear requested; effect unverified.");
+    }
+    let after=s.flag(VEHICLE_KEY_LOCKED,&v.0).map_err(|_|"Key clear requested; readback unavailable.")?;
+    crate::experiments::note(format!("Manual key requirement: {} target {:?} nearby={} key-lock true -> {after}",p.name(),v,target.nearby));
+    if after{return Err("Key-lock predicate remains set; key bypass unconfirmed.");}
+    Ok("Key-lock predicate clear; no key item granted.")
+}
 fn set_all_buffs(s:&Session<'_>,p:Player,enable:bool)->Result<&'static str,&'static str>{
     s.preflight(BUFF_REQUIRED)?;
     for (i,&hash) in BUFFS.iter().enumerate(){
@@ -1977,13 +2036,13 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
     s.check_player(p)?;
     let [lo,hi]=p.ped.0;
     if matches!(action,Action::TogglePlayerDamageProtection|Action::ToggleVehicleDamageProtection|
-        Action::ToggleTyreProtection|Action::VehicleLock(..)|Action::SuppressVehicleAlarm(_)){
+        Action::ToggleTyreProtection|Action::VehicleLock(..)|Action::SuppressVehicleAlarm(_)|Action::BypassVehicleAccess(..)){
         invalidate_protection();
     }
     // Never present a stale status sample after a manual vehicle mutation.
     if matches!(action,Action::ServiceVehicle|Action::RepairVehicle|Action::CleanVehicle|
         Action::StartEngine|Action::StopEngine|Action::CloseVehicleDoors|Action::RefillFuel|
-        Action::VehicleLock(..)|Action::SuppressVehicleAlarm(_)|Action::ToggleTyreProtection|Action::ToggleVehicleDamageProtection|
+        Action::VehicleLock(..)|Action::SuppressVehicleAlarm(_)|Action::BypassVehicleAccess(..)|Action::ToggleTyreProtection|Action::ToggleVehicleDamageProtection|
         Action::UprightVehicle|Action::MoveSeat(..)|Action::EnterSeat(..)){
         invalidate_vehicle_status();
     }
@@ -2032,6 +2091,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::ToggleAssist(mode)=>assist::toggle(s,p,mode),
         Action::EnableSurvivalAssists=>assist::enable_survival(s,p),
         Action::ApplyAssistProfile(mask)=>assist::apply_profile(s,p,mask),
+        Action::SaveCurrentAssistPreset=>assist::save_current_preset(s,p),
         Action::PauseAssists=>assist::stop_all(),
         Action::StopAssists=>assist::stop_requested(),
         Action::UprightVehicle=>upright(s,p),
@@ -2087,6 +2147,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         },
         Action::VehicleLock(lock,expected)=>set_vehicle_lock(s,p,lock,expected),
         Action::SuppressVehicleAlarm(expected)=>suppress_vehicle_alarm(s,p,expected),
+        Action::BypassVehicleAccess(hotwire,expected)=>bypass_vehicle_access(s,p,hotwire,expected),
         Action::SelectVehicleAhead=>select_vehicle_ahead(s,p),
         Action::ClearVehicleSelection=>clear_vehicle_selection(),
         Action::TestAllBuffs(enable)=>set_all_buffs(s,p,enable),
@@ -2439,6 +2500,24 @@ mod tests{
         assert!(!AUTO_START_REQUIRED.contains(&VEHICLE_NEEDS_KEYS));
         assert!(!AUTO_UNLOCK_REQUIRED.contains(&VEHICLE_NEEDS_HOTWIRE));
         assert_eq!(vehicle_false_args(Guid([12,34])),[12,34,0]);
+    }
+    #[test] fn manual_access_tools_use_separate_known_native_bindings(){
+        let keys=Action::BypassVehicleAccess(false,None);
+        let hotwire=Action::BypassVehicleAccess(true,None);
+        assert_eq!(keys.required(),MANUAL_KEYS_REQUIRED);
+        assert_eq!(hotwire.required(),MANUAL_HOTWIRE_REQUIRED);
+        assert!(keys.required().contains(&VEHICLE_KEY_LOCKED));
+        assert!(keys.required().contains(&VEHICLE_NEEDS_KEYS));
+        assert!(!keys.required().contains(&VEHICLE_NEEDS_HOTWIRE));
+        assert!(hotwire.required().contains(&VEHICLE_NEEDS_HOTWIRE));
+        assert!(!hotwire.required().contains(&VEHICLE_KEY_LOCKED));
+        assert!(!hotwire.required().contains(&VEHICLE_NEEDS_KEYS));
+        for action in [keys,hotwire]{
+            assert!(action.required().contains(&SEAT_PED));
+            assert!(action.required().contains(&crate::native::EXISTS));
+            assert!(!action.required().contains(&VEHICLE_RAY_START));
+            assert!(!action.required().contains(&CLOSEST_VEHICLE));
+        }
     }
     #[test] fn alarm_disarm_is_one_shot_with_pinned_guid_and_readback(){
         assert_eq!(vehicle_false_args(Guid([12,34])),[12,34,0]);

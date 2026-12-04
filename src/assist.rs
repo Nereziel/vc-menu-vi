@@ -387,6 +387,25 @@ fn reconcile_profile(active:u16,desired:u16)->(u16,u16){
     let retained=active&(!PROFILE_MASK|desired);
     (retained,desired&!retained)
 }
+// Capture the real current session, not stale or queued preferences.
+// The explicit action is serialized with native maintenance; it never
+// enables a mode or restores a session-only experiment.
+pub(crate) fn save_current_preset(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    alive(s,p)?;
+    check_stop()?;
+    if restore_pending(){return Err("Assist restore pending; finish it or pause before saving live state.");}
+    let mask={
+        let state=STATE.lock().unwrap_or_else(|e|e.into_inner());
+        match state.as_ref(){
+            Some(active) if active.stale(Instant::now(),Some(p))=>return Err("Assist state stale; refresh before saving."),
+            Some(active)=>profile_bits(active.mask),
+            None=>0,
+        }
+    };
+    s.check_player(p)?;
+    check_stop()?;
+    config::save_live_toggles(mask)
+}
 pub(crate) fn apply_profile(s:&Session<'_>,p:Player,expected:u16)->Result<&'static str,&'static str>{
     if expected&!PROFILE_MASK!=0||config::selected_assists()!=expected{
         return Err("Assist preferences changed; select Apply again.");
