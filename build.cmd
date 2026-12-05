@@ -16,9 +16,11 @@ if errorlevel 1 goto :failed
 
 echo Build complete: "%CD%\dxgi.dll"
 popd
+pause
 exit /b 0
 
 :failed
 echo Build or DLL copy failed. Do not use any existing root DLL as a new build. 1>&2
 popd
+pause
 exit /b 1
