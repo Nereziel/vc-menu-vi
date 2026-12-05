@@ -208,7 +208,7 @@ impl Action {
     pub(crate) fn label(self)->&'static str {
         match self {
             Self::Health=>"Refill health",
-            Self::GrantBodyArmor=>"Add 1 body armor (item test)",
+            Self::GrantBodyArmor=>"Add armor consumable (test)",
             Self::InspectBodyArmor=>"Refresh armor stock",
             Self::GrantCatalogItem(index)=>acquisition::armor::catalog_label(index),
             Self::InspectHealth=>"Refresh runtime health",
@@ -217,7 +217,7 @@ impl Action {
             Self::StopEngine=>"Stop engine (parked driver)",
             Self::CloseVehicleDoors=>"Close doors (stopped vehicle)",
             Self::Stamina=>"Refill stamina",
-            Self::Vitals=>"Refill armor / vitals",
+            Self::Vitals=>"Refill existing armor / vitals",
             Self::InspectVitalParts=>"Refresh armor / vital parts",
             Self::CaptureArmorBaseline=>"Capture armor baseline",
             Self::CompareArmorBaseline=>"Compare armor baseline",
@@ -2239,7 +2239,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::CompareArmorBaseline=>crate::armor_parts::compare_baseline(s,p),
         Action::Vitals=>{
             if refill_vitals(s,p)?{Ok("Defined armor/vital parts checked and refilled.")}
-            else{Ok("No defined armor/vital capacity; no write issued.")}
+            else{Ok("No armor/vital capacity; obtain/equip armor first. No write.")}
         },
         Action::RefillAllVitals=>{
             execute(s,p,Action::Health)?;
