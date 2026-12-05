@@ -32,7 +32,7 @@ impl Mode {
         match self {Self::Health=>"Auto refill health",Self::Stamina=>"Auto refill stamina",
             Self::Wanted=>"Auto clear wanted",Self::Ammo=>"Auto refill reserve ammo",
             Self::Vitals=>"Auto refill armor / vitals",Self::VehicleRepair=>"Auto repair current vehicle",
-            Self::VehicleUnlock=>"Auto unlock on entry (test)",
+            Self::VehicleUnlock=>if config::get().auto_unlock_ahead{"Auto unlock ahead (test)"}else{"Auto unlock on entry (test)"},
             Self::VehicleAlarm=>"Auto unalarm (test)",Self::VehicleStart=>"Auto start engine (test)",
             Self::VehicleKeys=>"Auto clone key (test)",Self::VehicleHotwire=>"Auto hotwire (test)",Self::ArmorStock=>"Auto armor stock (test)"}
     }
@@ -458,6 +458,9 @@ fn enable_mode(s:&Session<'_>,p:Player,mode:Mode)->Result<(),&'static str>{
     }
     clear_stale(Instant::now(),Some(p));
     s.preflight(mode.required())?;
+    if mode==Mode::VehicleUnlock&&config::get().auto_unlock_ahead&&!trainer::ahead_unlock_available(s){
+        crate::experiments::note("Auto unlock ahead unavailable: missing validated probe/vehicle/control native; using entry-task fallback.".to_string());
+    }
     alive(s,p)?;
     let vehicle=if mode==Mode::VehicleRepair{Some(trainer::vehicle(s,p)?)}else{None};
     check_stop()?;
