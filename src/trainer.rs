@@ -175,7 +175,7 @@ pub(crate) enum Action {
     InspectWeapons,InspectAmmoPools,RaiseAmmoPool(u32,i32,i32),AcquireWeapon(u8),EquipWeapon(u8),SpawnVehicle(u16,u8),CancelSpawn,RecheckSpawn,
     RepairVehicle,CleanVehicle,StartEngine,RefillFuel,TogglePlayerDamageProtection,ToggleVehicleDamageProtection,InspectVehicleStatus,InspectTracker,RemoveTracker(Option<crate::extras::TrackerBinding>),
     VehicleLock(bool,Option<VehicleTarget>),SuppressVehicleAlarm(Option<VehicleTarget>),BypassVehicleAccess(bool,Option<VehicleTarget>),SelectVehicleAhead,ClearVehicleSelection,ToggleTyreProtection,InspectSeats,MoveSeat(SeatBinding,u8),EnterSeat(SeatBinding,u8),
-    InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,CaptureFitnessProgress,CompareFitnessProgress,SetFitness(u8,u8,u8),MaxFitness([u8;3]),InspectCash,GrantCash(u32),
+    InspectStats,ApplyRanks(stats::RankEdits),InspectFitness,CaptureFitnessProgress,CompareFitnessProgress,SetFitness(u8,u8,u8),MaxFitness([u8;3]),SetGymLevel(u8,u8,u8),MaxGymLevels([u8;3]),InspectCash,GrantCash(u32),
     Waypoint,WaypointAt(teleport::WaypointKey),InspectWaypoint,ClearWaypoint(teleport::WaypointKey),ToCompanion,Forward,SavePosition(u8),ReturnPosition(u8),ClearPosition(u8),PreviousPosition,
     InspectPosition,Coordinates(i32,i32),CancelTeleport,InspectClock,SetClock(u8,u8),Noon,Midnight,
     InspectWeather,SetWeather(Weather),TestWeather(ExtraWeather),ClearWeather,
@@ -186,6 +186,7 @@ impl Action {
         match self {
             Self::InspectFitness|Self::CaptureFitnessProgress|Self::CompareFitnessProgress=>cfg.fitness_saved,
             Self::SetFitness(..)|Self::MaxFitness(..)=>cfg.fitness_saved,
+            Self::SetGymLevel(..)|Self::MaxGymLevels(..)=>cfg.fitness_saved&&cfg.fitness_sync,
             Self::InspectFocus|Self::CaptureFocusBaseline|Self::CompareFocusBaseline|Self::RefillFocus=>cfg.focus,
             Self::WipeCriminalId=>cfg.crime_wipe,
             Self::InspectTracker|Self::RemoveTracker(_)=>cfg.vehicle_tracker,
@@ -278,6 +279,8 @@ impl Action {
             Self::CompareFitnessProgress=>"Compare after activity",
             Self::SetFitness(..)=>"Apply saved Fitness level",
             Self::MaxFitness(..)=>"Max all Fitness levels (experimental)",
+            Self::SetGymLevel(..)=>"Sync Gym level + linked capacity (test)",
+            Self::MaxGymLevels(..)=>"Max Gym levels + capacities (test)",
             Self::InspectCash=>"Refresh cash balance",
             Self::GrantCash(100)=>"Add $100 (transaction)",
             Self::GrantCash(1_000)=>"Add $1,000 (transaction)",
@@ -369,6 +372,7 @@ impl Action {
             Self::InspectFitness=>stats::FITNESS_READ,
             Self::CaptureFitnessProgress|Self::CompareFitnessProgress=>stats::READ,
             Self::SetFitness(..)|Self::MaxFitness(..)=>stats::FITNESS_WRITE,
+            Self::SetGymLevel(..)|Self::MaxGymLevels(..)=>stats::GYM_WRITE,
             Self::InspectCash|Self::GrantCash(_)=>&[], // pinned internal worker checks in cash.rs
             Self::Waypoint|Self::WaypointAt(_)=>teleport::WAYPOINT_REQUIRED,
             Self::InspectWaypoint=>teleport::WAYPOINT_READ,
@@ -2203,6 +2207,8 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         Action::CompareFitnessProgress=>stats::compare_progress(s,p),
         Action::SetFitness(i,value,expected)=>stats::set_level(s,p,i,value,expected),
         Action::MaxFitness(expected)=>stats::max_fitness(s,p,expected),
+        Action::SetGymLevel(i,value,expected)=>stats::set_gym_level(s,p,i,value,expected),
+        Action::MaxGymLevels(expected)=>stats::max_gym_levels(s,p,expected),
         Action::InspectCash=>cash::refresh(s,p),
         Action::GrantCash(amount)=>cash::grant(s,p,amount),
         Action::Waypoint=>teleport::begin(s,p,Destination::Waypoint),
@@ -2277,6 +2283,14 @@ mod tests{
         let saved=config::Settings{fitness_saved:true,..off};
         assert!(Action::SetFitness(0,1,0).allowed(saved));
         assert!(Action::InspectFitness.allowed(saved));
+        for action in [Action::SetGymLevel(0,1,0),Action::MaxGymLevels([0;3])]{
+            assert!(action.experimental());
+            assert!(!action.allowed(off));
+            assert!(!action.allowed(saved));
+            assert!(!action.allowed(config::Settings{fitness_sync:true,..off}));
+            assert!(action.allowed(config::Settings{fitness_sync:true,..saved}));
+            assert_eq!(action.required(),stats::GYM_WRITE);
+        }
         for action in [Action::CaptureFitnessProgress,Action::CompareFitnessProgress]{
             assert!(action.allowed(saved));
             assert_eq!(action.required(),stats::READ);

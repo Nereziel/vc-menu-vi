@@ -139,6 +139,7 @@ nearby_vehicle_radius_m = 6
 
 [experiments]
 fitness_saved = true
+fitness_sync = false
 fitness_native = false
 focus = false
 buffs = true
@@ -176,9 +177,9 @@ Set only the needed experiment flags to `true`. The new `weather_extra` key unde
   Save live assists as preset explicitly captures the current player's enabled restorable assists into the INI profile (including an empty profile), rather than saving the possibly different preference drafts. It waits for queued restoration to finish, rejects stale player state, preserves intervals and sync options, and excludes pinned repair, clone-key/hotwire experiments and automatic armor stock. Saving never starts an assist. Save preferences still saves the chosen profile without changing it.
 - Player / Law / wanted retains Clear Wanted and, with `crime_wipe = true`, adds Wipe Criminal ID (test).
 - Statistics: four distinct 0–100 capacity ranks, automatically refreshed; display one value when all four backing values agree. Capacity shortcuts retains manual refresh, edit step, Boost +10 and Max all.
-- Optional Statistics / Fitness levels (saved), enabled by `fitness_saved`: edit saved Strength (1–5), Cardio
+- Optional Statistics / Fitness levels (saved), enabled by `fitness_saved`: edit saved Strength (Lucia 1–5, Jason 1–4), Cardio
   (1–4), Focus (1–4), or Max all Fitness levels. Left/Right changes a draft;
-  Enter applies it. Refresh is independent of capacity ranks.
+  Enter applies it. With `fitness_sync = true`, the same menu uses the optional Gym level + linked capacity sync test. Refresh is independent of capacity ranks.
 - Statistics / Cash Transaction: read the active character's balance and add
   a selected $100–$1,000,000 amount (multiples of $100) using the game-owned reward
   transaction worker (not a direct cash write). Left/Right selects amount steps
@@ -281,7 +282,19 @@ The existing pinned Scarlett non-weapon item worker is reused; item definition, 
 
 ### Fitness level editing (experimental)
 
-Fitness uses the native integer save-stat getter and setter for the active protagonist's existing `currentlevel` keys (muscle, cardio, focus). The UI displays one-based levels; the internal ranges are 0–4, 0–3, 0–3. Every edit checks the exact player, current value and range, and confirms immediate readback. Max all preflights all three existing values before writing any. No live `ScriptCharacterPhysique` pointer or transition native is known for Scarlett. Independent [Save Garage research](https://github.com/NotHGM/save-garage/blob/c68c09eb40224b5f3267891cbacb59bb54771111/engine/levels.py) documents a second level/points copy, and strength quarter-level progress; changing the stats alone can be overwritten by gameplay or on load. The trainer does **not** modify that record, progression counters or workout data. Saved-stat readback does not establish an actual in-game level change or durable persistence. Back up the save and compare the Fitness app before and after the edit, normal gameplay and reload. No automatic reapplication or invented RVA is used.
+Fitness uses the native integer save-stat getter and setter for the active protagonist's existing `currentlevel` keys (muscle, cardio, focus). The UI displays one-based levels; the readable internal ranges are 0–4, 0–3, 0–3. New writes cap Jason's strength at 3 (display 4), including Max all. An old Jason strength 4 is readable so the user can repair it to 3. This follows the reported gym lock in [Save Garage's newer level research](https://github.com/NotHGM/save-garage/blob/dcdb5efa49f12a928abc99b80f22f10319478c39/engine/levels.py). Every edit checks the exact player, current value and range, and confirms immediate readback. Max all preflights all three existing values before writing any. No live `ScriptCharacterPhysique` pointer or transition native is known for Scarlett. Independent [Save Garage research](https://github.com/NotHGM/save-garage/blob/c68c09eb40224b5f3267891cbacb59bb54771111/engine/levels.py) documents a second level/points copy, and strength quarter-level progress; changing the stats alone can be overwritten by gameplay or on load. The trainer does **not** modify that record, progression counters or workout data. Saved-stat readback does not establish an actual in-game level change or durable persistence. Back up the save and compare the Fitness app before and after the edit, normal gameplay and reload. No automatic reapplication or invented RVA is used.
+
+### Menyoo-style Gym sync (experimental, 2026-12-05)
+
+Set `fitness_saved = true` and `fitness_sync = true` under the existing [experiments] section, restart the host, and open Statistics / Gym levels + caps (test). With sync off the previous saved-only mode remains. Left/Right and Enter edit a single level and its linked capacity; Max Gym levels + caps applies all three. Back up the save first and use free roam.
+
+Menyoo v3.0.0 introduced `apply_gym_fitness_levels`; the [v3.1.0 implementation](https://github.com/joeplenty/menyoo-dx12/blob/260f7e9f302320a3e92046601180c6c3bcf9f7eb/src/hook.rs#L29554) still writes the active protagonist's currentlevel and linked points/rank entries. Our adaptation uses the existing resolved Scarlett save-stat and live rank natives, NOT its PC addresses. Strength maps to Health capacity (slots 0/30); Cardio to Stamina (1/31); Focus to Special Ability Max (3/33). Both known saved rank/points values and both live rank slots are checked. Melee stamina (2/32) is untouched; the separate focusmax key, body weight, morphology and metabolism are not ported because their Scarlett mappings are unqualified.
+
+The upstream multiplies the one-based level by 20 on a five-level scale. Our conservative trainer mapping normalizes to each observed safe maximum (1–4 -> 25/50/75/100, 1–5 -> 20/40/60/80/100) and never lowers a higher existing capacity. It is not a measured game progression formula. Max Gym targets 100 for all three linked capacities, not 80 for a four-level scale. The existing Jason range guard also applies to the saved-only editor.
+
+Every selected level and capacity pair is checked before any write; the level stage uses the existing checked writer, then fresh capacity baselines are taken before applying linked rank pairs. The final readback checks both saved levels and capacity pairs, and the diagnostic log records before/after. A later error can leave earlier writes applied; no rollback, capture/replay detour, raw memory patch, permanent loop or automatic retry is added. A successful readback is NOT evidence that the game Fitness app, ScriptCharacterPhysique level/points, physique or reload persistence changed. Compare the in-game phone before/after, then after a normal activity and save/reload. Export diagnostics via Fitness progress research if it fails.
+
+The supplied Schema v20 offset table has no get_fitness_current_level entry, and the upstream example supplies zero placeholders. No new getter is called until its Scarlett ABI and identity are independently established.
 
 ### Actual Fitness progression: unresolved runtime mapping
 
@@ -310,7 +323,7 @@ Statistics / Fitness levels (saved) / Fitness progress research is an explicit, 
 2. Close the menu, finish the activity with the same protagonist, let its result settle, and compare within 30 minutes.
 3. Export diagnostics directly from this page. The log contains both snapshots, all comparable slot deltas, and currentlevel/numlevelups/numleveldowns deltas for Strength, Cardio and Focus in that order. Unavailable reads stay missing; a changed slot is a candidate, not an identified Fitness point field.
 
-The baseline is tied to the exact player GUID/character/index; replacement of the baseline is explicit. At most 37 character-slot and nine generic save-stat reads plus identity checks per requested sample, no continuous polling, new hooks, memory scan, native hashes, RVAs, or writes. The existing saved-level editor remains explicitly labeled saved-only; comparison neither verifies nor changes ScriptCharacterPhysique. Gameplay validation is still required.
+The baseline is tied to the exact player GUID/character/index; replacement of the baseline is explicit. At most 37 character-slot and nine generic save-stat reads plus identity checks per requested sample, no continuous polling, new hooks, memory scan, native hashes, RVAs, or writes. The existing editor is labeled saved-only or Gym sync depending on the opt-in; comparison neither verifies nor changes ScriptCharacterPhysique. Gameplay validation is still required.
 
 ### Removed Fitness native capture/replay (2026-12-02)
 

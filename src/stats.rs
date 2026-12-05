@@ -19,6 +19,19 @@ pub(crate) const LEVEL_MAX:[u8;3]=[4,3,3];
 pub(crate) const LEVEL_NAMES:[&str;3]=["Strength","Cardio","Focus"];
 pub(crate) const FITNESS_READ:&[u64]=&[SAVE_GET];
 pub(crate) const FITNESS_WRITE:&[u64]=&[SAVE_GET,SAVE_SET];
+// The Menyoo gym sync is adapted to our existing, build-resolved natives.
+// No PC RVAs, script physique pointer or secondary hook is used.
+const GYM_HEALTH:u64=0x158C3F087DC97878;
+pub(crate) const GYM_WRITE:&[u64]=&[RANK_GET,RANK_SET,SAVE_GET,SAVE_SET,GYM_HEALTH];
+pub(crate) fn fitness_editor_required(sync:bool)->&'static [u64]{
+    if sync{GYM_WRITE}else{FITNESS_WRITE}
+}
+pub(crate) fn level_max(p:Player)->[u8;3]{level_max_for(p.character)}
+fn level_max_for(character:u32)->[u8;3]{
+    // Save Garage's game-save research and reported Jason gym lock:
+    // allow reading an old out-of-range strength 4, but never target it.
+    if character==0x257E5BAC{[3,3,3]}else{LEVEL_MAX}
+}
 // JOAAT of the observed saved-stat kind names, not runtime physique offsets.
 const FITNESS_KINDS:[u32;3]=[LEVEL_KIND,0x6A2101EE,0xBC5BFE69];
 const FITNESS_KIND_NAMES:[&str;3]=["currentlevel","numlevelups","numleveldowns"];
@@ -316,8 +329,9 @@ fn apply_ranks(s:&Session<'_>,p:Player,edits:RankEdits)
 // Save Garage's independently documented save research confirms currentlevel
 // and a separate ScriptCharacterPhysique record with level/points fields.
 // That record is NOT addressed by the generic StatId setter. Do not infer a
-// runtime pointer from save-file field hashes. This editor deliberately writes
-// only the known currentlevel stat and never claims live physique/persistence.
+// runtime pointer from save-file field hashes. The ordinary editor writes
+// currentlevel only; optional gym sync adds established capacity pairs.
+// Neither mode claims live physique/progression or persistence.
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct FitnessSnapshot {
     pub player:Player,
@@ -463,14 +477,38 @@ pub(crate) fn compare_progress(s:&Session<'_>,p:Player)->Result<&'static str,&'s
         else{"Candidate changes recorded; export diagnostics."})
 }
 
-fn valid_level_edit(i:usize,value:u8,expected:u8)->bool{
-    LEVEL_MAX.get(i).is_some_and(|&m|value<=m && expected<=m)
+fn valid_level_edit(character:u32,i:usize,value:u8,expected:u8)->bool{
+    LEVEL_MAX.get(i).is_some_and(|&read_max|expected<=read_max
+        &&value<=level_max_for(character)[i])
+}
+type LevelEdits=[Option<(u8,u8)>;3];
+// The upstream uses level * 20 for a five-level scale. The Scarlett
+// observed ranges are protagonist-dependent. Map each safe maximum to
+// 100 instead; this is a trainer policy, not a measured game formula.
+// Never lower an existing capacity just to satisfy this mapping.
+fn gym_capacity_target(character:u32,i:usize,value:u8,highest:u8)->Option<(usize,u8)>{
+    let max=*level_max_for(character).get(i)?;
+    if value>max||highest>100{return None;}
+    let floor=(u16::from(value+1)*100/u16::from(max+1)) as u8;
+    let slot=[0usize,1,3][i]; // health, stamina, specialabilitymax
+    Some((slot,floor.max(highest)))
+}
+fn max_level_edits(p:Player,expected:[u8;3])->LevelEdits{
+    let max=level_max(p);
+    std::array::from_fn(|i|Some((max[i],expected[i])))
+}
+fn gym_alive(s:&Session<'_>,p:Player)->Result<(),&'static str>{
+    s.check_player(p)?;
+    if !(1..=1_000_000).contains(&s.scalar(GYM_HEALTH,&p.ped.0)?){
+        return Err("Player dead or health unavailable.");
+    }
+    Ok(())
 }
 pub(crate) fn set_level(s:&Session<'_>,p:Player,i:u8,value:u8,expected:u8)
     ->Result<&'static str,&'static str>
 {
     let i=i as usize;
-    if !valid_level_edit(i,value,expected){return Err("Invalid fitness level edit.");}
+    if !valid_level_edit(p.character,i,value,expected){return Err("Invalid fitness level edit.");}
     let mut edits=[None;3];
     edits[i]=Some((value,expected));
     apply_fitness(s,p,edits)
@@ -478,9 +516,88 @@ pub(crate) fn set_level(s:&Session<'_>,p:Player,i:u8,value:u8,expected:u8)
 pub(crate) fn max_fitness(s:&Session<'_>,p:Player,expected:[u8;3])
     ->Result<&'static str,&'static str>
 {
-    apply_fitness(s,p,std::array::from_fn(|i|Some((LEVEL_MAX[i],expected[i]))))
+    apply_fitness(s,p,max_level_edits(p,expected))
 }
-fn apply_fitness(s:&Session<'_>,p:Player,edits:[Option<(u8,u8)>;3])
+pub(crate) fn set_gym_level(s:&Session<'_>,p:Player,i:u8,value:u8,expected:u8)
+    ->Result<&'static str,&'static str>
+{
+    let i=usize::from(i);
+    if !valid_level_edit(p.character,i,value,expected){return Err("Invalid gym level edit.");}
+    let mut edits=[None;3];
+    edits[i]=Some((value,expected));
+    apply_gym_sync(s,p,edits)
+}
+pub(crate) fn max_gym_levels(s:&Session<'_>,p:Player,expected:[u8;3])
+    ->Result<&'static str,&'static str>
+{
+    apply_gym_sync(s,p,max_level_edits(p,expected))
+}
+fn apply_gym_sync(s:&Session<'_>,p:Player,edits:LevelEdits)
+    ->Result<&'static str,&'static str>
+{
+    if !crate::config::get().fitness_sync||!crate::config::get().fitness_saved{
+        return Err("Gym sync disabled in INI.");
+    }
+    s.preflight(GYM_WRITE)?;
+    gym_alive(s,p)?;
+    let owner=scope(p)?;
+    if edits.iter().all(Option::is_none){return Err("No gym level selected.");}
+    let before=collect(s,p)?;
+    let mut targets=[None;3];
+    // Preflight every selected level and linked capacity before any write.
+    for (i,edit) in edits.iter().copied().enumerate(){
+        let Some((value,expected))=edit else{continue;};
+        if !valid_level_edit(p.character,i,value,expected)||read_level(s,owner,i)?!=expected{
+            return Err("Gym level invalid or changed; refresh Fitness first.");
+        }
+        let (slot,_)=gym_capacity_target(p.character,i,value,0).ok_or("Unknown gym capacity target.")?;
+        let cap=before.baseline(slot).ok_or("Linked capacity save pair unavailable; nothing written.")?;
+        let (_,target)=gym_capacity_target(p.character,i,value,cap.highest()).ok_or("Invalid gym target.")?;
+        targets[i]=Some((slot,target));
+    }
+    crate::experiments::note(format!("{} gym sync before: edits={edits:?}; live={:?}; saved={:?}; targets={targets:?}",
+        p.name(),before.ranks,before.saved_ranks));
+    gym_alive(s,p)?;
+    invalidate();
+    apply_fitness(s,p,edits)?;
+    // Level notifications may themselves update an attribute. Re-sample
+    // after the level stage, preserve higher live/saved values, and pass
+    // exact current baselines to the existing checked rank writer.
+    gym_alive(s,p).map_err(|_|"Saved levels written; player changed before capacity sync.")?;
+    let mid=collect(s,p).map_err(|_|"Saved levels written; capacity readback unavailable.")?;
+    let mut ranks=[None;4];
+    for (slot,target) in targets.into_iter().flatten(){
+        let expected=mid.baseline(slot).ok_or("Saved levels written; linked capacity missing.")?;
+        ranks[slot]=Some(RankEdit{value:target.max(expected.highest()),expected});
+    }
+    if let Err(why)=apply_ranks(s,p,ranks){
+        crate::experiments::note(format!("{} gym sync partial: {why}",p.name()));
+        return Err("Saved levels written; capacity sync incomplete. Refresh and export diagnostics.");
+    }
+    let final_levels=collect_fitness(s,p).map_err(|_|"Capacity sync applied; final level readback unavailable.")?;
+    for (i,edit) in edits.iter().copied().enumerate(){
+        if let Some((value,_))=edit{
+            if final_levels.levels[i]!=Some(value){
+                return Err("Capacity sync applied; saved level changed again.");
+            }
+        }
+    }
+    let final_caps=collect(s,p).map_err(|_|"Gym writes applied; final capacity readback unavailable.")?;
+    for (i,edit) in ranks.into_iter().enumerate(){
+        if let Some(RankEdit{value,..})=edit{
+            if final_caps.baseline(i)!=Some(CapacityBaseline{live:[value;2],saved:[value;2]}){
+                return Err("Gym writes applied; final capacity changed again.");
+            }
+        }
+    }
+    s.check_player(p)?;
+    *FITNESS.lock().unwrap_or_else(|e|e.into_inner())=Some(final_levels);
+    *SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner())=Some(final_caps);
+    crate::experiments::note(format!("{} gym sync after: saved levels={:?}; live={:?}; saved caps={:?}; script physique NOT verified",
+        p.name(),final_levels.levels,final_caps.ranks,final_caps.saved_ranks));
+    Ok("Gym saved levels + linked capacities verified. Check Fitness app; progression unverified.")
+}
+fn apply_fitness(s:&Session<'_>,p:Player,edits:LevelEdits)
     ->Result<&'static str,&'static str>
 {
     s.preflight(FITNESS_WRITE)?;
@@ -491,7 +608,7 @@ fn apply_fitness(s:&Session<'_>,p:Player,edits:[Option<(u8,u8)>;3])
     // missing/unknown stat or stale UI baseline must not create a new entry.
     for (i,edit) in edits.iter().copied().enumerate() {
         if let Some((value,expected))=edit {
-            if !valid_level_edit(i,value,expected){return Err("Invalid fitness level.");}
+            if !valid_level_edit(p.character,i,value,expected){return Err("Invalid fitness level.");}
             if read_level(s,owner,i)?!=expected {
                 return Err("Saved fitness level changed; refresh Fitness first.");
             }
@@ -619,13 +736,37 @@ mod tests {
     }
     #[test] fn fitness_ranges_are_independent(){
         assert_eq!(LEVEL_MAX,[4,3,3]);
-        assert!(valid_level_edit(0,4,0));
-        assert!(valid_level_edit(1,3,2));
-        assert!(valid_level_edit(2,0,3));
-        assert!(!valid_level_edit(0,5,0));
-        assert!(!valid_level_edit(1,4,0));
-        assert!(!valid_level_edit(2,0,4));
-        assert!(!valid_level_edit(3,0,0));
+        let lucia=0x2FE5AF54;
+        let jason=0x257E5BAC;
+        assert!(valid_level_edit(lucia,0,4,0));
+        assert!(valid_level_edit(lucia,1,3,2));
+        assert!(valid_level_edit(lucia,2,0,3));
+        assert!(!valid_level_edit(lucia,0,5,0));
+        assert!(!valid_level_edit(lucia,1,4,0));
+        assert!(!valid_level_edit(lucia,2,0,4));
+        assert!(!valid_level_edit(lucia,3,0,0));
+        assert_eq!(level_max_for(jason),[3,3,3]);
+        assert!(!valid_level_edit(jason,0,4,3));
+        assert!(valid_level_edit(jason,0,3,4)); // repair older unsafe edit
+    }
+    #[test] fn gym_sync_maps_safe_maxima_and_never_lowers_capacity(){
+        let lucia=0x2FE5AF54;
+        let jason=0x257E5BAC;
+        assert_eq!(gym_capacity_target(lucia,0,4,10),Some((0,100)));
+        assert_eq!(gym_capacity_target(jason,0,3,10),Some((0,100)));
+        assert_eq!(gym_capacity_target(jason,0,4,10),None);
+        assert_eq!(gym_capacity_target(lucia,1,3,0),Some((1,100)));
+        assert_eq!(gym_capacity_target(jason,2,3,0),Some((3,100)));
+        assert_eq!(gym_capacity_target(lucia,0,0,65),Some((0,65)));
+        assert_eq!(gym_capacity_target(jason,1,1,80),Some((1,80)));
+        assert_eq!(gym_capacity_target(jason,2,1,0),Some((3,50)));
+        assert_eq!(gym_capacity_target(lucia,3,0,0),None);
+        assert_eq!(gym_capacity_target(lucia,0,0,101),None);
+        assert_eq!(fitness_editor_required(false),FITNESS_WRITE);
+        assert_eq!(fitness_editor_required(true),GYM_WRITE);
+        let p=Player{ped:crate::native::Guid([1,2]),index:0,character:jason};
+        assert_eq!(max_level_edits(p,[4,1,2]),[Some((3,4)),Some((3,1)),Some((3,2))]);
+        assert_eq!(max_level_edits(Player{character:lucia,..p},[2,1,0]),[Some((4,2)),Some((3,1)),Some((3,0))]);
     }
     #[test] fn fitness_stats_use_distinct_items_and_character_scope(){
         let lucia=level_id(0xB3634B85,0);

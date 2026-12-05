@@ -122,7 +122,7 @@ impl Page {
     fn name(self)->&'static str {
         match self {Self::Home=>"Main menu",Self::Player=>"Player",Self::Law=>"Law / wanted",Self::VehicleTracker=>"Vehicle tracker (test)",Self::Statistics=>"Statistics",Self::CapacityTools=>"Capacity shortcuts",
             Self::HealthEditor=>"Health / appearance",Self::BodyArmor=>"Armor / vitals",Self::ArmorParts=>"Armor / vital parts",Self::ArmorComparison=>"Armor comparison",Self::ArmorInventory=>"Armor inventory (test)",Self::InventoryItems=>"Inventory & tools (test)",Self::Consumables=>"Consumables",Self::Assists=>"Automatic assists",Self::AssistProfile=>"Assist preferences",Self::AssistSession|Self::VehicleAssistSession=>"Session controls",Self::AssistIntervals=>"Loop intervals",Self::VehicleIntervals=>"Vehicle loop intervals",Self::Experiments=>"Experiments / Diagnostics",Self::FocusTest=>"Special ability diagnostics",Self::WeaponCatalog=>"Weapon catalog",Self::VehicleSpawn=>"Spawn vehicle",Self::ClipTest=>"No reload test",
-            Self::Fitness=>"Fitness levels (saved)",Self::FitnessProgress=>"Fitness progress research",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance / protection",Self::VehicleAssists=>"Automatic assists",Self::VehicleAssistProfile=>"Vehicle assist preferences",Self::VehicleProtection=>"Vehicle access",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport & waypoints",Self::WaypointManager=>"Waypoint manager",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather",Self::WeatherTest=>"Extra weather (test)"}
+            Self::Fitness=>if config::get().fitness_sync{"Gym levels + caps (test)"}else{"Fitness levels (saved)"},Self::FitnessProgress=>"Fitness progress research",Self::Cash=>"Cash Transaction",Self::Vehicle=>"Vehicle",Self::VehicleMaintenance=>"Maintenance / protection",Self::VehicleAssists=>"Automatic assists",Self::VehicleAssistProfile=>"Vehicle assist preferences",Self::VehicleProtection=>"Vehicle access",Self::VehicleSeats=>"Vehicle seats",Self::VehicleStatus=>"Vehicle status",Self::Teleport=>"Teleport & waypoints",Self::WaypointManager=>"Waypoint manager",Self::Locations=>"Saved locations",Self::Coordinates=>"Coordinates (ground)",Self::Equipment=>"Equipment / Weapons",Self::AmmoPools=>"Ammo types",Self::World=>"World",Self::Weather=>"Weather",Self::WeatherTest=>"Extra weather (test)"}
     }
 }
 #[derive(Clone,Copy)]
@@ -436,9 +436,10 @@ impl Nav {
             Item::SeatChoice=>self.seats.choose(d),
             Item::RankStep=>self.rank_step=(self.rank_step as i32+d).rem_euclid(stats::RANK_STEPS.len() as i32) as usize,
             Item::Level(i)=>{
-                if native::has_all(stats::FITNESS_WRITE) && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy() {
+                if native::has_all(stats::fitness_editor_required(config::get().fitness_sync)) && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy() {
                     if let Some((current,expected))=self.level(i) {
-                        let value=(i32::from(current)+d).clamp(0,i32::from(stats::LEVEL_MAX[i as usize])) as u8;
+                        let max=self.player.map_or(stats::LEVEL_MAX,stats::level_max)[i as usize];
+                        let value=(i32::from(current)+d).clamp(0,i32::from(max)) as u8;
                         self.fitness_draft[i as usize]=Some((value,expected));
                     }
                 }
@@ -608,7 +609,7 @@ impl Nav {
                 if self.row(Item::Level(i)).1 {
                     if let Some((value,expected))=self.level(i) {
                         if self.fitness_draft[i as usize].is_some() && value!=expected {
-                            native::submit(Action::SetFitness(i,value,expected));
+                            native::submit(if config::get().fitness_sync{Action::SetGymLevel(i,value,expected)}else{Action::SetFitness(i,value,expected)});
                             self.fitness_draft[i as usize]=None;
                         }
                     }
@@ -617,7 +618,7 @@ impl Nav {
             Item::MaxFitness=>{
                 if self.row(Item::MaxFitness).1 {
                     if let Some(expected)=self.all_levels(){
-                        native::submit(Action::MaxFitness(expected));
+                        native::submit(if config::get().fitness_sync{Action::MaxGymLevels(expected)}else{Action::MaxFitness(expected)});
                         self.fitness_draft=[None;3];
                     }
                 }
@@ -913,16 +914,16 @@ impl Nav {
             Item::ClockMinute=>(self.selected_clock().map_or("Selected minute: unavailable".into(),|[_,min]|format!("Selected minute: {min:02}  < >")),self.selected_clock().is_some()),
             Item::ApplyClock=>self.clock_draft.map_or(("Adjust hour/minute first".into(),false),|[h,min]|(format!("Set game time to {h:02}:{min:02}"),self.row(Item::Action(Action::SetClock(h,min))).1)),
             Item::Level(i)=>{
-                let max=stats::LEVEL_MAX[i as usize]+1;
+                let max=self.player.map_or(stats::LEVEL_MAX,stats::level_max)[i as usize]+1;
                 let label=self.level(i).map_or("refresh first".into(),|(value,expected)|{
                     if value!=expected {format!("{} -> {} / {max}",expected+1,value+1)}
                     else {format!("{} / {max}",expected+1)}
                 });
                 (format!("{}: {label}",stats::LEVEL_NAMES[i as usize]),
-                    native::has_all(stats::FITNESS_WRITE) && self.level(i).is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy())
+                    native::has_all(stats::fitness_editor_required(config::get().fitness_sync)) && self.level(i).is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy())
             },
-            Item::MaxFitness=>("Max all saved levels (test)".into(),
-                native::has_all(stats::FITNESS_WRITE) && self.all_levels().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy()),
+            Item::MaxFitness=>((if config::get().fitness_sync{"Max Gym levels + caps (test)"}else{"Max all saved levels (test)"}).into(),
+                native::has_all(stats::fitness_editor_required(config::get().fitness_sync)) && self.all_levels().is_some() && !teleport::busy() && !cash::busy() && !acquisition::busy() && !spawn::busy() && !equipment::busy()),
             Item::AssistPreference(mode)=>(format!("{}: {}",mode.label(),if assist::preferred(mode){"ON"}else{"OFF"}),true),
             Item::AssistInterval(mode)=>(format!("{}: {} ms  < >",mode.interval_label(),config::assist_intervals()[mode.index()]),true),
             Item::ArmorStatus=>(acquisition::armor::stock_status(self.player).into(),false),
@@ -941,7 +942,7 @@ impl Nav {
             Item::SaveToggles=>(format!("Save preferences [{}]",config::profile_label()),config::profile_writable()),
             Item::AutoSync=>(format!("Auto sync: {}",if config::auto_sync(){"ON"}else{"OFF"}),config::profile_writable()),
             Item::ExportLog=>("Export diagnostics log".into(),true),
-            Item::FitnessWarning=>("Saved stats only; live levels may differ".into(),false),
+            Item::FitnessWarning=>((if config::get().fitness_sync{"Levels + caps; progression unverified"}else{"Saved stats only; live levels may differ"}).into(),false),
         }
     }
 }

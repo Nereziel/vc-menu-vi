@@ -88,6 +88,7 @@ pub(crate) struct Settings {
     pub confirmation_timeout_ms:u16,
     pub keys:[u16;7],
     pub fitness_saved:bool,
+    pub fitness_sync:bool,
     pub focus:bool,
     pub forward_teleport:bool,
     pub infinite_clip:bool,
@@ -108,7 +109,7 @@ impl Default for Settings {
     fn default()->Self{
         Self{enabled:true,theme:Theme::Vice,scale_percent:100,anchor:Anchor::Left,assists:AssistProfile::default(),
             capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
-            repeat_interval_ms:75,double_confirm_weapon:true,double_confirm_spawn:true,confirmation_timeout_ms:5000,keys:DEFAULT_KEYS,fitness_saved:true,
+            repeat_interval_ms:75,double_confirm_weapon:true,double_confirm_spawn:true,confirmation_timeout_ms:5000,keys:DEFAULT_KEYS,fitness_saved:true,fitness_sync:false,
             focus:false,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
             vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,nearby_vehicle_radius_m:6,buffs:true,armor_items:false,crime_wipe:false,vehicle_tracker:false,inventory_items:false,weather_extra:false,diagnostics:true}
     }
@@ -167,7 +168,7 @@ fn parse(data:&str)->Result<Settings,String>{
             (16,"auto_sync")=>31,
             (1,"armor_items")=>52,
             (16,"resume_on_switch")=>53,
-            (1,"crime_wipe")=>54,(1,"vehicle_tracker")=>55,(1,"inventory_items")=>56,
+            (1,"crime_wipe")=>54,(1,"vehicle_tracker")=>55,(1,"inventory_items")=>56,(1,"fitness_sync")=>57,
             (16,name)=>ASSIST_KEYS.iter().position(|&k|k==name).map(|i|32+i)
                 .or_else(||INTERVAL_KEYS.iter().position(|&k|k==name).map(|i|40+i))
                 .ok_or_else(||err("unknown saved assist or interval"))?,
@@ -220,7 +221,7 @@ fn parse(data:&str)->Result<Settings,String>{
                 .ok_or_else(||err("assist interval outside supported range (armor stock: 2000..30000 ms; others: 250..30000 ms)"))?,
             52=>settings.armor_items=boolean()?,
             53=>settings.assists.resume_on_switch=boolean()?,
-            54=>settings.crime_wipe=boolean()?,55=>settings.vehicle_tracker=boolean()?,56=>settings.inventory_items=boolean()?,
+            54=>settings.crime_wipe=boolean()?,55=>settings.vehicle_tracker=boolean()?,56=>settings.inventory_items=boolean()?,57=>settings.fitness_sync=boolean()?,
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -574,6 +575,14 @@ mod tests{
         assert!(!tracker.crime_wipe&&tracker.vehicle_tracker);
         assert!(parse("[experiments]\nvehicle_tracker=true\nvehicle_tracker=false").is_err());
         assert!(!fail("bad").settings.crime_wipe&&!fail("bad").settings.vehicle_tracker);
+    }
+    #[test] fn gym_sync_is_an_explicit_opt_in_not_legacy_capture(){
+        assert!(!Settings::default().fitness_sync);
+        assert!(!Settings::experiments_off().fitness_sync);
+        assert!(!fail("bad").settings.fitness_sync);
+        assert!(parse("[experiments]\nfitness_sync=true").unwrap().fitness_sync);
+        assert!(!parse("[experiments]\nfitness_native=true").unwrap().fitness_sync);
+        assert!(parse("[experiments]\nfitness_sync=true\nfitness_sync=false").is_err());
     }
     #[test] fn default_config_enables_all_experiments(){
         assert_eq!(parse(DEFAULT_FILE).unwrap(),Settings::default());
