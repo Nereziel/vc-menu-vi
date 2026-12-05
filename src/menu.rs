@@ -138,7 +138,7 @@ const PLAYER:&[Item]=&[Item::Action(Action::RefillAllVitals),
     Item::Page(Page::BodyArmor),Item::Page(Page::HealthEditor),Item::Page(Page::Assists),Item::Back];
 const LAW_ROWS:&[Item]=&[Item::Action(Action::ClearWanted),Item::Action(Action::WipeCriminalId),Item::Back];
 const BODY_ARMOR:&[Item]=&[
-    Item::Page(Page::ArmorParts),Item::Page(Page::ArmorComparison),Item::Page(Page::ArmorInventory),Item::Page(Page::InventoryItems),
+    Item::Action(Action::Vitals),Item::Page(Page::ArmorParts),Item::Page(Page::ArmorComparison),Item::Page(Page::ArmorInventory),Item::Page(Page::InventoryItems),
     Item::Action(Action::StopAssists),Item::ExportLog,Item::Back];
 const INVENTORY_ITEMS:&[Item]=&[Item::Page(Page::Consumables),Item::Action(Action::GrantCatalogItem(8)),Item::ExportLog,Item::Back];
 const CONSUMABLES:&[Item]=&[
@@ -159,7 +159,7 @@ const ARMOR_PARTS:&[Item]=&[
     Item::VitalPart(4),Item::VitalPart(5),Item::Back];
 const HEALTH_EDITOR:&[Item]=&[Item::Action(Action::Health),Item::Action(Action::Stamina),
     Item::Action(Action::InspectHealth),Item::HealthInfo,Item::HealthTarget,
-    Item::ApplyHealth,Item::Action(Action::Vitals),Item::Action(Action::CleanPlayer),Item::Back];
+    Item::ApplyHealth,Item::Action(Action::CleanPlayer),Item::Back];
 const ASSISTS:&[Item]=&[Item::Action(Action::EnableSurvivalAssists),Item::Action(Action::ToggleAssist(assist::Mode::Health)),
     Item::Action(Action::ToggleAssist(assist::Mode::Stamina)),Item::Action(Action::ToggleAssist(assist::Mode::Wanted)),
     Item::Action(Action::ToggleAssist(assist::Mode::Vitals)),Item::Action(Action::StopAssists),
@@ -1780,7 +1780,9 @@ mod config_menu_tests{
         assert_eq!(FOCUS_TEST.iter().filter(|i|matches!(i,Item::FocusContext(_))).count(),2);
         assert_eq!(row_kind(Item::FocusContext(true)),RowKind::Info);
         assert!(!PLAYER.iter().any(|i|matches!(i,Item::Action(Action::InspectFocus))));
-        assert!(HEALTH_EDITOR.iter().any(|i|matches!(i,Item::Action(Action::Vitals))));
+        assert!(!HEALTH_EDITOR.iter().any(|i|matches!(i,Item::Action(Action::Vitals))));
+        assert_eq!(BODY_ARMOR.iter().filter(|i|matches!(i,Item::Action(Action::Vitals))).count(),1);
+        assert!(visible(Item::Action(Action::Vitals),off));
         let rows:Vec<_>=PLAYER.iter().copied().filter(|&i|visible(i,off)).collect();
         // Armor/vitals is now a normal page even without inventory experiments.
         assert_eq!(return_selection(&rows,Page::BodyArmor),3);
