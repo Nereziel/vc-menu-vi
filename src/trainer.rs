@@ -237,7 +237,7 @@ impl Action {
             Self::TestInfiniteClip(true)=>"No reload ON (test)",
             Self::TestInfiniteClip(false)=>"No reload OFF (test)",
             Self::InspectFocus=>"Read special ability state",
-            Self::CaptureFocusBaseline=>"Capture Focus baseline",
+            Self::CaptureFocusBaseline=>"Capture FULL Focus baseline",
             Self::CompareFocusBaseline=>"Compare Focus baseline",
             Self::InspectWeapons=>"Refresh full catalog (optional)",
             Self::InspectAmmoPools=>"Refresh ammo types (optional)",
@@ -249,7 +249,7 @@ impl Action {
             Self::RecheckSpawn=>"Check last spawn",
             Self::ClearWanted=>"Clear wanted level",
             Self::WipeCriminalId=>"Wipe Criminal ID (test)",
-            Self::RefillFocus=>"Refill Focus (test)",
+            Self::RefillFocus=>"Refill captured Focus (test)",
             Self::InspectTracker=>"Refresh fitted tracker",
             Self::RemoveTracker(_)=>"Remove tracker mod (test)",
             Self::RefillAmmo=>"Refill current ammo type",
@@ -424,6 +424,39 @@ impl FocusDiagnostics{
         self.comparison.filter(|c|c.pending(p,now)).map(|c|c.before)
     }
 }
+// Require the player to observe a full HUD, then actually use the ability.
+// The only eligible slot is the one whose amount fell while all other
+// sampled ability states stayed stable. This is correlation, not proof.
+const FOCUS_REPLAY_AGE:Duration=Duration::from_secs(120);
+fn same_focus_capacity(a:stats::FocusContext,b:stats::FocusContext)->bool{
+    a.live_capacity==b.live_capacity&&a.saved_capacity==b.saved_capacity&&a.saved_level==b.saved_level
+}
+fn calibrated_focus(c:FocusComparison,p:Player,now:Instant)->Result<(u8,f32),&'static str>{
+    let after=c.after.ok_or("Compare after using Focus first.")?;
+    if c.before.player!=p||after.player!=p||now.saturating_duration_since(c.before.at)>=FOCUS_COMPARE_AGE
+        ||now.saturating_duration_since(after.at)>=FOCUS_REPLAY_AGE{
+        return Err("Focus calibration expired or player changed; capture again.");
+    }
+    if !same_focus_capacity(c.before.context,after.context){return Err("Focus capacity or level changed; capture again.");}
+    let mut target=None;
+    for (i,(a,b)) in c.before.slots.into_iter().zip(after.slots).enumerate(){
+        if a.active||b.active||a.enabled!=b.enabled{
+            return Err("Wait until Focus is inactive before capturing/comparing.");
+        }
+        if (a.amount-b.amount).abs()<=0.01{continue;}
+        if target.is_some()||!a.enabled||a.amount-b.amount<=0.01
+            ||!crate::extras::focus_target_valid(i as u8,a.amount)||b.amount<0.0{
+            return Err("No unique bounded Focus decrease; capture full HUD and use Focus again.");
+        }
+        target=Some((i as u8,a.amount));
+    }
+    target.ok_or("Neither ability amount fell; HUD may use another meter. Export diagnostics.")
+}
+pub(crate) fn focus_refill_ready(player:Option<Player>)->bool{
+    let Some(p)=player else{return false;};
+    let state=FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner());
+    state.comparison.is_some_and(|c|calibrated_focus(c,p,Instant::now()).is_ok())
+}
 static FOCUS_DIAGNOSTICS:std::sync::Mutex<FocusDiagnostics>=std::sync::Mutex::new(FocusDiagnostics{view:None,comparison:None});
 pub(crate) fn observe_focus_player(player:Option<Player>){
     if config::get().focus{
@@ -495,7 +528,7 @@ fn focus_sample(s:&Session<'_>,p:Player,action:Action)->Result<&'static str,&'st
             state.comparison=Some(FocusComparison{before:view,after:None});
             drop(state);
             experiments::note(format!("{} Focus baseline (read-only): slots={:?}; context={:?}",p.name(),view.slots,view.context));
-            Ok("Focus baseline captured; use ability normally, then compare.")
+            Ok("Baseline captured; HUD must be full. Use Focus, wait until inactive, then compare.")
         },
         Action::CompareFocusBaseline=>{
             let before=before.ok_or("Focus baseline unavailable.")?;
@@ -508,7 +541,10 @@ fn focus_sample(s:&Session<'_>,p:Player,action:Action)->Result<&'static str,&'st
             let changed:Vec<_>=(0..view.slots.len()).filter(|&i|focus_change(before.slots[i],view.slots[i])).collect();
             experiments::note(format!("{} Focus comparison: elapsed_ms={} changed_slots={changed:?}; before={:?} context={:?}; after={:?} context={:?}; correlation only, units and maximum unconfirmed",
                 p.name(),view.at.saturating_duration_since(before.at).as_millis(),before.slots,before.context,view.slots,view.context));
-            Ok(if changed.is_empty(){"No ability slot change observed above tolerance."}else{"Ability slot changes observed; export log. HUD mapping unconfirmed."})
+            let calibration=calibrated_focus(FocusComparison{before,after:Some(view)},p,view.at);
+            experiments::note(format!("{} Focus refill calibration: {calibration:?}; attribute candidates in context are slots 17/23/24",p.name()));
+            Ok(if calibration.is_ok(){"One decreased ability slot identified; refill captured Focus available for 120 s."}
+                else{"No eligible unique Focus calibration; export log. No write performed."})
         },
         Action::InspectFocus=>{
             drop(state);
@@ -517,6 +553,33 @@ fn focus_sample(s:&Session<'_>,p:Player,action:Action)->Result<&'static str,&'st
         },
         _=>Err("Invalid Focus diagnostic action."),
     }
+}
+fn refill_calibrated_focus(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+    let comparison=FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner()).comparison
+        .ok_or("Capture full Focus, use it, then compare before refill.")?;
+    let (slot,target)=calibrated_focus(comparison,p,Instant::now())?;
+    let current=read_focus(s,p)?;
+    let compared=comparison.after.ok_or("Focus comparison unavailable.")?;
+    if !same_focus_capacity(comparison.before.context,current.context){
+        return Err("Focus capacity or level changed; capture again.");
+    }
+    let i=usize::from(slot);
+    let observed=current.slots[i];
+    if !observed.enabled||observed.active||!(0.0..=target).contains(&observed.amount)
+        ||focus_change(compared.slots[1-i],current.slots[1-i]){
+        return Err("Ability state changed since comparison; capture again.");
+    }
+    // Consume the comparison before the one-shot setter; never replay an
+    // uncertain write. Keep an independent read-only post-call sample.
+    *FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner())=FocusDiagnostics::default();
+    let result=crate::extras::refill_focus(s,p,slot,target,observed.amount);
+    if let Ok(view)=read_focus(s,p){
+        experiments::note(format!("{} after calibrated Focus test: {:?}; context={:?}; result={result:?}",p.name(),view.slots,view.context));
+        FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner()).view=Some(view);
+    }else{
+        experiments::note(format!("{} after calibrated Focus test: readback sample unavailable; result={result:?}",p.name()));
+    }
+    result
 }
 pub(crate) fn focus_label(player:Option<Player>,slot:usize)->String{
     let state=FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner());
@@ -2219,10 +2282,7 @@ pub(crate) fn execute(s:&Session<'_>,p:Player,action:Action)->Result<&'static st
         },
         Action::InspectFocus|Action::CaptureFocusBaseline|Action::CompareFocusBaseline=>focus_sample(s,p,action),
         Action::WipeCriminalId=>crate::extras::wipe_criminal_id(s,p),
-        Action::RefillFocus=>{
-            *FOCUS_DIAGNOSTICS.lock().unwrap_or_else(|e|e.into_inner())=FocusDiagnostics::default();
-            crate::extras::refill_focus(s,p)
-        },
+        Action::RefillFocus=>refill_calibrated_focus(s,p),
         Action::InspectTracker=>crate::extras::inspect_tracker(s,p),
         Action::RemoveTracker(binding)=>crate::extras::remove_tracker(s,p,binding),
         Action::ClearWanted=>{
@@ -2423,6 +2483,24 @@ mod tests{
         assert!(state.pending(Some(p),now).is_none());
         state.observe_player(None);
         assert!(state.comparison.is_none());
+    }
+    #[test] fn calibrated_focus_uses_one_measured_slot_and_rejects_ambiguous_changes(){
+        let now=Instant::now();
+        let p=Player{ped:Guid([1,2]),index:0,character:1};
+        let slot=FocusSlot{enabled:true,active:false,amount:10.0};
+        let before=FocusView{player:p,slots:[slot;2],context:stats::FocusContext::default(),at:now};
+        let after=FocusView{slots:[slot,FocusSlot{amount:4.0,..slot}],..before};
+        let c=FocusComparison{before,after:Some(after)};
+        assert_eq!(calibrated_focus(c,p,now),Ok((1,10.0)));
+        assert!(calibrated_focus(c,p,now+FOCUS_REPLAY_AGE).is_err());
+        assert!(calibrated_focus(c,Player{character:2,..p},now).is_err());
+        let ambiguous=FocusView{slots:[FocusSlot{amount:5.0,..slot};2],..after};
+        assert!(calibrated_focus(FocusComparison{before,after:Some(ambiguous)},p,now).is_err());
+        let active=FocusView{slots:[slot,FocusSlot{amount:4.0,active:true,..slot}],..after};
+        assert!(calibrated_focus(FocusComparison{before,after:Some(active)},p,now).is_err());
+        assert!(calibrated_focus(FocusComparison{before,after:Some(before)},p,now).is_err());
+        let other_capacity=FocusView{context:stats::FocusContext{live_capacity:Some([10,10]),..after.context},..after};
+        assert!(calibrated_focus(FocusComparison{before,after:Some(other_capacity)},p,now).is_err());
     }
     #[test] fn focus_delta_uses_raw_amount_not_a_percent_or_level(){
         let before=FocusSlot{enabled:true,active:false,amount:10.0};
