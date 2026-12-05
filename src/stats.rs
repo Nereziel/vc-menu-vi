@@ -361,11 +361,22 @@ pub(crate) struct FocusContext{
     pub live_capacity:Option<[u8;2]>,
     pub saved_capacity:Option<[u8;2]>,
     pub saved_level:Option<u8>,
+    // Save research: 17/23 vary like running meters, 24 is a candidate
+    // special-ability attribute. Read only; none is a verified HUD meter.
+    pub candidate_attributes:[Option<i32>;3],
 }
 pub(crate) fn focus_context(s:&Session<'_>,p:Player)->Result<FocusContext,&'static str>{
     s.check_player(p)?;
     let owner=scope(p)?;
-    let live_capacity=if s.preflight(&[RANK_GET]).is_ok(){pair(s,p,3).ok()}else{None};
+    let (live_capacity,candidate_attributes)=if s.preflight(&[RANK_GET]).is_ok(){
+        let capacity=pair(s,p,3).ok();
+        let mut attributes=[None;3];
+        for (i,slot) in [17u64,23,24].into_iter().enumerate(){
+            s.check_player(p)?;
+            attributes[i]=s.scalar(RANK_GET,&[u64::from(p.character),slot]).ok().map(|x|x as i32);
+        }
+        (capacity,attributes)
+    }else{(None,[None;3])};
     s.check_player(p)?;
     let (saved_capacity,saved_level)=if s.preflight(FITNESS_READ).is_ok(){
         let capacity=saved_pair(s,owner,3).ok();
@@ -373,7 +384,7 @@ pub(crate) fn focus_context(s:&Session<'_>,p:Player)->Result<FocusContext,&'stat
         (capacity,read_level(s,owner,2).ok())
     }else{(None,None)};
     s.check_player(p)?;
-    Ok(FocusContext{live_capacity,saved_capacity,saved_level})
+    Ok(FocusContext{live_capacity,saved_capacity,saved_level,candidate_attributes})
 }
 pub(crate) fn collect_fitness(s:&Session<'_>,p:Player)->Result<FitnessSnapshot,&'static str>{
     s.preflight(FITNESS_READ)?;
