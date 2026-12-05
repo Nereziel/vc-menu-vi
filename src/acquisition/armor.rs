@@ -7,6 +7,11 @@ use crate::{config,experiments,native::{InternalCode,Player,Session,read}};
 use std::{sync::{Mutex,OnceLock,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 
 const BODY_ARMOR:u32=0xA4D3_299C;
+// Default wardrobe garment identifiers observed in Save Garage game-written saves.
+// This query is diagnostic only; the inventory worker is not known to equip garments.
+fn default_vest_hash(character:u32)->Option<u32>{
+    match character{0x2FE5AF54=>Some(0xAA9DECEF),0x257E5BAC=>Some(0x63EEBFA8),_=>None}
+}
 // Individual factual game item identifiers and observed pocket limits:
 // Save Garage 3f5642f, engine/consumables.py and engine/itemnames.py.
 // This runtime transaction implementation is independent. The Key Cloner
@@ -184,11 +189,16 @@ pub(crate) fn inspect(s:&Session<'_>,p:Player)->Result<&'static str,&'static str
     let owner=w.owner(s,p)?;
     w.check_definition(s)?;
     let count=w.count(s,owner)?;
+    // The existing carried-item query may not include a wardrobe/locker.
+    // Zero for this default color therefore does not prove no vest is owned.
+    let vest=if let Some(hash)=default_vest_hash(p.character){
+        Some((hash,w.check_item_definition(s,hash).and_then(|_|w.count_item(s,owner,hash))))
+    }else{None};
     if w.owner(s,p)?!=owner{return Err("Armor inventory owner changed.");}
     s.check_player(p)?;
     publish_count(p,count);
-    experiments::note(format!("Armor stock inspection: {} count={count}; no transaction issued",p.name()));
-    Ok("Armor stock sampled; count does not measure equipped protection.")
+    experiments::note(format!("Armor stock inspection: {} consumable {:08X} count={count}; default vest query={vest:?}; wardrobe/equipped status not verified; no transaction issued",p.name(),BODY_ARMOR));
+    Ok("Armor consumable count sampled; protection and wardrobe are separate.")
 }
 pub(crate) fn stock_available(player:Option<Player>)->bool{
     available()&&MANUAL_PROOF.lock().unwrap_or_else(|e|e.into_inner())
@@ -258,11 +268,11 @@ fn request(s:&Session<'_>,p:Player,origin:Origin)->Result<&'static str,&'static 
     let flag=0u8;
     let add:extern "system" fn(usize,*mut u32,u32,i64,u32,*const u8)=unsafe{std::mem::transmute(w.add.address)};
     BUSY.store(true,Ordering::Release);
-    experiments::note(format!("Armor item {origin:?}: {} count={before}; requesting one item",p.name()));
+    experiments::note(format!("Armor consumable {origin:?}: {} hash={BODY_ARMOR:08X} count={before}; requesting one item",p.name()));
     add(container,&mut transaction,BODY_ARMOR,1,ITEM_REASON,&flag);
     if transaction==invalid{
         BUSY.store(false,Ordering::Release);
-        experiments::note("Armor item transaction refused by inventory.");
+        experiments::note(format!("Armor consumable transaction refused: {} hash={BODY_ARMOR:08X} count={before} receipt={transaction:08X}; no compatible container possible",p.name()));
         return Err("Body Armor refused; consumable bag may be unavailable.");
     }
     let now=Instant::now();
@@ -360,7 +370,10 @@ pub(super) fn tick(s:&Session<'_>)->Option<String>{
         let after=w.count(s,job.owner)?;
         s.check_player(job.player)?;
         if confirmed(job.before,after){return Ok(Some(after));}
-        if job.issued.elapsed()>=POLL_LIMIT{return Err("Armor count increase not observed.");}
+        if job.issued.elapsed()>=POLL_LIMIT{
+            experiments::note(format!("Armor consumable timeout: {} hash={BODY_ARMOR:08X} before={} last_count={after} receipt={:08X}",job.player.name(),job.before,job.transaction));
+            return Err("Armor consumable count increase not observed.");
+        }
         Ok(None)
     })();
     let message=match result{
@@ -370,7 +383,7 @@ pub(super) fn tick(s:&Session<'_>)->Option<String>{
             if job.origin==Origin::Manual{
                 *MANUAL_PROOF.lock().unwrap_or_else(|e|e.into_inner())=Some((job.player,job.owner));
             }
-            format!("Body Armor {:?} count {} -> {after}; equip manually. Transaction {:08X}.",job.origin,job.before,job.transaction)
+            format!("Armor item {:?} count {} -> {after}; inventory only, use/equip in game. Receipt {:08X}.",job.origin,job.before,job.transaction)
         },
         Err(e)=>{
             invalidate_count();
@@ -421,6 +434,13 @@ mod tests{
         for count in 0..MAX_STOCK{assert!(Origin::Manual.needs_item(count));}
         assert!(!Origin::Manual.needs_item(MAX_STOCK));
         assert!(!Origin::Manual.needs_item(-1));
+    }
+    #[test] fn default_wardrobe_vest_is_not_the_consumable(){
+        assert_eq!(default_vest_hash(0x2FE5AF54),Some(0xAA9DECEF));
+        assert_eq!(default_vest_hash(0x257E5BAC),Some(0x63EEBFA8));
+        assert_ne!(default_vest_hash(0x2FE5AF54),Some(BODY_ARMOR));
+        assert_ne!(default_vest_hash(0x257E5BAC),Some(BODY_ARMOR));
+        assert_eq!(default_vest_hash(0),None);
     }
     #[test] fn inventory_count_confirmation_requires_an_increase(){
         assert!(!confirmed(0,0));
