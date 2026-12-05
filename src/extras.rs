@@ -30,12 +30,39 @@ fn living(s:&Session<'_>,p:Player)->Result<(),&'static str>{
     if !(1..=1_000_000).contains(&s.scalar(HEALTH,&p.ped.0)?){return Err("Player dead or health unavailable.");}
     Ok(())
 }
-fn free_control(s:&Session<'_>,p:Player)->Result<(),&'static str>{
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct GameplayContext{control:bool,cutscene:bool}
+fn read_gameplay_context(s:&Session<'_>,p:Player)->Result<GameplayContext,&'static str>{
     living(s,p)?;
-    if !s.flag(CONTROL_ON,&[u64::from(p.index)])?||s.flag(CUTSCENE,&[])?{
-        return Err("Use this action in free roam with player control.");
-    }
+    let v=GameplayContext{control:s.flag(CONTROL_ON,&[u64::from(p.index)])?,
+        cutscene:s.flag(CUTSCENE,&[])?};
+    s.check_player(p)?;
+    Ok(v)
+}
+fn context_gate(v:GameplayContext,strict:bool)->Result<(),&'static str>{
+    if !strict{return Ok(());}
+    if v.cutscene{return Err("Cutscene reported active; return to free roam.");}
+    if !v.control{return Err("Player control reported OFF; return to free roam.");}
     Ok(())
+}
+fn free_control(s:&Session<'_>,p:Player)->Result<(),&'static str>{
+    let v=read_gameplay_context(s,p)?;
+    let result=context_gate(v,true);
+    if result.is_err(){
+        experiments::note(format!("{} strict gameplay context: index={} control={} cutscene={}",p.name(),p.index,v.control,v.cutscene));
+    }
+    result
+}
+// Only the explicitly enabled manual law wipe may relax the two
+// inferred gameplay predicates. Native errors, missing handlers, death
+// and player identity checks remain hard failures in either mode.
+fn crime_context(s:&Session<'_>,p:Player,strict:bool,stage:&str)->Result<(),&'static str>{
+    let v=read_gameplay_context(s,p)?;
+    let result=context_gate(v,strict);
+    if stage=="start"||!v.control||v.cutscene{
+        experiments::note(format!("{} law wipe context: stage={stage} index={} control={} cutscene={} strict={strict} result={result:?}",p.name(),p.index,v.control,v.cutscene));
+    }
+    result
 }
 fn recognition_args(p:Player)->[u64;5]{
     let [a,b]=p.ped.0;
@@ -61,23 +88,25 @@ fn crime_read(s:&Session<'_>,p:Player)->Result<CrimeRead,&'static str>{
     Ok(v)
 }
 pub(crate) fn wipe_criminal_id(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
-    if !config::get().crime_wipe{return Err("Crime wipe disabled in INI.");}
+    let cfg=config::get();
+    if !cfg.crime_wipe{return Err("Crime wipe disabled in INI.");}
     s.preflight(CRIME_REQUIRED)?;
     corroborate(s,CRIME_BINDINGS)?;
-    free_control(s,p)?;
+    let strict=cfg.crime_wipe_strict_context;
+    crime_context(s,p,strict,"start")?;
     let before=crime_read(s,p)?;
     experiments::note(format!("{} law wipe before: {before:?}",p.name()));
     // Explicit, one-shot operation. No automatic writes or permanent NPC
     // flags. At zero stars do not call the general wanted-clear native.
     if before.stars!=0{
-        free_control(s,p)?;
+        crime_context(s,p,strict,"wanted")?;
         s.call(WANTED_CLEAR,&p.ped.0,0)?;
     }
-    free_control(s,p)?;
+    crime_context(s,p,strict,"recognition")?;
     s.call(ABSOLVE_RECOGNITION,&recognition_args(p),0)?;
-    free_control(s,p)?;
+    crime_context(s,p,strict,"witnesses")?;
     s.call(ABSOLVE_WITNESSES,&witness_args(p),0)?;
-    free_control(s,p)?;
+    crime_context(s,p,strict,"faction")?;
     s.call(CLEAR_FACTION_RECORDS,&faction_args(p),0)?;
     let after=crime_read(s,p).map_err(|_|"Law wipe requests issued; readback unavailable.")?;
     experiments::note(format!("{} law wipe after: {after:?}; recognition/global bounty not independently verified",p.name()));
@@ -235,6 +264,19 @@ pub(crate) fn remove_tracker(s:&Session<'_>,p:Player,expected:Option<TrackerBind
 mod tests{
     use super::*;
     fn player()->Player{Player{ped:Guid([12,34]),index:0,character:0x2FE5AF54}}
+    #[test] fn context_gate_distinguishes_control_and_cutscene(){
+        for control in [false,true]{
+            for cutscene in [false,true]{
+                let v=GameplayContext{control,cutscene};
+                assert_eq!(context_gate(v,true).is_ok(),control&&!cutscene);
+                assert!(context_gate(v,false).is_ok());
+            }
+        }
+        assert_eq!(context_gate(GameplayContext{control:false,cutscene:false},true),
+            Err("Player control reported OFF; return to free roam."));
+        assert_eq!(context_gate(GameplayContext{control:true,cutscene:true},true),
+            Err("Cutscene reported active; return to free roam."));
+    }
     #[test] fn law_and_focus_frames_use_exact_guid_cells(){
         let p=player();
         assert_eq!(recognition_args(p),[12,34,u64::from(LAW),12,34]);
