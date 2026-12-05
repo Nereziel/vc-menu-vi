@@ -88,30 +88,46 @@ pub(crate) fn wipe_criminal_id(s:&Session<'_>,p:Player)->Result<&'static str,&'s
 }
 
 const FOCUS_ENABLED:u64=0xA062B76B21937A68;
+const FOCUS_ACTIVE:u64=0x82569A0F4E9DDC34;
 const FOCUS_GET:u64=0xCB46515410D66217;
 const FOCUS_SET:u64=0x74C5D2DAF356C98E;
-pub(crate) const FOCUS_REQUIRED:&[u64]=&[HEALTH,FOCUS_ENABLED,FOCUS_GET,FOCUS_SET];
-fn focus_args(p:Player)->[u64;3]{let [a,b]=p.ped.0;[a,b,0]}
-fn focus_set_args(p:Player)->[u64;4]{let [a,b,slot]=focus_args(p);[a,b,slot,u64::from(1.0f32.to_bits())]}
-fn normalized_meter(v:f32)->bool{(0.0..=1.0).contains(&v)}
-pub(crate) fn refill_focus(s:&Session<'_>,p:Player)->Result<&'static str,&'static str>{
+pub(crate) const FOCUS_REQUIRED:&[u64]=&[HEALTH,CONTROL_ON,CUTSCENE,FOCUS_ENABLED,FOCUS_ACTIVE,FOCUS_GET,FOCUS_SET];
+fn focus_args(p:Player,slot:u8)->[u64;3]{let [a,b]=p.ped.0;[a,b,u64::from(slot)]}
+fn focus_set_args(p:Player,slot:u8,amount:f32)->[u64;4]{let [a,b,slot]=focus_args(p,slot);[a,b,slot,u64::from(amount.to_bits())]}
+// Tool bounds only. The game's real maximum and the setter's units are not
+// yet established. Replay a user-observed full value, never guess a maximum.
+pub(crate) fn focus_target_valid(slot:u8,amount:f32)->bool{
+    slot<=1&&(0.01..=100.0).contains(&amount)
+}
+fn focus_meter_near(a:f32,b:f32)->bool{(a-b).abs()<=0.01}
+pub(crate) fn refill_focus(s:&Session<'_>,p:Player,slot:u8,target:f32,expected:f32)->Result<&'static str,&'static str>{
     if !config::get().focus{return Err("Focus test disabled in INI.");}
+    if !focus_target_valid(slot,target)||!(0.0..=target).contains(&expected){
+        return Err("Invalid sampled Focus target.");
+    }
     s.preflight(FOCUS_REQUIRED)?;
-    corroborate(s,&[(FOCUS_GET,0x04501440),(FOCUS_SET,0x04508320)])?;
-    living(s,p)?;
-    let args=focus_args(p);
-    if !s.flag(FOCUS_ENABLED,&args)?{return Err("Ability slot 0 disabled; unlock/use Focus in gameplay first.");}
+    corroborate(s,&[(FOCUS_GET,0x04501440),(FOCUS_SET,0x04508320),(FOCUS_ENABLED,0x04503960),(FOCUS_ACTIVE,0x045038E0)])?;
+    free_control(s,p)?;
+    let args=focus_args(p,slot);
+    if !s.flag(FOCUS_ENABLED,&args)?||s.flag(FOCUS_ACTIVE,&args)?{
+        return Err("Sampled ability is disabled or active; wait until inactive.");
+    }
     let before=s.float(FOCUS_GET,&args)?;
-    if !normalized_meter(before){return Err("Ability meter is not a normalized fraction.");}
-    if before>=0.99{return Ok("Ability slot 0 already full.");}
-    living(s,p)?;
-    if !s.flag(FOCUS_ENABLED,&args)?{return Err("Ability slot changed.");}
-    s.call(FOCUS_SET,&focus_set_args(p),0)?;
+    if !focus_meter_near(before,expected)||!(0.0..=target+0.01).contains(&before){
+        return Err("Ability amount changed during validation; capture again.");
+    }
+    if focus_meter_near(before,target){return Ok("Sampled ability already at captured amount; check HUD.");}
+    free_control(s,p)?;
+    if !s.flag(FOCUS_ENABLED,&args)?||s.flag(FOCUS_ACTIVE,&args)?{
+        return Err("Ability state changed.");
+    }
+    if !focus_meter_near(s.float(FOCUS_GET,&args)?,before){return Err("Ability amount changed; capture again.");}
+    s.call(FOCUS_SET,&focus_set_args(p,slot,target),0)?;
     s.check_player(p)?;
     let after=s.float(FOCUS_GET,&args)?;
-    experiments::note(format!("{} Focus slot 0: {before:.3} -> {after:.3}; HUD correlation unverified",p.name()));
-    if !normalized_meter(after)||after<0.99{return Err("Focus meter refill not confirmed; no retry.");}
-    Ok("Ability slot 0 meter full by readback. Verify Focus HUD.")
+    experiments::note(format!("{} calibrated Focus slot {slot}: {before:.3} -> {after:.3}; captured full={target:.3}; setter units/HUD correlation unverified",p.name()));
+    if !focus_meter_near(after,target){return Err("Captured Focus amount not restored; no retry.");}
+    Ok("Captured ability amount restored by readback. Verify Focus HUD.")
 }
 
 // Tracker layer 1: the fitted mod item, not the raw tracker component.
@@ -224,10 +240,12 @@ mod tests{
         assert_eq!(recognition_args(p),[12,34,u64::from(LAW),12,34]);
         assert_eq!(witness_args(p),[12,34,u64::from(LAW),1]);
         assert_eq!(faction_args(p),[12,34,u64::from(LAW),0,0]);
-        assert_eq!(focus_args(p),[12,34,0]);
-        assert_eq!(focus_set_args(p),[12,34,0,u64::from(1.0f32.to_bits())]);
-        assert!(normalized_meter(0.0)&&normalized_meter(1.0));
-        assert!(!normalized_meter(1.1)&&!normalized_meter(-0.1)&&!normalized_meter(f32::NAN));
+        assert_eq!(focus_args(p,0),[12,34,0]);
+        assert_eq!(focus_args(p,1),[12,34,1]);
+        assert_eq!(focus_set_args(p,1,10.0),[12,34,1,u64::from(10.0f32.to_bits())]);
+        assert!(focus_target_valid(0,1.0)&&focus_target_valid(1,10.0));
+        assert!(!focus_target_valid(2,1.0)&&!focus_target_valid(0,0.0)&&!focus_target_valid(0,101.0)&&!focus_target_valid(0,f32::NAN));
+        assert!(focus_meter_near(10.0,9.999)&&!focus_meter_near(1.0,10.0));
     }
     #[test] fn tracker_receipt_requires_same_player_vehicle_and_absence(){
         let p=player();
