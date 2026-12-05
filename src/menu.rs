@@ -753,6 +753,7 @@ impl Nav {
                             Action::CaptureArmorBaseline=>crate::armor_parts::can_capture(self.player),
                             Action::CompareArmorBaseline=>crate::armor_parts::can_compare(self.player),
                             Action::CompareFocusBaseline=>trainer::focus_compare_ready(self.player),
+                            Action::RefillFocus=>trainer::focus_refill_ready(self.player),
                             Action::ToggleAssist(assist::Mode::ArmorStock)=>!native::assist_stop_pending()
                                 &&(assist::enabled(self.player,assist::Mode::ArmorStock)||acquisition::armor::stock_available(self.player)),
                             Action::SpawnVehicle(..)=>spawn::available(),
@@ -768,6 +769,7 @@ impl Nav {
                     Action::CaptureArmorBaseline if self.player.is_some()&&!crate::armor_parts::can_capture(self.player)=>"Capture baseline [regen ON]".into(),
                     Action::CompareArmorBaseline=>format!("Compare baseline [{}]",crate::armor_parts::comparison_status(self.player)),
                     Action::CompareFocusBaseline=>format!("Compare Focus baseline [{}]",trainer::focus_compare_status(self.player)),
+                    Action::RefillFocus=>if trainer::focus_refill_ready(self.player){"Refill captured Focus (test)".into()}else{"Refill Focus [capture/compare]".into()},
                     Action::ToggleAssist(mode)=>format!("{}: {}",mode.label(),
                         if assist::verification_pending(self.player,mode){"VERIFY"}
                         else if assist::enabled(self.player,mode){"ON"}
