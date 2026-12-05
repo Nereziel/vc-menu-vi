@@ -96,6 +96,7 @@ pub(crate) struct Settings {
     pub vehicle_spawn:bool,
     pub nearby_vehicle_lock:bool,
     pub nearby_vehicle_entry:bool,
+    pub auto_unlock_ahead:bool,
     pub nearby_vehicle_radius_m:u8,
     pub buffs:bool,
     pub armor_items:bool,
@@ -111,7 +112,7 @@ impl Default for Settings {
             capture_keys:true,repeat_navigation:true,repeat_delay_ms:350,
             repeat_interval_ms:75,double_confirm_weapon:true,double_confirm_spawn:true,confirmation_timeout_ms:5000,keys:DEFAULT_KEYS,fitness_saved:true,fitness_sync:false,
             focus:false,forward_teleport:true,infinite_clip:true,weapon_acquisition:true,
-            vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,nearby_vehicle_radius_m:6,buffs:true,armor_items:false,crime_wipe:false,vehicle_tracker:false,inventory_items:false,weather_extra:false,diagnostics:true}
+            vehicle_spawn:true,nearby_vehicle_lock:true,nearby_vehicle_entry:true,auto_unlock_ahead:false,nearby_vehicle_radius_m:6,buffs:true,armor_items:false,crime_wipe:false,vehicle_tracker:false,inventory_items:false,weather_extra:false,diagnostics:true}
     }
 }
 impl Settings {
@@ -162,7 +163,7 @@ fn parse(data:&str)->Result<Settings,String>{
             (2,"repeat_delay_ms")=>11,(2,"repeat_interval_ms")=>12,
             (4,name)=>13+KEY_FIELDS.iter().position(|&k|k==name).ok_or_else(||err("unknown key binding"))?,
             (8,"nearby_vehicle_lock")=>20,(8,"nearby_vehicle_radius_m")=>21,(1,"buffs")=>22,
-            (8,"nearby_vehicle_entry")=>23,
+            (8,"nearby_vehicle_entry")=>23,(8,"auto_unlock_ahead")=>58,
             (2,"double_confirm_weapon")=>24,(2,"double_confirm_spawn")=>25,(2,"confirmation_timeout_ms")=>26,(1,"weather_extra")=>27,
             (2,"theme")=>28,(2,"scale_percent")=>29,(2,"anchor")=>30,
             (16,"auto_sync")=>31,
@@ -221,7 +222,7 @@ fn parse(data:&str)->Result<Settings,String>{
                 .ok_or_else(||err("assist interval outside supported range (armor stock: 2000..30000 ms; others: 250..30000 ms)"))?,
             52=>settings.armor_items=boolean()?,
             53=>settings.assists.resume_on_switch=boolean()?,
-            54=>settings.crime_wipe=boolean()?,55=>settings.vehicle_tracker=boolean()?,56=>settings.inventory_items=boolean()?,57=>settings.fitness_sync=boolean()?,
+            54=>settings.crime_wipe=boolean()?,55=>settings.vehicle_tracker=boolean()?,56=>settings.inventory_items=boolean()?,57=>settings.fitness_sync=boolean()?,58=>settings.auto_unlock_ahead=boolean()?,
             _=>settings.keys[slot-13]=key_code(value).ok_or_else(||err("unsupported key name"))?,
         }
     }
@@ -852,6 +853,14 @@ mod tests{
         assert!(mixed.vehicle_spawn&&!mixed.forward_teleport&&mixed.any());
         assert!(parse("[features]\nvehicle_spawn=true\n[experiments]\nvehicle_spawn=false").is_err());
         assert!(parse("[features]\nfocus=true").is_err());
+    }
+    #[test] fn ahead_unlock_is_explicit_opt_in(){
+        assert!(!Settings::default().auto_unlock_ahead);
+        assert!(parse("[features]\nauto_unlock_ahead=true").unwrap().auto_unlock_ahead);
+        assert!(!parse("[features]\nauto_unlock_ahead=false").unwrap().auto_unlock_ahead);
+        assert!(parse("[features]\nauto_unlock_ahead=true\nauto_unlock_ahead=false").is_err());
+        assert!(parse("[features]\nauto_unlock_ahead=maybe").is_err());
+        assert!(!fail("invalid").settings.auto_unlock_ahead);
     }
     #[test] fn nearby_entry_is_independent_of_lock_and_experiments(){
         let defaults=Settings::default();
