@@ -254,6 +254,9 @@ pub(crate) fn refill(s:&Session<'_>,p:Player,automatic:bool)->Result<bool,&'stat
     invalidate();
     s.preflight(WRITE)?;
     let mut parts=read_all(s,p)?;
+    if !automatic{
+        crate::experiments::note(format!("{} manual armor/vital refill before: {parts:?}",p.name()));
+    }
     let [a,b]=p.ped.0;
     for (index,slot) in parts.iter_mut().enumerate(){
         let Some(initial)=*slot else{continue;};
@@ -276,6 +279,9 @@ pub(crate) fn refill(s:&Session<'_>,p:Player,automatic:bool)->Result<bool,&'stat
     }
     s.check_player(p)?;
     let defined=parts.iter().any(Option::is_some);
+    if !automatic{
+        crate::experiments::note(format!("{} manual armor/vital refill after: {parts:?}; defined={defined}; equipped vest/HUD mapping unverified",p.name()));
+    }
     publish(p,parts);
     Ok(defined)
 }
