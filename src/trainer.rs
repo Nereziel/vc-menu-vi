@@ -671,8 +671,8 @@ fn seat_target(s:&Session<'_>,p:Player)->Result<VehicleTarget,&'static str>{
     if !cfg.nearby_vehicle_entry{return Err("Enter a current vehicle; nearby entry disabled in INI.");}
     selected_or_nearby_vehicle(s,p,cfg.nearby_vehicle_radius_m)
 }
-// A single short synchronous ray, ONLY on explicit selection. No physics
-// probes in automatic previews, no raw pool traversal or internal converter.
+// Shared short synchronous ray: explicit selection or the separately opted-in
+// ahead-unlock assist. No automatic menu-preview probes or pool traversal.
 fn vehicle_ray_segment(origin:teleport::Vec3,forward:teleport::Vec3,radius:u8)
     ->Result<(teleport::Vec3,teleport::Vec3),&'static str>{
     if !origin.valid()||!forward.valid()||!(2..=12).contains(&radius){
@@ -695,15 +695,13 @@ fn vehicle_ray_args(start:teleport::Vec3,end:teleport::Vec3,ignore:Guid)->[u64;8
 struct VehicleRayOutput{
     hit:u64,_pad:u64,end:teleport::Vec3,normal:teleport::Vec3,entity:[u64;2],
 }
-fn ray_vehicle(s:&Session<'_>,p:Player,radius:u8)->Result<Guid,&'static str>{
-    s.preflight(VEHICLE_RAY_REQUIRED)?;
-    check_on_foot(s,p)?;
+fn vehicle_ray_hit(s:&Session<'_>,p:Player,radius:u8)->Result<Option<Guid>,&'static str>{
     let origin=teleport::coords_with_alive(s,p.ped,false)?;
     let forward=teleport::Vec3::decode(s.call(teleport::FORWARD,&p.ped.0,2)?)?;
     let (start,end)=vehicle_ray_segment(origin,forward,radius)?;
     s.check_player(p)?;
     let handle=s.scalar(VEHICLE_RAY_START,&vehicle_ray_args(start,end,p.ped))?;
-    if handle==0{return Err("No vehicle ray handle; use automatic lookup.");}
+    if handle==0{return Ok(None);}
     let mut out=VehicleRayOutput{hit:0,_pad:0,
         end:teleport::Vec3::new(f32::NAN,f32::NAN,f32::NAN),
         normal:teleport::Vec3::new(f32::NAN,f32::NAN,f32::NAN),entity:[0,0]};
@@ -713,11 +711,16 @@ fn ray_vehicle(s:&Session<'_>,p:Player,radius:u8)->Result<Guid,&'static str>{
     let result=s.scalar(VEHICLE_RAY_RESULT,&[u64::from(handle),
         &mut out.hit as *mut u64 as u64,&mut out.end as *mut teleport::Vec3 as u64,
         &mut out.normal as *mut teleport::Vec3 as u64,out.entity.as_mut_ptr() as u64,0])?;
-    if result!=2{return Err("Vehicle ray not complete; select again.");}
+    if result!=2{return Ok(None);}
     if out.hit!=1||!out.end.valid()||start.distance(out.end)>f32::from(radius)+0.5{
-        return Err("No ray hit in front; face the side of the car.");
+        return Ok(None);
     }
-    let v=raw_candidate(out.entity).ok_or("Ray hit scenery, not a vehicle.")?;
+    Ok(raw_candidate(out.entity))
+}
+fn ray_vehicle(s:&Session<'_>,p:Player,radius:u8)->Result<Guid,&'static str>{
+    s.preflight(VEHICLE_RAY_REQUIRED)?;
+    check_on_foot(s,p)?;
+    let v=vehicle_ray_hit(s,p,radius)?.ok_or("No completed vehicle ray hit; face the side of the car and select again.")?;
     check_nearby_target(s,p,v,radius)?;
     Ok(v)
 }
@@ -831,6 +834,8 @@ impl UnlockIssue{
 pub(crate) struct UnlockAttempt{
     handled:Option<Guid>,issue:Option<UnlockIssue>,quiet_since:Option<Instant>,
     verify_until:Option<Instant>,
+    ahead_candidate:Option<(Guid,Instant)>,
+    ahead_probe_at:Option<Instant>,
 }
 impl UnlockAttempt{
     pub(crate) fn confirmed(v:Guid)->Self{Self{handled:Some(v),..Self::default()}}
@@ -858,7 +863,22 @@ impl UnlockAttempt{
     }
     fn signal_seen(mut self)->Self{
         self.quiet_since=None;
+        self.ahead_candidate=None;
         self
+    }
+    fn ahead_quiet(self,now:Instant)->Self{
+        // Keep the probe throttle even when a miss clears the candidate.
+        let mut next=self.quiet(now);
+        next.ahead_probe_at=self.ahead_probe_at;
+        next
+    }
+    fn ahead_seen(mut self,v:Guid,now:Instant)->(Self,bool){
+        let confirmed=self.ahead_candidate.is_some_and(|(previous,at)|
+            previous==v&&(AHEAD_PROBE_SPACING..=AHEAD_OBSERVATION_TTL).contains(&now.saturating_duration_since(at)));
+        self.ahead_candidate=Some((v,now));
+        self.quiet_since=None;
+        self.issue=None;
+        (self,confirmed)
     }
     fn observed(mut self)->Self{
         self.issue=None;
@@ -868,6 +888,7 @@ impl UnlockAttempt{
         // A pending write must never become eligible again merely because
         // the entry task disappeared while the game applied the request.
         if self.verification_pending(){return self;}
+        self.ahead_candidate=None;
         if self.handled.is_none()&&self.issue.is_none(){return Self::default();}
         if quiet_expired(&mut self.quiet_since,now){Self::default()}else{self}
     }
@@ -921,6 +942,65 @@ fn verify_unlock(s:&Session<'_>,p:Player,attempt:UnlockAttempt,radius:u8)->Resul
     }
     result
 }
+// Use only existing checked natives, at most two short probes per second.
+const AHEAD_PROBE_SPACING:Duration=Duration::from_millis(500);
+const AHEAD_OBSERVATION_TTL:Duration=Duration::from_secs(2);
+const AHEAD_MAX_RADIUS:u8=4;
+// Same player-control/cutscene signatures used by the law actions.
+const AHEAD_CONTROL_ON:u64=0xBF3072E0CFFAE89E;
+const AHEAD_CUTSCENE:u64=0x5729033625EDA6F2;
+const AHEAD_UNLOCK_EXTRA:&[u64]=&[VEHICLE_STOPPED,IN_AIR,SPEED,SEAT_PED,SEAT_FREE,AHEAD_CONTROL_ON,AHEAD_CUTSCENE];
+pub(crate) fn ahead_unlock_available(s:&Session<'_>)->bool{
+    s.preflight(VEHICLE_RAY_REQUIRED).is_ok()&&s.preflight(AHEAD_UNLOCK_EXTRA).is_ok()
+}
+fn ahead_context(s:&Session<'_>,p:Player)->Result<bool,&'static str>{
+    s.check_player(p)?;
+    let [a,b]=p.ped.0;
+    Ok(s.flag(AHEAD_CONTROL_ON,&[u64::from(p.index)])?&&!s.flag(AHEAD_CUTSCENE,&[])?
+        &&s.flag(ON_FOOT,&p.ped.0)?&&!s.flag(ANY_VEHICLE,&[a,b,0,0,1])?
+        &&occupied_target(s,p)?.is_none())
+}
+fn ahead_target_ready(s:&Session<'_>,p:Player,v:Guid,radius:u8)->Result<bool,&'static str>{
+    if !entry_vehicle_in_range(s,p,v,radius)?||s.scalar(LOCK_GET,&v.0)?!=2{
+        return Ok(false);
+    }
+    let [a,b]=v.0;
+    Ok(s.flag(VEHICLE_STOPPED,&v.0)?&&!s.flag(IN_AIR,&v.0)?
+        &&(0.0..=0.5).contains(&s.float(SPEED,&v.0)?)
+        &&s.optional_guid(SEAT_PED,&[a,b,u64::MAX])?.is_none()
+        &&s.flag(SEAT_FREE,&[a,b,u64::MAX])?)
+}
+fn ahead_unlock_attempt(s:&Session<'_>,p:Player,mut attempt:UnlockAttempt,radius:u8)
+    ->Result<UnlockAttempt,&'static str>{
+    let now=Instant::now();
+    if !ahead_unlock_available(s){return Ok(attempt.quiet(now));}
+    if attempt.ahead_probe_at.is_some_and(|at|now.saturating_duration_since(at)<AHEAD_PROBE_SPACING){
+        return Ok(attempt);
+    }
+    attempt.ahead_probe_at=Some(now);
+    let radius=radius.min(AHEAD_MAX_RADIUS);
+    if !ahead_context(s,p)?{return Ok(attempt.ahead_quiet(now));}
+    let Some(v)=vehicle_ray_hit(s,p,radius)?else{return Ok(attempt.ahead_quiet(now));};
+    if attempt.handled(v){return Ok(attempt.observed());}
+    if !ahead_target_ready(s,p,v,radius)?{return Ok(attempt.ahead_quiet(now));}
+    let (attempt,confirmed)=attempt.ahead_seen(v,Instant::now());
+    // The second independently scheduled hit must name the same exact GUID.
+    // If an entry task has started, leave it to the original task-based path.
+    if !confirmed{return Ok(attempt);}
+    if unlock_signal(s,p)?.is_some(){return Ok(attempt.signal_seen());}
+    if !ahead_context(s,p)?||!ahead_target_ready(s,p,v,radius)?{
+        return Ok(attempt.ahead_quiet(Instant::now()));
+    }
+    s.check_player(p)?;
+    if crate::native::assist_stop_pending(){return Ok(attempt);}
+    let [a,b]=v.0;
+    s.call(LOCK_SET,&[a,b,1],0)?;
+    let issued=Instant::now();
+    invalidate_protection();
+    invalidate_vehicle_status();
+    experiments::note(format!("Auto unlock: {} ahead ray target {:?} lock 2; state-1 request issued, awaiting readback",p.name(),v));
+    verify_unlock(s,p,UnlockAttempt::pending(v,issued),radius)
+}
 pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)->Result<UnlockAttempt,&'static str>{
     s.preflight(AUTO_UNLOCK_REQUIRED)?;
     s.check_player(p)?;
@@ -930,7 +1010,10 @@ pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)
     // Exclusively verify this single outstanding request. A newly
     // observed target cannot bypass the pending-write boundary.
     if attempt.verification_pending(){return verify_unlock(s,p,attempt,radius);}
-    let Some(signal)=unlock_signal(s,p)?else{return Ok(attempt.quiet(Instant::now()));};
+    let Some(signal)=unlock_signal(s,p)?else{
+        return if cfg.auto_unlock_ahead{ahead_unlock_attempt(s,p,attempt,radius)}
+            else{Ok(attempt.quiet(Instant::now()))};
+    };
     // Unlike the manual lock action, an actual entry transition is expected.
     // Still refuse an already occupied vehicle or a dead/changed protagonist.
     if occupied_target(s,p)?.is_some(){return Ok(attempt.quiet(Instant::now()));}
@@ -2400,6 +2483,25 @@ mod tests{
         assert!(!AUTO_UNLOCK_REQUIRED.contains(&ALARM_SET));
         let cfg=config::Settings{nearby_vehicle_lock:false,..config::Settings::default()};
         assert!(!Action::ToggleAssist(assist::Mode::VehicleUnlock).allowed(cfg));
+    }
+    #[test] fn ahead_unlock_needs_two_fresh_matching_observations(){
+        let now=Instant::now();
+        let a=Guid([1,2]);let b=Guid([3,4]);
+        let (first,confirmed)=UnlockAttempt::default().ahead_seen(a,now);
+        assert!(!confirmed);
+        assert!(!first.ahead_seen(a,now+Duration::from_millis(499)).1);
+        assert!(first.ahead_seen(a,now+AHEAD_PROBE_SPACING).1);
+        assert!(!first.ahead_seen(b,now+AHEAD_PROBE_SPACING).1);
+        assert!(!first.ahead_seen(a,now+AHEAD_OBSERVATION_TTL+Duration::from_millis(1)).1);
+        assert!(!first.signal_seen().ahead_seen(a,now+AHEAD_PROBE_SPACING).1);
+        let mut first=first;
+        first.ahead_probe_at=Some(now);
+        let missed=first.ahead_quiet(now+AHEAD_PROBE_SPACING);
+        assert_eq!(missed.ahead_probe_at,Some(now));
+        assert!(!missed.ahead_seen(a,now+AHEAD_PROBE_SPACING).1);
+        assert_eq!(AHEAD_MAX_RADIUS,4);
+        assert!(AHEAD_UNLOCK_EXTRA.contains(&SEAT_FREE));
+        assert!(AHEAD_UNLOCK_EXTRA.contains(&AHEAD_CONTROL_ON));
     }
     #[test] fn delayed_unlock_confirmation_never_rearms_the_pending_request(){
         let now=Instant::now();
