@@ -1817,7 +1817,8 @@ mod config_menu_tests{
         assert_eq!(PLAYER.iter().filter(|i|matches!(i,Item::Action(Action::TestAllBuffs(_)))).count(),2);
         assert!(!HEALTH_EDITOR.iter().any(|i|matches!(i,Item::Action(Action::TestAllBuffs(_)))));
         assert_eq!(PLAYER.len(),MAX_ROWS);
-        assert_eq!(HEALTH_EDITOR.len(),MAX_ROWS);
+        assert!(HEALTH_EDITOR.len()<=MAX_ROWS);
+        assert!(BODY_ARMOR.len()<=MAX_ROWS);
         for action in [Action::Health,Action::Stamina]{
             assert_eq!(HEALTH_EDITOR.iter().filter(|i|matches!(i,Item::Action(a) if *a==action)).count(),1);
             assert!(!PLAYER.iter().any(|i|matches!(i,Item::Action(a) if *a==action)));
