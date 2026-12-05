@@ -846,7 +846,7 @@ impl UnlockAttempt{
     fn verify(self,observed:Option<u32>,now:Instant)->Result<Self,&'static str>{
         let deadline=self.verify_until.ok_or("No pending unlock verification.")?;
         let v=self.handled.ok_or("Missing unlock verification target.")?;
-        if observed==Some(1){return Ok(Self::confirmed(v));}
+        if observed==Some(1){return Ok(Self{ahead_probe_at:self.ahead_probe_at,..Self::confirmed(v)});}
         if now>=deadline{
             return Err(if observed.is_some(){"Automatic door unlock not confirmed within verification window."}
                 else{"Automatic door unlock unconfirmed: target unavailable or out of range."});
@@ -983,7 +983,7 @@ fn ahead_unlock_attempt(s:&Session<'_>,p:Player,mut attempt:UnlockAttempt,radius
     let Some(v)=vehicle_ray_hit(s,p,radius)?else{return Ok(attempt.ahead_quiet(now));};
     if attempt.handled(v){return Ok(attempt.observed());}
     if !ahead_target_ready(s,p,v,radius)?{return Ok(attempt.ahead_quiet(now));}
-    let (attempt,confirmed)=attempt.ahead_seen(v,Instant::now());
+    let (attempt,confirmed)=attempt.ahead_seen(v,now);
     // The second independently scheduled hit must name the same exact GUID.
     // If an entry task has started, leave it to the original task-based path.
     if !confirmed{return Ok(attempt);}
@@ -999,7 +999,8 @@ fn ahead_unlock_attempt(s:&Session<'_>,p:Player,mut attempt:UnlockAttempt,radius
     invalidate_protection();
     invalidate_vehicle_status();
     experiments::note(format!("Auto unlock: {} ahead ray target {:?} lock 2; state-1 request issued, awaiting readback",p.name(),v));
-    verify_unlock(s,p,UnlockAttempt::pending(v,issued),radius)
+    let pending=UnlockAttempt{ahead_probe_at:attempt.ahead_probe_at,..UnlockAttempt::pending(v,issued)};
+    verify_unlock(s,p,pending,radius)
 }
 pub(crate) fn auto_unlock_attempt(s:&Session<'_>,p:Player,attempt:UnlockAttempt)->Result<UnlockAttempt,&'static str>{
     s.preflight(AUTO_UNLOCK_REQUIRED)?;
